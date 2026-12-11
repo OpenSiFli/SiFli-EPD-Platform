@@ -9,12 +9,12 @@ def _lead_paragraph(is_prerelease: bool) -> str:
     if is_prerelease:
         return (
             "面向 **SF32LB57-DevKit-EPD**（SF32LB57GYD7N6 / E0470A03 684×1216 墨水屏）的"
-            "候选预览版，包含完整平台固件、ACPU 计算固件、RAM DFU 与 8 个官方预装应用，"
+            "候选预览版，包含完整平台固件、ACPU 计算固件与 8 个官方预装应用，"
             "供实机测试与反馈。"
         )
     return (
         "面向 **SF32LB57-DevKit-EPD**（SF32LB57GYD7N6 / E0470A03 684×1216 墨水屏）的"
-        "正式发布版本，包含完整平台固件、ACPU 计算固件、RAM DFU 与 8 个官方预装应用。"
+        "正式发布版本，包含完整平台固件、ACPU 计算固件与 8 个官方预装应用。"
     )
 
 
@@ -51,10 +51,10 @@ def render_notes(manifest: dict, sha256sums_text: str = '', custom_body: str = '
 - **AI 演示（AI Demo）**：提供流式对话与语音交互示例。
 - **应用管理（Store）**：用于管理本地与外部 `.sap` 应用安装及更新。
 
-### 低功耗与固件升级
+### 低功耗与开发支持
 - **深度休眠优化**：停页静置时整机自动进入 DeepSleep，并联动触摸 IC（FT5446U）中断唤醒、PSRAM Half-Sleep 与外部 NOR Flash Deep Power-Down。
 - **TF 卡两段式节能**：空闲时自动停钟，持续静置 20 秒后静默断电且不卸载文件系统，后续读卡时在后台自动快速重初始化恢复访问。
-- **RAM DFU 与工具链**：保留独立 RAM DFU 分区与本地 `sftool` 烧录配置，并提供独立便携式 `epd-app-sdk` 供外部开发者构建 `.sap` 应用。
+- **烧录与开发包**：固件包内置 `sftool` 全量烧录与保留数据升级两套配置，并同步提供与当前 `build_id` 匹配的便携式 `epd-app-sdk` 供外部开发者构建 `.sap` 应用。
 
 ### 附件说明
 - `{fw_zip}`：完整烧录包（含 `ftab`、`bootloader`、`main`、`acpu`、`dfu`、`wave_table` 与含 8 个预装应用的 `fs_root.bin`）。解压后使用 `sftool` 配合 `sftool_param.json` 全量烧录，或使用 `sftool_param_preserve_data.json` 保留已有用户分区。

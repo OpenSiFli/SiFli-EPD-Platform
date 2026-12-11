@@ -237,6 +237,7 @@ class ReleaseBundlerTests(unittest.TestCase):
             self.assertIn('sftool_param.json', notes)
             self.assertIn('0.6.0-rc.1', notes)
             self.assertNotIn('开源离线构建', notes)
+            self.assertNotIn('本地 TF 卡升级', notes)
             self.assertNotIn('epd-dfu-', notes)
             self.assertNotIn('epd-apps-', notes)
 
