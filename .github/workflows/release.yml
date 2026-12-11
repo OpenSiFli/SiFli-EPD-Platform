@@ -69,6 +69,9 @@ jobs:
     needs: [windows-regression, linux-memory-asan]
     runs-on: windows-2022
     timeout-minutes: 90
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
         with:
