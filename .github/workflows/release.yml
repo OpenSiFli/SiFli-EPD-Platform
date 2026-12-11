@@ -72,6 +72,7 @@ jobs:
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
+      UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}\sifli-uv-python
     steps:
       - uses: actions/checkout@v4
         with:
@@ -123,18 +124,28 @@ jobs:
       - name: Cache SiFli-SDK toolchain and environments
         uses: actions/cache@v4
         with:
-          path: ~/.sifli
-          key: sifli-sdk-win-${{ hashFiles('SiFli-SDK/tools/locks/**', 'SiFli-SDK/tools/tools.json', 'project/.sf-pkg/conan.lock', 'tools/requirements-font.txt') }}
+          path: |
+            ~/.sifli
+            ${{ runner.temp }}/sifli-uv-python
+          key: sifli-sdk-win-v2-${{ hashFiles('SiFli-SDK/tools/locks/**', 'SiFli-SDK/tools/tools.json', 'project/.sf-pkg/conan.lock', 'tools/requirements-font.txt') }}
           restore-keys: |
-            sifli-sdk-win-
+            sifli-sdk-win-v2-
 
       - name: Install SiFli-SDK environment
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $env:SIFLI_SDK_PATH = (Resolve-Path 'SiFli-SDK').Path
+          $ready = $false
           & uv run --with rich --with tomli_w --python 3.13 --no-project "SiFli-SDK/tools/sdk_env.py" check
-          if ($LASTEXITCODE -ne 0) {
+          if ($LASTEXITCODE -eq 0) {
+            . .\SiFli-SDK\export.ps1
+            if ($LASTEXITCODE -eq 0) {
+              & python --version
+              if ($LASTEXITCODE -eq 0) { $ready = $true }
+            }
+          }
+          if (-not $ready) {
             Write-Host "SDK environment not ready; running SiFli-SDK/install.ps1..."
             & .\SiFli-SDK\install.ps1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
