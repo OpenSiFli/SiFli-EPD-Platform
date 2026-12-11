@@ -12,6 +12,10 @@
 #include "bf0_hal_aon.h"
 #include <drivers/pin.h>
 #include "drv_gpio.h"
+#include "drv_io.h"
+#ifdef BSP_USING_NOR_FLASH2
+#include "drv_flash.h"
+#endif
 #include "drv_lcd.h"
 #include "epd_panel_pm.h"
 #include "bsp_touch_pm.h"
@@ -106,6 +110,14 @@ static const pm_policy_t sleep_policy[] = {{30, PM_SLEEP_MODE_DEEP}};
 static bool initialized;
 static bool system_sleep, foreground_standby, touch_poll_standby;
 static bool deep_attempt;
+#ifdef BSP_USING_PSRAM1
+static char psram1_name[] = "psram1";
+static bool deep_psram_low_power;
+#endif
+#ifdef BSP_USING_NOR_FLASH2
+static FLASH_HandleTypeDef *deep_flash2_handle;
+static bool deep_flash2_dpd;
+#endif
 static uint32_t foreground_returns, touch_poll_returns;
 static uint32_t deep_returns, timer_wakes, wake_bits;
 static uint32_t sd_clock_seen;
@@ -226,11 +238,49 @@ static void board_pm_notify(uint8_t event, uint8_t mode, void *data)
     }
 }
 
-/* The SF57 SDK calls these hooks with IRQs masked on either side of WFI.
- * A device suspend veto never reaches them. Keep the measurement passive. */
-void BSP_PowerDownCustom(int coreid, bool is_deep_sleep)
+#if defined(BSP_USING_PSRAM1) || defined(BSP_USING_NOR_FLASH2)
+L1_RET_CODE_SECT(board_pm_mpi_dma_idle, static bool board_pm_mpi_dma_idle(void))
 {
-    (void)is_deep_sleep;
+    if ((hwp_hpsys_rcc->ENR1 & HPSYS_RCC_ENR1_EPIC) &&
+        (hwp_epic->STATUS & EPIC_STATUS_IA_BUSY))
+        return false;
+    if (!(hwp_hpsys_rcc->ENR1 & HPSYS_RCC_ENR1_DMAC1)) return true;
+    if ((hwp_gpdma1->LCR1 | hwp_gpdma1->LCR2 | hwp_gpdma1->LCR3 | hwp_gpdma1->LCR4 |
+         hwp_gpdma1->LCR5 | hwp_gpdma1->LCR6 | hwp_gpdma1->LCR7 | hwp_gpdma1->LCR8) &
+        (GPDMA_LCR1_START | GPDMA_LCR1_BUSY))
+        return false;
+    GPDMA_Channel_TypeDef *const channels[] = {
+        (GPDMA_Channel_TypeDef *)DMA1_Channel1, (GPDMA_Channel_TypeDef *)DMA1_Channel2,
+        (GPDMA_Channel_TypeDef *)DMA1_Channel3, (GPDMA_Channel_TypeDef *)DMA1_Channel4,
+        (GPDMA_Channel_TypeDef *)DMA1_Channel5, (GPDMA_Channel_TypeDef *)DMA1_Channel6,
+        (GPDMA_Channel_TypeDef *)DMA1_Channel7, (GPDMA_Channel_TypeDef *)DMA1_Channel8,
+    };
+    for (unsigned i = 0; i < sizeof(channels) / sizeof(channels[0]); ++i)
+    {
+        GPDMA_Channel_TypeDef *channel = channels[i];
+        uint32_t control = channel->CCR;
+        if (!(control & GPDMA_CCR1_EN)) continue;
+        uint32_t src = channel->CPAR;
+        uint32_t dst = channel->CM0AR;
+        bool targets_mpi = HCPU_IS_MPI_CBUS_ADDR(src) ||
+                           HCPU_IS_MPI_CBUS_ADDR(HCPU_MPI_SBUS_ADDR_2_CBUS_ADDR(src)) ||
+                           HCPU_IS_MPI_CBUS_ADDR(dst) ||
+                           HCPU_IS_MPI_CBUS_ADDR(HCPU_MPI_SBUS_ADDR_2_CBUS_ADDR(dst));
+        if (!targets_mpi) continue;
+        if ((control & GPDMA_CCR1_CIRC) ||
+            (channel->CNDTR & GPDMA_CNDTR1_NDT) ||
+            (channel->CSR & GPDMA_CSR1_DSTNDT))
+            return false;
+    }
+    return true;
+}
+#endif
+
+/* The SF57 SDK calls these hooks with IRQs masked on either side of WFI.
+ * A device suspend veto never reaches them. Keep code in RETM_RAM1 so Flash2
+ * DPD and PSRAM Half-Sleep never fetch instructions or data across MPI. */
+L1_RET_CODE_SECT(BSP_PowerDownCustom, void BSP_PowerDownCustom(int coreid, bool is_deep_sleep))
+{
     if (coreid != CORE_ID_HCPU) return;
 #if defined(BSP_USING_SDMMC2) && defined(PKG_USING_EPD_SDCARD)
     if (tf_clock_eligible && !tf_host) tf_host = sdcard_sdio_find(EPD_SDCARD_DEVICE_NAME);
@@ -253,18 +303,84 @@ void BSP_PowerDownCustom(int coreid, bool is_deep_sleep)
         if (tf_clock_parked) ++tf_clock_parks;
     }
 #endif
-    if (!deep_attempt || !system_sleep) return;
+    if (!deep_attempt) return;
+    if (system_sleep)
+    {
 #ifdef BSP_USING_SDMMC1
-    if (!(hwp_sdmmc1->CLKCR & SD_CLKCR_STOP_CLK)) sd_clock_seen |= 1u;
+        if (!(hwp_sdmmc1->CLKCR & SD_CLKCR_STOP_CLK)) sd_clock_seen |= 1u;
 #endif
 #ifdef BSP_USING_SDMMC2
-    if (!(hwp_sdmmc2->CLKCR & SD_CLKCR_STOP_CLK)) sd_clock_seen |= 2u;
+        if (!(hwp_sdmmc2->CLKCR & SD_CLKCR_STOP_CLK)) sd_clock_seen |= 2u;
+#endif
+    }
+#if defined(BSP_USING_PSRAM1) || defined(BSP_USING_NOR_FLASH2)
+    /* In SiFli SDK, is_deep_sleep==false covers LIGHT/DEEP (RAM retained);
+     * is_deep_sleep==true is STANDBY. Gate on deep_attempt so only DEEP puts
+     * PSRAM into Half-Sleep and Flash2 into DPD. */
+    if (!is_deep_sleep && board_pm_mpi_dma_idle())
+    {
+#ifdef BSP_USING_PSRAM1
+        SCB_CleanDCache();
+        __DSB();
+        bsp_psram_wait_idle(psram1_name);
+        if (bsp_psram_enter_low_power(psram1_name) == 0)
+            deep_psram_low_power = true;
+#endif
+#ifdef BSP_USING_NOR_FLASH2
+        FLASH_HandleTypeDef *fh = (FLASH_HandleTypeDef *)rt_flash_get_handle_by_addr(MPI2_MEM_BASE);
+        if (fh && !fh->isNand && !fh->cs_ctrl && (fh->Instance->CR & MPI_CR_EN))
+        {
+            HAL_FLASH_DEEP_PWRDOWN(fh);
+            HAL_Delay_us(3);
+            deep_flash2_handle = fh;
+            deep_flash2_dpd = true;
+        }
+#endif
+    }
+#else
+    (void)is_deep_sleep;
 #endif
 }
 
-void BSP_PowerUpCustom(bool is_deep_sleep)
+L1_RET_CODE_SECT(BSP_PowerUpCustom, void BSP_PowerUpCustom(bool is_deep_sleep))
 {
-    (void)is_deep_sleep;
+    /* Restore Flash2 DPD and PSRAM Half-Sleep only when !is_deep_sleep
+     * (LIGHT/DEEP retained wake, not STANDBY cold resume), before touching any
+     * XIP Flash2 code or PSRAM L2_RET_BSS data. */
+    if (!is_deep_sleep)
+    {
+#ifdef BSP_USING_NOR_FLASH2
+        if (deep_flash2_dpd)
+        {
+            FLASH_HandleTypeDef *fh = deep_flash2_handle;
+            deep_flash2_dpd = false;
+            deep_flash2_handle = RT_NULL;
+            if (fh)
+            {
+                HAL_FLASH_RELEASE_DPD(fh);
+                HAL_Delay_us(80);
+            }
+        }
+#endif
+#ifdef BSP_USING_PSRAM1
+        if (deep_psram_low_power)
+        {
+            deep_psram_low_power = false;
+            (void)bsp_psram_exit_low_power(psram1_name);
+        }
+#endif
+    }
+    else
+    {
+#ifdef BSP_USING_NOR_FLASH2
+        deep_flash2_dpd = false;
+        deep_flash2_handle = RT_NULL;
+#endif
+#ifdef BSP_USING_PSRAM1
+        deep_psram_low_power = false;
+#endif
+    }
+
     /* SDMMC2 clock stays parked on MCU wake until an actual TF command runs
      * via board_tf_request/board_tf_set_iocfg -> board_pm_tf_clock_ensure_running. */
     if (!deep_attempt) return;
@@ -309,6 +425,7 @@ void board_pm_init(void)
         board_pin_ops.pin_detach_irq = board_pin_detach_irq;
         pins->ops = &board_pin_ops;
         rt_pm_notify_set(board_pm_notify, RT_NULL);
+        bsp_touch_ft5446_set_standby_wake_cb(epd_power_notify);
         /* This SDK's selector ignores LIGHT request counts. Use its policy
          * API to cap ordinary idle at LIGHT; NONE/IDLE device requests still
          * veto both policies in _pm_enter_sleep. */
@@ -324,6 +441,31 @@ void board_pm_init(void)
     }
     rt_hw_interrupt_enable(level);
 }
+
+/* Retained PSRAM BSS is outside startup's .zero.table because PSRAM is only
+ * initialized during HAL_PreInit() inside HAL_Init(). Clear small L2_RET_BSS
+ * static structures right after HAL_Init() on non-standby boots so cold
+ * power-on PSRAM garbage can never leak into state tables. */
+#if defined(BSP_USING_PSRAM) && defined(SOC_BF0_HCPU)
+extern uint8_t __rw_psram1_bss_start__[];
+extern uint8_t __rw_psram1_bss_end__[];
+
+void SystemClock_Config(void)
+{
+    if (PM_STANDBY_BOOT != SystemPowerOnModeGet())
+    {
+        size_t len = (size_t)(__rw_psram1_bss_end__ - __rw_psram1_bss_start__);
+        if (len)
+        {
+            memset(__rw_psram1_bss_start__, 0, len);
+#ifdef PSRAM_CACHE_WB
+            SCB_CleanDCache();
+            __DSB();
+#endif
+        }
+    }
+}
+#endif
 
 static int board_pm_auto_init(void)
 {
@@ -412,6 +554,7 @@ bool board_pm_set_touch_poll_standby(bool enabled)
         bool allowed = enabled && key_irq_handler &&
                        board_pm_touch_poll_standby_enabled() &&
                        bsp_touch_ft5446_in_poll_standby() &&
+                       !bsp_touch_ft5446_poll_contact() &&
                        !board_pm_key_pressed() && !(HAL_HPAON_GET_WSR() & key_wsr_mask);
 #ifdef BSP_USING_SDMMC1
         allowed = allowed && rt_pin_read(8) == PIN_LOW;

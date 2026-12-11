@@ -435,9 +435,15 @@ SECTIONS
     . = ALIGN(4);
     __rw_psram1_start__ = .;
     *(.*l2_ret_data_*)
-    *(.*l2_ret_bss_*)
     *(.*l2_cache_ret_data_*)
+    /* Large memheap cache pool is initialized by rt_memheap_init(). */
+    *app_mem.o (.bss.l2_ret_bss_app_psram_ret_cache)
+    . = ALIGN(4);
+    __rw_psram1_bss_start__ = .;
+    *(.*l2_ret_bss_*)
     *(.*l2_cache_ret_bss_*)
+    . = ALIGN(4);
+    __rw_psram1_bss_end__ = .;
 #ifdef RT_USING_LWIP
     /* lwIP initializes this CPU-owned packet pool in memp_init_pool(). */
     . = ALIGN(32);

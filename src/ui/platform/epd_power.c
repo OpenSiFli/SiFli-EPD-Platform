@@ -82,9 +82,6 @@ extern bool epd_compute_arm_idle_notify(void (*cb)(void));
 #define TOUCH_STANDBY_QUIET_MS 60u
 #define TOUCH_STANDBY_BUSY_BACKOFF_MS 500u
 #define TOUCH_STANDBY_MIN_DELAY_MS 200u
-#define TOUCH_STANDBY_POLL_FAST_MS 75u
-#define TOUCH_STANDBY_POLL_SLOW_MS 100u
-#define TOUCH_STANDBY_POLL_SLOW_AFTER_MS 2000u
 static epd_power_policy_t policy;
 static lv_obj_t *wallpaper;
 static uint32_t wallpaper_submission;
@@ -1201,9 +1198,8 @@ void epd_power_wait(uint32_t delay)
                         remaining = delay - elapsed;
                     }
                     if (remaining < FOREGROUND_STANDBY_MIN_WAIT_MS) break;
-                    uint32_t poll_ms = lv_tick_elaps(last_activity) >= TOUCH_STANDBY_POLL_SLOW_AFTER_MS ?
-                                       TOUCH_STANDBY_POLL_SLOW_MS : TOUCH_STANDBY_POLL_FAST_MS;
-                    uint32_t slice = remaining > poll_ms ? poll_ms : remaining;
+                    uint32_t slice = remaining > FOREGROUND_STANDBY_MAX_WAIT_MS ?
+                                     FOREGROUND_STANDBY_MAX_WAIT_MS : remaining;
                     rt_err_t wait_err = rt_event_recv(&wake_event, WAKE_EVENT_WORK,
                         RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
                         rt_tick_from_millisecond(slice), &events);
@@ -1222,6 +1218,10 @@ void epd_power_wait(uint32_t delay)
                         break;
                 }
                 (void)board_pm_set_touch_poll_standby(false);
+            }
+            else if (bsp_touch_ft5446_poll_contact())
+            {
+                touch_woke = true;
             }
             ui_run_active(true);
             (void)bsp_touch_ft5446_set_poll_standby(false, touch_woke);
