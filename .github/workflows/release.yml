@@ -72,7 +72,6 @@ jobs:
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
-      UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}\sifli-uv-python
     steps:
       - uses: actions/checkout@v4
         with:
@@ -126,7 +125,7 @@ jobs:
         with:
           path: |
             ~/.sifli
-            ${{ runner.temp }}/sifli-uv-python
+            ~/AppData/Roaming/uv/python
           key: sifli-sdk-win-v2-${{ hashFiles('SiFli-SDK/tools/locks/**', 'SiFli-SDK/tools/tools.json', 'project/.sf-pkg/conan.lock', 'tools/requirements-font.txt') }}
           restore-keys: |
             sifli-sdk-win-v2-
