@@ -116,13 +116,17 @@ def _resolve_cloud_opt(name, default_val=''):
         return str(os.environ[name]).strip()
     return default_val
 
+import version_info as _epd_version_info
+_fw_ver_override = _resolve_cloud_opt('EPD_FW_VERSION', '')
+_fw_ver = _epd_version_info.resolve_version('..', override=_fw_ver_override or None)
+
 _cloud_enabled_str = _resolve_cloud_opt('EPD_CLOUD_ENABLED', '')
 _cloud_enabled = (_cloud_enabled_str in ('1', 'y', 'Y', 'true', 'TRUE')) or bool(GetDepend('EPD_CLOUD_ENABLED'))
 _cloud_base_url = _resolve_cloud_opt('EPD_CLOUD_BASE_URL', str(getattr(rtconfig, 'EPD_CLOUD_BASE_URL', '')).strip('"'))
 _build_flavor = _resolve_cloud_opt('EPD_BUILD_FLAVOR', str(getattr(rtconfig, 'EPD_BUILD_FLAVOR', 'community')).strip('"')) or 'community'
 _build_attest = _resolve_cloud_opt('EPD_BUILD_ATTEST_TOKEN', str(getattr(rtconfig, 'EPD_BUILD_ATTEST_TOKEN', '')).strip('"'))
 _ota_pubkey_hex = _resolve_cloud_opt('EPD_OTA_PUBKEY_HEX', str(getattr(rtconfig, 'EPD_OTA_PUBKEY_HEX', '')).strip('"'))
-_fw_version_code = _resolve_cloud_opt('EPD_FW_VERSION_CODE', str(getattr(rtconfig, 'EPD_FW_VERSION_CODE', 20502)))
+_fw_version_code = _resolve_cloud_opt('EPD_FW_VERSION_CODE', str(_fw_ver['version_code']))
 
 def _c_escape(s):
     return s.replace('\\', '\\\\').replace('"', '\\"')
@@ -138,7 +142,7 @@ _cloud_hdr_body = (
     '#define EPD_BUILD_FLAVOR_STR "' + _c_escape(_build_flavor) + '"\n'
     '#define EPD_BUILD_ATTEST_STR "' + _c_escape(_build_attest) + '"\n'
     '#define EPD_OTA_PUBKEY_HEX_STR "' + _c_escape(_ota_pubkey_hex) + '"\n'
-    '#define EPD_FW_VERSION_CODE_VAL ' + (str(int(_fw_version_code)) if _fw_version_code.isdigit() else '20502') + '\n'
+    '#define EPD_FW_VERSION_CODE_VAL ' + (str(int(_fw_version_code)) if _fw_version_code.isdigit() else str(_fw_ver['version_code'])) + '\n'
     '#endif\n'
 )
 _cloud_hdr_old = None
@@ -345,7 +349,8 @@ objs += compute_registry.scons_objects(env, 'hcpu_firmware',
                                       os.path.join(env['build_dir'], 'compute-components'))
 from app_profile import scons_generate as generate_app_profile
 profile_nodes = generate_app_profile(env, '..', env['BUILD_DIR_FULL_PATH'], rtconfig,
-                                     compute_targets[3])
+                                     compute_targets[3],
+                                     version_override=_fw_ver_override or None)
 
 # Build application.
 DoBuilding(TARGET, objs)
