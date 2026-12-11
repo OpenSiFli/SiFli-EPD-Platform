@@ -908,6 +908,7 @@ void epd_power_process(void)
         return;
     }
     state = POWER_ASLEEP;
+    (void)board_pm_tf_maybe_power_down(true);
     if (!board_pm_set_system_sleep(true))
     {
         if (key_wakeup || board_pm_key_pressed()) resume_locked(true);
@@ -1150,8 +1151,13 @@ void epd_power_wait(uint32_t delay)
                     remaining = delay - elapsed;
                 }
                 if (remaining < FOREGROUND_STANDBY_MIN_WAIT_MS) break;
+                (void)board_pm_tf_maybe_power_down(false);
                 uint32_t slice = remaining > FOREGROUND_STANDBY_MAX_WAIT_MS ?
                                  FOREGROUND_STANDBY_MAX_WAIT_MS : remaining;
+                uint32_t tf_rem = board_pm_tf_poweroff_remaining_ms();
+                if (tf_rem != UINT32_MAX && tf_rem < slice)
+                    slice = tf_rem < FOREGROUND_STANDBY_MIN_WAIT_MS ?
+                            FOREGROUND_STANDBY_MIN_WAIT_MS : tf_rem;
                 rt_err_t wait_err = rt_event_recv(&wake_event, WAKE_EVENT_WORK,
                     RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
                     rt_tick_from_millisecond(slice), &events);
@@ -1198,8 +1204,13 @@ void epd_power_wait(uint32_t delay)
                         remaining = delay - elapsed;
                     }
                     if (remaining < FOREGROUND_STANDBY_MIN_WAIT_MS) break;
+                    (void)board_pm_tf_maybe_power_down(false);
                     uint32_t slice = remaining > FOREGROUND_STANDBY_MAX_WAIT_MS ?
                                      FOREGROUND_STANDBY_MAX_WAIT_MS : remaining;
+                    uint32_t tf_rem = board_pm_tf_poweroff_remaining_ms();
+                    if (tf_rem != UINT32_MAX && tf_rem < slice)
+                        slice = tf_rem < FOREGROUND_STANDBY_MIN_WAIT_MS ?
+                                FOREGROUND_STANDBY_MIN_WAIT_MS : tf_rem;
                     rt_err_t wait_err = rt_event_recv(&wake_event, WAKE_EVENT_WORK,
                         RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
                         rt_tick_from_millisecond(slice), &events);

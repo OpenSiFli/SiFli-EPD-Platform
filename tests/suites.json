@@ -698,6 +698,36 @@
         "src/services/net/bt_hid.c",
         "tests/bt_hid/"
       ]
+    },
+    {
+      "id": "tf-silent-pm",
+      "entry": "tests/tf_silent_pm/run.py",
+      "platform": "windows",
+      "groups": ["quick", "full"],
+      "timeout_s": 60,
+      "risks": ["PWR-01", "STO-01"],
+      "covers": [
+        "src/boards/board_pm.h",
+        "src/boards/board_pm.c",
+        "src/boards/board_sdcard.c",
+        "src/ui/platform/epd_power.c",
+        "tests/tf_silent_pm/"
+      ]
+    },
+    {
+      "id": "tf-silent-pm-asan",
+      "entry": "tests/tf_silent_pm/run.py",
+      "platform": "linux-asan",
+      "groups": ["quick", "full"],
+      "timeout_s": 60,
+      "risks": ["PWR-01", "STO-01"],
+      "covers": [
+        "src/boards/board_pm.h",
+        "src/boards/board_pm.c",
+        "src/boards/board_sdcard.c",
+        "src/ui/platform/epd_power.c",
+        "tests/tf_silent_pm/"
+      ]
     }
   ]
 }

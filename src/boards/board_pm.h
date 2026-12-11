@@ -43,8 +43,18 @@ void board_pm_panel_sleep(void);
 bool board_pm_panel_clock_owned(void);
 /* Ensure the SDMMC2 TF clock is running before an explicit host/card access. */
 void board_pm_tf_clock_ensure_running(void);
-/* Clear parked-clock state when the TF slot is powered down. */
+/* Clear parked-clock and silent-poweroff state when the TF slot is powered down. */
 void board_pm_tf_clock_reset(void);
+/* True when the TF slot is silently powered off (Stage 2) with FatFs mounted. */
+bool board_pm_tf_is_silent_powered_off(void);
+/* Thread context: cut TF U14 supply without unmounting FatFs once idle and
+ * write-safe. When immediate is true (e.g. system sleep with open read-only
+ * files), skips the ordinary foreground idle delay while still enforcing the
+ * post-write guard and zero-writer check. Returns true if TF is now silent-off. */
+bool board_pm_tf_maybe_power_down(bool immediate);
+/* Milliseconds until Stage 2 TF silent power-down becomes eligible, or
+ * UINT32_MAX when already silent-off or not applicable. */
+uint32_t board_pm_tf_poweroff_remaining_ms(void);
 /* UI thread: resume error clears only after verified active touch, including
  * framework close/reopen recovery. A failed touch does not block services. */
 rt_err_t board_pm_touch_resume_result(void);
