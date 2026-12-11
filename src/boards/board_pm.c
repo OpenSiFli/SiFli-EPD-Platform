@@ -933,6 +933,15 @@ void SystemClock_Config(void)
 {
     if (PM_STANDBY_BOOT != SystemPowerOnModeGet())
     {
+#ifdef BSP_USING_PSRAM1
+        /* A hardware RST during DEEP sleep leaves Winbond HyperBus PSRAM in
+         * Hybrid/Half-Sleep (LDO18 stays on) while HAL_HYPER_PSRAM_Init() in
+         * HAL_PreInit() does not issue HAL_MPI_EXIT_LOWP(). Emit the CS wake
+         * pulse + tXHS delay and re-run bsp_psramc_init() so CR0 lands on an
+         * awake chip before any PSRAM access. */
+        (void)bsp_psram_exit_low_power(psram1_name);
+        (void)bsp_psramc_init();
+#endif
         size_t len = (size_t)(__rw_psram1_bss_end__ - __rw_psram1_bss_start__);
         if (len)
         {
