@@ -225,6 +225,7 @@ static int phys_acmd41_busy_polls = 2;
 static int phys_acmd41_counter = 0;
 static int phys_fail_first_cmd0 = 0;
 static bool phys_selected = true;
+static bool phys_highspeed = true;
 static int phys_bus_width = MMCSD_BUS_WIDTH_4;
 static int mock_outer_requests_seen = 0;
 static uint32_t mock_last_outer_cmd_code = 0;
@@ -252,12 +253,14 @@ static void bsp_tf_card_set_power(bool enabled) {
     if (enabled) {
         ++mock_tf_power_on_calls;
         phys_selected = false;
+        phys_highspeed = false;
         phys_bus_width = MMCSD_BUS_WIDTH_1;
         phys_acmd41_counter = 0;
         mock_app_cmd_armed = 0;
     } else {
         ++mock_tf_power_off_calls;
         phys_selected = false;
+        phys_highspeed = false;
         phys_bus_width = MMCSD_BUS_WIDTH_1;
         mock_dat0_pin = GPIO_PIN_RESET; /* Analog input when unpowered */
     }
@@ -410,10 +413,19 @@ static void mock_sdk_request(struct rt_mmcsd_host *host, struct rt_mmcsd_req *re
         CHECK((c->arg >> 16) == phys_next_rca);
         phys_selected = true;
         break;
+    case SD_SWITCH:
+        CHECK(phys_selected);
+        CHECK(c->arg == 0x80FFFFF1u);
+        CHECK(req->data != NULL && req->data->buf != NULL && req->data->blksize == 64);
+        memset(req->data->buf, 0, 64);
+        ((uint8_t *)req->data->buf)[16] = 1u;
+        phys_highspeed = true;
+        break;
     default:
         CHECK(phys_selected);
+        CHECK(phys_highspeed);
         CHECK(host->io_cfg.power_mode == MMCSD_POWER_ON);
-        CHECK(host->io_cfg.clock == 25000000u);
+        CHECK(host->io_cfg.clock == 48000000u);
         CHECK(host->io_cfg.bus_width == MMCSD_BUS_WIDTH_4);
         CHECK(phys_bus_width == MMCSD_BUS_WIDTH_4);
         ++mock_outer_requests_seen;
@@ -482,12 +494,15 @@ static void reset_env(void) {
     mock_card.rca = 0x0001u;
     memcpy(mock_card.resp_cid, phys_cid, 16);
     mock_card.card_type = CARD_TYPE_SD;
+    mock_card.flags = CARD_FLAG_HIGHSPEED;
+    mock_card.scr.sd_version = SCR_SPEC_VER_1;
     mock_host.card = &mock_card;
     mock_host.ops = &mock_sdk_ops;
+    mock_host.flags = MMCSD_SUP_HIGHSPEED;
     mock_host.freq_min = 400000u;
-    mock_host.freq_max = 25000000u;
+    mock_host.freq_max = 48000000u;
     mock_host.valid_ocr = 0x00FFFF80u;
-    mock_host.io_cfg.clock = 25000000u;
+    mock_host.io_cfg.clock = 48000000u;
     mock_host.io_cfg.vdd = 15;
     mock_host.io_cfg.bus_mode = MMCSD_BUSMODE_PUSHPULL;
     mock_host.io_cfg.power_mode = MMCSD_POWER_ON;
@@ -497,6 +512,7 @@ static void reset_env(void) {
     phys_acmd41_busy_polls = 2;
     phys_fail_first_cmd0 = 0;
     phys_selected = true;
+    phys_highspeed = true;
     phys_bus_width = MMCSD_BUS_WIDTH_4;
     mock_outer_requests_seen = 0;
     mock_last_outer_cmd_code = 0;
@@ -519,7 +535,7 @@ int main(void) {
     CHECK(!mock_tf_power_on);
     CHECK(board_pm_tf_is_silent_powered_off());
     CHECK(mock_host.io_cfg.power_mode == MMCSD_POWER_OFF);
-    CHECK(mock_host.io_cfg.clock == 25000000u); /* Non-zero for timeout math */
+    CHECK(mock_host.io_cfg.clock == 48000000u); /* Non-zero for timeout math */
     CHECK((mock_sdmmc2.CLKCR & SD_CLKCR_STOP_CLK) != 0);
     CHECK(board_pm_tf_poweroff_remaining_ms() == UINT32_MAX);
     CHECK(tf_poweroffs == 1u);
