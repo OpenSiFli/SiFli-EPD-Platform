@@ -711,11 +711,13 @@ void epd_refresh_set_animation(bool enabled)
     sync_refr_timer_period();
 #ifdef EPD_DISPLAY_CHUNKS
     bool was_piped = epd_display_pipe_active();
-    if (was_piped && !slider_pipe_active) epd_display_pipe_end(true);
+    bool suppress_settle = fast_ui_depth > 0u;
+    if (was_piped && !slider_pipe_active) epd_display_pipe_end(!suppress_settle);
 #else
     bool was_piped = false;
+    bool suppress_settle = fast_ui_depth > 0u;
 #endif
-    bool settle = (animation_a2_used || animation_pipe_used || was_piped) &&
+    bool settle = !suppress_settle && (animation_a2_used || animation_pipe_used || was_piped) &&
                   current_screen && (!locked || lock_hold) && !maintenance;
     animation_a2_used = false;
     animation_pipe_used = false;

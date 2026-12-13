@@ -1162,7 +1162,8 @@ static void finish_pipe_request(void)
          * lock/screen-switch abort) so the very next GL16 frame still polishes
          * every pixel physically fast-erased on the glass. */
         pipe_retire_blocks(true, 0u);
-        fast_depol_budget += 4u;
+        if ((uint32_t)pipe_drive_b + (uint32_t)pipe_pre_b != (uint32_t)pipe_drive_w)
+            fast_depol_budget += 4u;
         request_timing.commit += rt_tick_get() - started;
         frame_succeeded = true;
     }
