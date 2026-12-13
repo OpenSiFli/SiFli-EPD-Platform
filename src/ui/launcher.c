@@ -612,7 +612,7 @@ static void page_create(void)
     if (id != UI_PAGE_HOME && id != UI_PAGE_LOCK)
         current->back_button = icon_button_create(screen, MARGIN,
                            BACK_BUTTON_Y,
-                           &ui_icon_back, NAV_BACK);
+                           &ui_icon_nav_back, NAV_BACK);
     page_header_layout();
 }
 

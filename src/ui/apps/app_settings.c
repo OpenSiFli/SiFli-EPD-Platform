@@ -259,8 +259,8 @@ static void hero_settings_create(settings_page_t *view)
         UI_PAGE_MORE_SETTINGS, UI_PAGE_FIRMWARE_UPDATE
     };
     const lv_image_dsc_t *icons[HERO_ROW_COUNT] = {
-        &ui_icon_wifi_entry, &ui_icon_settings_display, &ui_icon_settings_lock, &ui_icon_volume,
-        &ui_icon_microphone, &ui_icon_settings_apps,
+        &ui_icon_settings_wifi, &ui_icon_settings_display, &ui_icon_settings_lock, &ui_icon_settings_sound,
+        &ui_icon_settings_voice, &ui_icon_settings_apps,
         &ui_icon_settings_more, &ui_icon_settings_update
     };
 
@@ -375,7 +375,7 @@ static void hero_settings_layout(settings_page_t *view)
     static const unsigned group_counts[3] = {4, 2, 2};
     int32_t y = hero_h + group_gap;
     int32_t badge_s = LV_MIN(epd_ui_px(48), row_h - epd_ui_px(20));
-    int32_t icon_s = badge_s * 66 / 100;
+    int32_t icon_s = LV_MIN(epd_ui_px(32), badge_s - epd_ui_px(12));
     int32_t rx = epd_ui_px(20) + badge_s + epd_ui_px(16);
     int32_t val_w = epd_ui_px(196);
     int32_t title_w = LV_MAX(1, card_w - rx - val_w - epd_ui_px(50));
