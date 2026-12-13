@@ -408,9 +408,14 @@ static void finish_slider_drag(bool allow_settle)
 {
     lv_obj_t *released_slider = slider_obj;
     bool was_slider_pipe = slider_pipe_active;
-    bool settle = allow_settle && (slider_a2_used || was_slider_pipe) && released_slider &&
-                  lv_obj_is_valid(released_slider) &&
-                  lv_obj_get_screen(released_slider) == current_screen;
+    lv_obj_t *slider_scr = released_slider && lv_obj_is_valid(released_slider) &&
+                           lv_obj_is_visible(released_slider) ?
+                           lv_obj_get_screen(released_slider) : NULL;
+    bool settle = allow_settle && (slider_a2_used || was_slider_pipe) && slider_scr &&
+                  (slider_scr == current_screen ||
+                   (refresh_display &&
+                    (slider_scr == lv_display_get_layer_top(refresh_display) ||
+                     slider_scr == lv_display_get_layer_sys(refresh_display))));
     slider_dragging = false;
     slider_a2_used = false;
     slider_pipe_want = false;

@@ -33,7 +33,7 @@
 #include <string.h>
 
 /* Unified HyperOS-inspired Control Center design tokens (zero-dither 4-bit gray). */
-#define CC_RADIUS_CARD     28
+#define CC_RADIUS_CARD     34
 #define CC_HEX_RIM         0xAAAAAAu
 #define CC_COLOR_SURFACE   BLOOM_COLOR_SURFACE_LOW
 #define CC_COLOR_RIM       lv_color_hex(CC_HEX_RIM)
@@ -128,8 +128,7 @@ L2_RET_BSS_SECT_BEGIN(control_center_views)
 static center_t views[2] L2_RET_BSS_SECT(control_center_views);
 static struct {
     lv_obj_t *screen;
-    lv_style_value_t opacity;
-    bool had_opacity;
+    bool was_hidden;
 } covered_page L2_RET_BSS_SECT(control_center_views);
 L2_RET_BSS_SECT_END
 static center_t *selected = &views[0];
@@ -156,13 +155,13 @@ static bool cc_area_intersect(lv_area_t *out, const lv_area_t *a, const lv_area_
 
 /* ── Unified Card / Circle Surface Helper ──────────────────────────────── */
 
-static void cc_style_surface(lv_obj_t *obj, int32_t radius_dp)
+static void cc_style_surface(lv_obj_t *obj, int32_t radius_px)
 {
     lv_obj_set_style_bg_color(obj, CC_COLOR_SURFACE, 0);
     lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(obj, CC_COLOR_RIM, 0);
     lv_obj_set_style_border_width(obj, 1, 0);
-    lv_obj_set_style_radius(obj, radius_dp == BLOOM_RADIUS_PILL ? LV_RADIUS_CIRCLE : epd_ui_px(radius_dp), 0);
+    lv_obj_set_style_radius(obj, radius_px == BLOOM_RADIUS_PILL ? LV_RADIUS_CIRCLE : radius_px, 0);
     lv_obj_set_style_shadow_width(obj, 0, 0);
     lv_obj_set_style_bg_color(obj, BLOOM_COLOR_SURFACE_MID, LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_STATE_PRESSED);
@@ -204,7 +203,7 @@ static void vertical_slider_draw(lv_event_t *event)
     int32_t h = lv_area_get_height(&coords);
     if (w <= 0 || h <= 0) return;
 
-    int32_t radius = epd_ui_px(CC_RADIUS_CARD);
+    int32_t radius = CC_RADIUS_CARD;
     if (radius > w / 2) radius = w / 2;
     bool disabled = lv_obj_has_state(s, LV_STATE_DISABLED);
 
@@ -257,7 +256,7 @@ static void vertical_slider_draw(lv_event_t *event)
     /* 4. Embedded bottom MingCute 1:1 EZIP icon with dual-clip black/white inversion */
     int32_t cx = (coords.x1 + coords.x2) / 2;
     int32_t icon_half = 24;
-    int32_t cy = coords.y2 - epd_ui_px(48);
+    int32_t cy = coords.y2 - 48;
     bool muted = is_volume && (disabled || fill_h <= 0);
 
     if (fill_h <= 0 || fill_y > cy + icon_half) {
@@ -285,19 +284,21 @@ static void vertical_slider_draw(lv_event_t *event)
 
 static void covered_page_deleted(lv_event_t *event)
 {
-    if (lv_event_get_target(event) == covered_page.screen) covered_page.screen = NULL;
+    if (lv_event_get_target(event) == covered_page.screen) {
+        covered_page.screen = NULL;
+        covered_page.was_hidden = false;
+    }
 }
 
 static void page_draw_restore(void)
 {
     lv_obj_t *screen = covered_page.screen;
+    bool was_hidden = covered_page.was_hidden;
     covered_page.screen = NULL;
+    covered_page.was_hidden = false;
     if (!screen) return;
     lv_obj_remove_event_cb(screen, covered_page_deleted);
-    if (covered_page.had_opacity)
-        lv_obj_set_local_style_prop(screen, LV_STYLE_OPA_LAYERED, covered_page.opacity, 0);
-    else
-        lv_obj_remove_local_style_prop(screen, LV_STYLE_OPA_LAYERED, 0);
+    if (!was_hidden) lv_obj_remove_flag(screen, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void page_draw_suspend(void)
@@ -306,10 +307,12 @@ static void page_draw_suspend(void)
     if (covered_page.screen == screen) return;
     page_draw_restore();
     if (!screen || !lv_obj_add_event_cb(screen, covered_page_deleted, LV_EVENT_DELETE, NULL)) return;
-    covered_page.had_opacity = lv_obj_get_local_style_prop(screen, LV_STYLE_OPA_LAYERED,
-        &covered_page.opacity, 0) == LV_STYLE_RES_FOUND;
+    covered_page.was_hidden = lv_obj_has_flag(screen, LV_OBJ_FLAG_HIDDEN);
     covered_page.screen = screen;
-    lv_obj_set_style_opa_layered(screen, LV_OPA_TRANSP, 0);
+    /* Hide covered screen (not merely opa_layered=0) so LVGL's lv_obj_area_is_visible()
+     * blocks background app invalidations (e.g. music lyrics/progress ticks) from
+     * leaking into Control Center's 1-bit slider drag pipe or PARTIAL gray-repaint. */
+    if (!covered_page.was_hidden) lv_obj_add_flag(screen, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void center_text(lv_obj_t *label, const char *text)
@@ -709,25 +712,25 @@ static void media_text_layout(void)
     int mh = lv_obj_get_height(center.media_panel);
     const lv_font_t *body_font = epd_app_font_role(EPD_FONT_BODY);
     const lv_font_t *cap_font = epd_app_font_role(EPD_FONT_CAPTION);
-    int pad = epd_ui_px(22);
+    int pad = 20;
     int tw = LV_MAX(1, mw - 2 * pad);
-    int tr_h = epd_ui_touch(66);
-    int tr_y = mh - tr_h - epd_ui_px(18);
-    int badge_s = epd_ui_px(54);
-    int info_top = epd_ui_px(22) + badge_s + epd_ui_px(18);
-    int info_h = LV_MAX(body_font->line_height, tr_y - info_top - epd_ui_px(10));
+    int tr_h = 60;
+    int tr_y = mh - tr_h - 14;
+    int badge_s = 50;
+    int info_top = pad + badge_s + 10;
+    int info_h = LV_MAX(body_font->line_height, tr_y - info_top - 8);
 
     lv_obj_set_style_text_font(center.title, body_font, 0);
     lv_obj_set_style_text_font(center.artist, cap_font, 0);
 
     if (center.has_media) {
-        int block_h = body_font->line_height + epd_ui_px(8) + cap_font->line_height;
+        int block_h = body_font->line_height + 6 + cap_font->line_height;
         int y0 = info_top + LV_MAX(0, (info_h - block_h) / 2);
         lv_obj_set_style_text_align(center.title, LV_TEXT_ALIGN_LEFT, 0);
         lv_obj_set_style_text_color(center.title, BLOOM_COLOR_INK, 0);
         lv_obj_set_pos(center.title, pad, y0);
         lv_obj_set_size(center.title, tw, body_font->line_height);
-        lv_obj_set_pos(center.artist, pad, y0 + body_font->line_height + epd_ui_px(8));
+        lv_obj_set_pos(center.artist, pad, y0 + body_font->line_height + 6);
         lv_obj_set_size(center.artist, tw, cap_font->line_height);
         lv_obj_remove_flag(center.artist, LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -903,7 +906,7 @@ static void center_notice_layout(notice_row_t *row, int x, int y, int width, int
 
     lv_obj_set_pos(row->panel, x, y);
     lv_obj_set_size(row->panel, width, height);
-    lv_obj_set_style_radius(row->panel, epd_ui_px(CC_RADIUS_CARD), 0);
+    lv_obj_set_style_radius(row->panel, CC_RADIUS_CARD, 0);
     picture_fit(row->icon, icon);
     lv_obj_set_pos(row->icon, pad_x, (height - icon) / 2);
 
@@ -925,10 +928,21 @@ static void center_notice_layout(notice_row_t *row, int x, int y, int width, int
 
 static void center_layout(void)
 {
-    int margin = 28;
-    int content_w = SCREEN_W - 2 * margin; /* 628px */
-    int gap = 16;
-    int card_r = epd_ui_px(CC_RADIUS_CARD);
+    /* Strict HyperOS 4-column mathematical grid on 684x1216:
+     *   col_w = 124 (1-col circle / vertical slider), col_gap = 34 (G/D = 0.274),
+     *   two_col = 2 * col_w + col_gap = 282 (2-col hero tile / square media card),
+     *   content_w = 4 * col_w + 3 * col_gap = 598, margin = (684 - 598) / 2 = 43.
+     *   col_x = {43, 201, 359, 517} -> sliders align edge-to-edge with cols 2 & 3 circles. */
+    const int col_w = 124;
+    const int col_gap = 34;
+    const int two_col = 2 * col_w + col_gap; /* 282px */
+    const int content_w = 4 * col_w + 3 * col_gap; /* 598px */
+    const int margin = (SCREEN_W - content_w) / 2; /* 43px */
+    const int row_gap = 28;
+    const int card_r = CC_RADIUS_CARD;
+    int col_x[4];
+    for (unsigned i = 0; i < 4; ++i) col_x[i] = margin + (int)i * (col_w + col_gap);
+
     const lv_font_t *tab_font = epd_app_font_role(EPD_FONT_SUBTITLE);
     const lv_font_t *body_font = epd_app_font_role(EPD_FONT_BODY);
     const lv_font_t *small_font = epd_app_font_role(EPD_FONT_SMALL);
@@ -965,7 +979,7 @@ static void center_layout(void)
     }
 
     if (!center.notifications) {
-        center_button_layout(center.lock, SCREEN_W - margin - 2 * btn_s - 12,
+        center_button_layout(center.lock, SCREEN_W - margin - 2 * btn_s - 14,
                              top + (header_h - btn_s) / 2, btn_s, btn_s, 30);
         center_button_layout(center.settings, SCREEN_W - margin - btn_s,
                              top + (header_h - btn_s) / 2, btn_s, btn_s, 30);
@@ -980,7 +994,7 @@ static void center_layout(void)
         lv_obj_center(lbl);
     }
 
-    top += header_h + 20;
+    top += header_h + 24;
 
     /* Footer error & bottom pill grabber */
     int handle_w = epd_ui_px(180);
@@ -1020,9 +1034,9 @@ static void center_layout(void)
 
         int avail_h = pager_y - top - epd_ui_px(12);
         int row_h = LV_MAX(epd_ui_px(116), body_font->line_height + small_font->line_height + epd_ui_px(36));
-        int row_gap = gap;
-        int pitch = row_h + row_gap;
-        center.page_rows = LV_CLAMP(1, (avail_h + row_gap) / pitch, NOTICE_ROWS);
+        int list_gap = 20;
+        int pitch = row_h + list_gap;
+        center.page_rows = LV_CLAMP(1, (avail_h + list_gap) / pitch, NOTICE_ROWS);
         for (unsigned i = 0; i < NOTICE_ROWS; ++i)
             center_notice_layout(&center.rows[i], margin, top + (int)i * pitch, content_w, row_h);
 
@@ -1034,88 +1048,83 @@ static void center_layout(void)
     }
     else
     {
-        /* ── Row 1: 2 Wide Connectivity Hero Tiles (Wi-Fi | Bluetooth) ── */
-        int half_w = (content_w - gap) / 2; /* 306px */
-        int hero_h = LV_MAX(112, body_font->line_height + cap_font->line_height + epd_ui_px(40));
+        /* ── Row 1: 2 Wide Connectivity Hero Tiles (cols 0-1 | cols 2-3) ── */
+        int hero_h = LV_MAX(114, body_font->line_height + cap_font->line_height + epd_ui_px(40));
         int hero_icon_s = 44;
         for (unsigned i = 0; i < 2; ++i)
         {
             tile_t *t = &center.tiles[i];
-            int hx = margin + (int)i * (half_w + gap);
+            int hx = col_x[i * 2];
             lv_obj_set_pos(t->panel, hx, top);
-            lv_obj_set_size(t->panel, half_w, hero_h);
+            lv_obj_set_size(t->panel, two_col, hero_h);
             lv_obj_set_style_radius(t->panel, card_r, 0);
 
             picture_fit(t->img, hero_icon_s);
-            lv_obj_set_pos(t->img, epd_ui_px(20), (hero_h - hero_icon_s) / 2);
+            lv_obj_set_pos(t->img, 24, (hero_h - hero_icon_s) / 2);
 
-            int tx = epd_ui_px(20) + hero_icon_s + epd_ui_px(14);
-            int tw = LV_MAX(1, half_w - tx - epd_ui_px(18));
-            int th = body_font->line_height + epd_ui_px(4) + cap_font->line_height;
-            int ty = LV_MAX(epd_ui_px(8), (hero_h - th) / 2);
+            int tx = 24 + hero_icon_s + 14;
+            int tw = LV_MAX(1, two_col - tx - 18);
+            int th = body_font->line_height + 4 + cap_font->line_height;
+            int ty = LV_MAX(8, (hero_h - th) / 2);
             lv_obj_set_style_text_font(t->title, body_font, 0);
             lv_obj_set_pos(t->title, tx, ty);
             lv_obj_set_size(t->title, tw, body_font->line_height);
             lv_obj_set_style_text_font(t->sub, cap_font, 0);
-            lv_obj_set_pos(t->sub, tx, ty + body_font->line_height + epd_ui_px(4));
+            lv_obj_set_pos(t->sub, tx, ty + body_font->line_height + 4);
             lv_obj_set_size(t->sub, tw, cap_font->line_height);
         }
-        top += hero_h + gap;
+        top += hero_h + row_gap;
 
-        /* ── Row 2: HyperOS 2x2 Block (Media Square Left + 2 Vertical Sliders Right) ── */
-        int mid_h = half_w; /* 306px square media card & matching tall vertical sliders */
-        lv_obj_set_pos(center.media_panel, margin, top);
-        lv_obj_set_size(center.media_panel, half_w, mid_h);
+        /* ── Row 2: HyperOS 2x2 Block (Media Square cols 0-1 + Brightness col 2 + Volume col 3) ── */
+        int mid_h = two_col; /* 282x282 square media card & matching 124x282 vertical sliders */
+        lv_obj_set_pos(center.media_panel, col_x[0], top);
+        lv_obj_set_size(center.media_panel, two_col, mid_h);
         lv_obj_set_style_radius(center.media_panel, card_r, 0);
 
-        int m_badge = epd_ui_px(54);
-        lv_obj_set_pos(center.media_badge, epd_ui_px(22), epd_ui_px(22));
+        int m_pad = 20;
+        int m_badge = 50;
+        lv_obj_set_pos(center.media_badge, m_pad, m_pad);
         lv_obj_set_size(center.media_badge, m_badge, m_badge);
-        lv_obj_set_style_radius(center.media_badge, bloom_inner_radius(card_r, epd_ui_px(12)), 0);
+        lv_obj_set_style_radius(center.media_badge, card_r - m_pad, 0); /* exact concentric 14px */
         picture_fit(center.media_icon, 32);
         lv_obj_center(center.media_icon);
 
-        int tr_h = epd_ui_touch(66);
-        int tr_y = mid_h - tr_h - epd_ui_px(18);
-        int tr_pad = epd_ui_px(14);
-        int tr_w = (half_w - 2 * tr_pad) / 3;
+        int tr_h = 60;
+        int tr_y = mid_h - tr_h - 14;
+        int tr_pad = 12;
+        int tr_w = (two_col - 2 * tr_pad) / 3; /* 86px each -> exact 282px symmetry */
         lv_obj_t *transport[3] = {center.previous, center.play, center.next};
         int tr_icons[3] = {40, 44, 40};
         for (unsigned i = 0; i < 3; ++i)
             center_button_layout(transport[i], tr_pad + (int)i * tr_w, tr_y, tr_w, tr_h, tr_icons[i]);
         media_text_layout();
 
-        int slider_x0 = margin + half_w + gap;
-        int slider_w = (half_w - gap) / 2; /* 145px */
-        lv_obj_set_pos(center.light_slider, slider_x0, top);
-        lv_obj_set_size(center.light_slider, slider_w, mid_h);
+        lv_obj_set_pos(center.light_slider, col_x[2], top);
+        lv_obj_set_size(center.light_slider, col_w, mid_h);
         lv_obj_refresh_ext_draw_size(center.light_slider);
-        lv_obj_set_pos(center.volume_slider, slider_x0 + slider_w + gap, top);
-        lv_obj_set_size(center.volume_slider, half_w - slider_w - gap, mid_h);
+        lv_obj_set_pos(center.volume_slider, col_x[3], top);
+        lv_obj_set_size(center.volume_slider, col_w, mid_h);
         lv_obj_refresh_ext_draw_size(center.volume_slider);
 
-        top += mid_h + 24;
+        top += mid_h + row_gap;
 
-        /* ── Row 3: HyperOS 4-Column Circular Quick Action Row ── */
-        int circle_d = 124;
-        int circle_gap = (content_w - 4 * circle_d) / 3; /* 44px -> exact 628px span */
+        /* ── Row 3: HyperOS 4-Column Circular Quick Action Row (aligned to cols 0..3) ── */
         for (unsigned i = 0; i < 4; ++i)
         {
             tile_t *t = &center.tiles[TILE_TONE + i];
-            int cx = margin + (int)i * (circle_d + circle_gap);
-            lv_obj_set_pos(t->panel, cx, top);
-            lv_obj_set_size(t->panel, circle_d, circle_d);
+            lv_obj_set_pos(t->panel, col_x[i], top);
+            lv_obj_set_size(t->panel, col_w, col_w);
             lv_obj_set_style_radius(t->panel, LV_RADIUS_CIRCLE, 0);
             if (t->img) {
                 picture_fit(t->img, 58);
                 lv_obj_center(t->img);
             }
         }
-        top += circle_d + 24;
+        top += col_w + row_gap;
 
-        /* ── Row 4: Up to 2 latest notification preview cards ── */
+        /* ── Row 4: Up to 2 latest notification preview cards (aligned to cols 0..3) ── */
         int avail = error_y - top - epd_ui_px(10);
-        int n_gap = gap;
+        int n_gap = 20;
         int n_h = LV_MIN(epd_ui_px(118), LV_MAX(epd_ui_px(84), (avail - n_gap) / CONTROLS_NOTICE_PREVIEW));
         for (unsigned i = 0; i < CONTROLS_NOTICE_PREVIEW; ++i)
             center_notice_layout(&center.rows[i], margin, top + (int)i * (n_h + n_gap), content_w, n_h);
