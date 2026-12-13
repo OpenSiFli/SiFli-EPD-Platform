@@ -135,7 +135,14 @@ def bundle_symbols(firmware_dir, symbols_dir, board_slug, ver_tag):
     }
 
 
-def bundle_release(firmware_dir, output_dir, nm=None, version=None, symbols_dir=None):
+def bundle_release(
+    firmware_dir,
+    output_dir,
+    nm=None,
+    version=None,
+    symbols_dir=None,
+    requires_factory_flash=False,
+):
     firmware_dir = Path(firmware_dir).resolve()
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -196,6 +203,10 @@ def bundle_release(firmware_dir, output_dir, nm=None, version=None, symbols_dir=
                 bundled_paths.add(arc)
         if not has_factory_fs and 'fs_root' in images:
             images.pop('fs_root')
+        if requires_factory_flash and not has_factory_fs:
+            raise ValueError(
+                '--requires-factory-flash requires a factory fs_root.bin image (build with STORAGE_IMAGE=1)'
+            )
         preserve = json.loads(json.dumps(cfg))
         preserve['write_flash']['files'] = [
             f for f in preserve['write_flash'].get('files', [])
@@ -221,6 +232,7 @@ def bundle_release(firmware_dir, output_dir, nm=None, version=None, symbols_dir=
         'platform_commit': profile.get('platform_commit', ''),
         'sdk_commit': profile.get('sdk_commit', ''),
         'has_factory_fs_image': has_factory_fs,
+        'requires_factory_flash': bool(requires_factory_flash),
         'images': public_images,
         'sdk_zip': sdk_zip.name,
         'sdk_zip_sha256': sdk_info['zip_sha256'],
@@ -232,7 +244,8 @@ def bundle_release(firmware_dir, output_dir, nm=None, version=None, symbols_dir=
             zf.write(src_path, arcname=arc)
         if cfg is not None:
             zf.writestr('sftool_param.json', json.dumps(cfg, indent=2) + '\n')
-            zf.writestr('sftool_param_preserve_data.json', json.dumps(preserve, indent=2) + '\n')
+            if not requires_factory_flash:
+                zf.writestr('sftool_param_preserve_data.json', json.dumps(preserve, indent=2) + '\n')
         for extra in ('app-profile.json', 'epd_app_profile.h'):
             p = firmware_dir / extra
             if p.is_file():
@@ -270,9 +283,20 @@ def main():
     parser.add_argument('--symbols-dir', type=Path,
                         help='Optional separate directory for private debug symbols ZIP')
     parser.add_argument('--nm')
+    parser.add_argument(
+        '--requires-factory-flash',
+        action='store_true',
+        help='Mark this release as incompatible with preserve-data upgrade (omits sftool_param_preserve_data.json)',
+    )
     args = parser.parse_args()
     result = bundle_release(
-        args.firmware, args.output, nm=args.nm, version=args.version, symbols_dir=args.symbols_dir)
+        args.firmware,
+        args.output,
+        nm=args.nm,
+        version=args.version,
+        symbols_dir=args.symbols_dir,
+        requires_factory_flash=args.requires_factory_flash,
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
