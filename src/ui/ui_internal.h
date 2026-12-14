@@ -94,6 +94,7 @@ bool settings_action(int *target);
 void settings_resume(void);
 void settings_pause(void);
 void settings_process(void);
+uint32_t settings_next_delay(uint32_t delay);
 void settings_stop(void);
 void settings_restore_focus(void);
 void settings_more_create(lv_obj_t *screen);

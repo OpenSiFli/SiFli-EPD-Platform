@@ -199,6 +199,7 @@ static const char *ui_settings_option(int id,unsigned i) {(void)id;(void)i;retur
 static bool settings_wireless_handles(int id) {(void)id;return false;}
 static void settings_wireless_resume(void) {}
 static void settings_wireless_restore_focus(void) {}
+static uint32_t settings_wireless_next_delay(uint32_t delay) {return delay;}
 static void settings_wireless_stop(void) {}
 static void network_snapshot(network_snapshot_t *s) {*s=(network_snapshot_t){true,NETWORK_WIFI};}
 static void frontlight_get(frontlight_snapshot_t *s) {*s=(frontlight_snapshot_t){0};}

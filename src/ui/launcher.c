@@ -784,6 +784,13 @@ void launcher_process(void)
     epd_refresh_process();
 }
 
+uint32_t launcher_next_delay(uint32_t delay)
+{
+    if (!initialized || !current || !current->foreground || board_power_pending()) return delay;
+    if (pending_page != NAV_IDLE) return 0u;
+    return settings_next_delay(delay);
+}
+
 bool launcher_storage_process(void)
 {
     static uint32_t observed_revision;

@@ -355,6 +355,7 @@ int main(void)
 #endif
         uint32_t ms = epd_power_display_parked() ? UINT32_MAX :
             ui_app_next_delay(epd_ui_schedule_next_delay());
+        if (!epd_power_display_parked()) ms = launcher_next_delay(ms);
         ms = app_service_ui_delay(ms);
         ms = epd_power_next_delay(ms);
         epd_power_wait(ms);

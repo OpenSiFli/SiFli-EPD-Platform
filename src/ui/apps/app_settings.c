@@ -1555,6 +1555,13 @@ void settings_process(void)
          current->id == UI_PAGE_DISPLAY_SETTINGS)) settings_resume();
 }
 
+uint32_t settings_next_delay(uint32_t delay)
+{
+    if (!current || !current->foreground) return delay;
+    if (settings_wireless_handles(current->id)) return settings_wireless_next_delay(delay);
+    return delay;
+}
+
 void settings_pause(void)
 {
     if (current && settings_wireless_handles(current->id)) settings_wireless_pause();

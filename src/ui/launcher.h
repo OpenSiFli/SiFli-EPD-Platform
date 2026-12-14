@@ -22,6 +22,7 @@ typedef struct
 bool launcher_init(void);
 void launcher_set_status(const launcher_status_t *status);
 void launcher_process(void);
+uint32_t launcher_next_delay(uint32_t delay);
 bool launcher_storage_process(void);
 void launcher_open(ui_page_id_t page);
 ui_page_id_t launcher_current_page(void);

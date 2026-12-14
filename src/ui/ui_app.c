@@ -31,7 +31,7 @@
 
 static launcher_status_t published;
 static uint32_t last_status_tick, status_period;
-static uint32_t status_summary_revision, status_locale_revision;
+static uint32_t status_summary_revision, status_locale_revision, status_event_revision;
 static bool status_dirty, status_ready, service_deferred;
 
 void ui_app_status_changed(void)
@@ -39,8 +39,17 @@ void ui_app_status_changed(void)
     rt_base_t level = rt_hw_interrupt_disable();
     bool notify = !status_dirty;
     status_dirty = true;
+    ++status_event_revision;
     rt_hw_interrupt_enable(level);
     if (notify) epd_power_notify();
+}
+
+uint32_t ui_app_status_revision(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    uint32_t rev = status_event_revision;
+    rt_hw_interrupt_enable(level);
+    return rev;
 }
 
 void ui_app_set_recent_reading(const char *title, int percent)

@@ -33,7 +33,7 @@ typedef struct {
     bool entry_scan_pending, entry_scan_attempted, layout_pending;
     int *keys, focus_key, confirmation;
     size_t key_count;
-    uint32_t poll, locale, scale, confirmation_serial, entry_scan_tick;
+    uint32_t poll, locale, scale, confirmation_serial, entry_scan_tick, status_revision;
     int32_t bottom;
     rt_err_t read_error;
 } wireless_page_t;
@@ -487,9 +487,11 @@ void settings_wireless_resume(void)
     wireless_page_t *view = wireless_page();
     if (!view || !view->list || current->popup) return;
     if (!is_wifi()) btpan_set_discoverable(true);
+    uint32_t status_rev = ui_app_status_revision();
     read_snapshot(view);
     rt_err_t scan_error;
     entry_scan(view, &scan_error);
+    view->status_revision = status_rev;
     const char *title = is_wifi() ? view->detail ? view->selected_title :
         view->advanced ? epd_get_str(wireless_advanced) :
         view->saved_networks ? epd_get_str(wireless_saved_networks) : "WLAN" : epd_get_str(wireless_bluetooth);
@@ -801,6 +803,46 @@ bool settings_wireless_action(int *request)
     return true;
 }
 
+static uint32_t wireless_remaining_ms(uint32_t since, uint32_t interval)
+{
+    uint32_t elapsed = lv_tick_elaps(since);
+    return elapsed < interval ? interval - elapsed : 0u;
+}
+
+uint32_t settings_wireless_next_delay(uint32_t delay)
+{
+    wireless_page_t *view = wireless_page();
+    if (!view || !current->foreground || current->popup || pending_page != NAV_IDLE) return delay;
+    if (view->layout_pending)
+    {
+        uint32_t rem = wireless_remaining_ms(view->poll, 500u);
+        if (!rem && !lv_refreshing_done()) rem = 50u;
+        return rem < delay ? rem : delay;
+    }
+    if (view->editing) return delay;
+    if (ui_app_status_revision() != view->status_revision)
+    {
+        uint32_t wait = lv_refreshing_done() ? 0u : 50u;
+        return wait < delay ? wait : delay;
+    }
+    bool scan_wait = view->entry_scan_pending && !view->detail && !view->saved_networks && !view->advanced;
+    bool active = is_wifi()
+        ? (view->wifi.busy || view->wifi.scanning ||
+           (scan_wait && view->wifi.available && view->wifi.enabled))
+        : (view->bluetooth.busy || view->bluetooth.scanning ||
+           (view->bluetooth.enabled && !view->bluetooth.ready) ||
+           (scan_wait && view->bluetooth.supported && view->bluetooth.enabled));
+    if (!active) return delay;
+    uint32_t rem = wireless_remaining_ms(view->poll, 500u);
+    if (scan_wait && view->entry_scan_attempted)
+    {
+        uint32_t scan_rem = wireless_remaining_ms(view->entry_scan_tick, 500u);
+        if (scan_rem > rem) rem = scan_rem;
+    }
+    if (!rem && !lv_refreshing_done()) rem = 50u;
+    return rem < delay ? rem : delay;
+}
+
 void settings_wireless_process(void)
 {
     wireless_page_t *view = wireless_page();
@@ -808,8 +850,12 @@ void settings_wireless_process(void)
     if (view->layout_pending && lv_tick_elaps(view->poll) < 500) return;
     if (view->layout_pending || view->locale != epd_locale_revision() || view->scale != epd_ui_scale_revision() ||
         view->bottom != ui_shell_content_bottom()) { settings_wireless_resume(); return; }
-    if (view->editing || lv_tick_elaps(view->poll) < 500) return;
+    if (view->editing) return;
+    uint32_t status_rev = ui_app_status_revision();
+    bool status_changed = status_rev != view->status_revision;
+    if (!status_changed && lv_tick_elaps(view->poll) < 500) return;
     view->poll = lv_tick_get();
+    view->status_revision = status_rev;
     bool changed = read_snapshot(view);
     rt_err_t scan_error;
     changed = entry_scan(view, &scan_error) || changed;

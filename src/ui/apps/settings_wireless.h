@@ -10,6 +10,7 @@ void settings_wireless_create(lv_obj_t *screen);
 void settings_wireless_resume(void);
 void settings_wireless_pause(void);
 void settings_wireless_process(void);
+uint32_t settings_wireless_next_delay(uint32_t delay);
 void settings_wireless_stop(void);
 void settings_wireless_delete(void);
 bool settings_wireless_action(int *request);
