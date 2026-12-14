@@ -279,7 +279,42 @@ static bool parse_coordinate(cJSON *city, const char *name, int limit, int32_t *
     return true;
 }
 
-static bool lookup_city(weather_config_t *cfg, const char *location)
+static bool str_ends_with(const char *s, const char *suffix)
+{
+    if (!s || !suffix) return false;
+    size_t slen = strlen(s), suflen = strlen(suffix);
+    return slen >= suflen && memcmp(s + slen - suflen, suffix, suflen) == 0;
+}
+
+static bool url_encode(char *dst, size_t cap, const char *src)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    if (!dst || cap == 0 || !src) return false;
+    size_t out = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p; ++p)
+    {
+        unsigned char c = *p;
+        bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                    c == '.' || c == '~' || c == ',';
+        if (safe)
+        {
+            if (out + 1 >= cap) return false;
+            dst[out++] = (char)c;
+        }
+        else
+        {
+            if (out + 3 >= cap) return false;
+            dst[out++] = '%';
+            dst[out++] = hex[c >> 4];
+            dst[out++] = hex[c & 0x0Fu];
+        }
+    }
+    dst[out] = '\0';
+    return out > 0;
+}
+
+static bool lookup_city_query(weather_config_t *cfg, const char *location, const char *adm)
 {
     weather_retry_t *retry = &retries[WEATHER_LOOKUP];
     weather_retry_start(retry, rt_tick_get(), true);
@@ -288,9 +323,19 @@ static bool lookup_city(weather_config_t *cfg, const char *location)
         rt_snprintf(server_detail, sizeof(server_detail), "stage=city-cooldown");
         return false;
     }
-    bool is_coord = location && strchr(location, ',') != NULL;
-    char path[128], returned_id[WEATHER_CITY_ID_MAX];
-    rt_snprintf(path, sizeof(path), "/geo/v2/city/lookup?location=%s&number=1&lang=zh", location);
+    bool is_id = weather_city_id_valid(location);
+    char loc_enc[192], adm_enc[192];
+    if (!url_encode(loc_enc, sizeof(loc_enc), location))
+    {
+        rt_snprintf(server_detail, sizeof(server_detail), "stage=city-encode");
+        return false;
+    }
+    char path[512], returned_id[WEATHER_CITY_ID_MAX];
+    if (adm && adm[0] && url_encode(adm_enc, sizeof(adm_enc), adm))
+        rt_snprintf(path, sizeof(path), "/geo/v2/city/lookup?location=%s&adm=%s&number=1&lang=zh",
+                    loc_enc, adm_enc);
+    else
+        rt_snprintf(path, sizeof(path), "/geo/v2/city/lookup?location=%s&number=1&lang=zh", loc_enc);
     cJSON *root = get_json(cfg, path);
     cJSON *cities = cJSON_GetObjectItemCaseSensitive(root, "location");
     cJSON *city = cJSON_GetArrayItem(cities, 0);
@@ -304,7 +349,7 @@ static bool lookup_city(weather_config_t *cfg, const char *location)
     }
     if (!copy_string(returned_id, sizeof(returned_id), city, "id") ||
         !weather_city_id_valid(returned_id) ||
-        (!is_coord && strcmp(location, returned_id)))
+        (is_id && strcmp(location, returned_id)))
     {
         LOG_W("stage=city-id missing or mismatched ID");
         rt_snprintf(server_detail, sizeof(server_detail), "stage=city-id");
@@ -337,6 +382,11 @@ finish:
     return ok;
 }
 
+static bool lookup_city(weather_config_t *cfg, const char *location)
+{
+    return lookup_city_query(cfg, location, NULL);
+}
+
 static bool try_auto_locate(weather_config_t *cfg, bool fetch_if_uncached)
 {
     if (!cfg || cfg->manual_city || !weather_config_valid(cfg)) return false;
@@ -347,6 +397,21 @@ static bool try_auto_locate(weather_config_t *cfg, bool fetch_if_uncached)
     memset(&geo, 0, sizeof(geo));
     if (!epd_cloud_get_cached_geo(&geo) && fetch_if_uncached)
         (void)epd_cloud_fetch_geo_ip(&geo);
+
+    /* Prefer city-name lookup so city-level IP geolocation resolves to the city
+     * itself (e.g. "南京" 101190101) instead of snapping to a downtown district. */
+    if (geo.valid && geo.city[0] && !str_ends_with(geo.city, "\xE7\x9C\x81"))
+    {
+        const char *adm = (geo.adm1[0] && strcmp(geo.adm1, geo.city) != 0) ? geo.adm1 : NULL;
+        if (lookup_city_query(cfg, geo.city, adm))
+        {
+            LOG_I("auto-located city=%s (%s) from name=%s", cfg->city, cfg->city_id, geo.city);
+            return true;
+        }
+        if (!weather_cancelled() && request_failure.error != WEATHER_ERROR_RATE_LIMIT &&
+            request_failure.error != WEATHER_ERROR_REJECTED)
+            memset(&retries[WEATHER_LOOKUP], 0, sizeof(retries[WEATHER_LOOKUP]));
+    }
 
     if (geo.valid && (geo.lon != 0.0 || geo.lat != 0.0))
     {
