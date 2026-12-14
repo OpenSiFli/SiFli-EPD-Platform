@@ -459,7 +459,7 @@ static bool entry_scan(wireless_page_t *view, rt_err_t *error)
     if (!view->entry_scan_pending || view->read_error || !current->foreground ||
         current->popup || storage_changing() || pending_page != NAV_IDLE ||
         view->detail || view->saved_networks || view->advanced || view->editing) return false;
-    if (!is_wifi() && view->bluetooth.scanning)
+    if (is_wifi() ? view->wifi.scanning : view->bluetooth.scanning)
     {
         view->entry_scan_pending = false;
         return false;

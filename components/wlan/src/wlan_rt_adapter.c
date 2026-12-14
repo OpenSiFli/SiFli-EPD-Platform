@@ -231,6 +231,49 @@ static rt_err_t adapter_scan_existing(int vif_index, const char *ssid)
     return result < 0 ? -RT_ERROR : RT_EOK;
 }
 
+#ifdef RT_LWIP_TCPTHREAD_PRIORITY
+#define SCAN_BOOST_PRIORITY ((rt_uint8_t)(RT_LWIP_TCPTHREAD_PRIORITY + 2))
+#else
+#define SCAN_BOOST_PRIORITY ((rt_uint8_t)RT_THREAD_PRIORITY_HIGH)
+#endif
+
+/* The vendor host library's fhost_scan()/fhost_super_scan() clears the global
+ * scan table in fhost_scan_start() only after fhost_cntrl has already sent
+ * SCANU_START_REQ to firmware. Keep the scanning thread directly below
+ * fhost_cntrl (and above UI/EPD rendering) while the host scan runs so UI
+ * redraws cannot delay fhost_scan_start() into wiping early-channel results. */
+static rt_uint8_t scan_boost_enter(rt_thread_t *thread_out)
+{
+    rt_thread_t self = rt_thread_self();
+    rt_uint8_t target = SCAN_BOOST_PRIORITY;
+    rt_base_t level;
+    rt_uint8_t saved;
+    *thread_out = RT_NULL;
+    if (!self)
+        return 0;
+    level = rt_hw_interrupt_disable();
+    saved = self->current_priority;
+    rt_hw_interrupt_enable(level);
+    if (saved <= target)
+        return saved;
+    if (rt_thread_control(self, RT_THREAD_CTRL_CHANGE_PRIORITY, &target) == RT_EOK)
+        *thread_out = self;
+    return saved;
+}
+
+static void scan_boost_leave(rt_thread_t thread, rt_uint8_t saved)
+{
+    rt_base_t level;
+    rt_bool_t restore;
+    if (!thread)
+        return;
+    level = rt_hw_interrupt_disable();
+    restore = thread->current_priority == SCAN_BOOST_PRIORITY;
+    rt_hw_interrupt_enable(level);
+    if (restore)
+        (void)rt_thread_control(thread, RT_THREAD_CTRL_CHANGE_PRIORITY, &saved);
+}
+
 static rt_err_t adapter_scan(struct rt_wlan_device *wlan, struct rt_scan_info *filter)
 {
     rt_err_t result;
@@ -238,6 +281,8 @@ static rt_err_t adapter_scan(struct rt_wlan_device *wlan, struct rt_scan_info *f
     unsigned i;
     struct aic_netif_info interface;
     char ssid[WIFI_MAX_SSID_LEN + 1] = {0};
+    rt_thread_t boosted = RT_NULL;
+    rt_uint8_t saved_priority = 0;
     if (adapter_index(wlan) || !(enabled_roles & WLAN_ROLE_STA))
         return -RT_EIO;
     if (filter && (filter->ssid.len > WIFI_MAX_SSID_LEN ||
@@ -254,6 +299,7 @@ static rt_err_t adapter_scan(struct rt_wlan_device *wlan, struct rt_scan_info *f
     if (filter && filter->ssid.len &&
         !memchr(filter->ssid.val, 0, filter->ssid.len))
         memcpy(ssid, filter->ssid.val, filter->ssid.len);
+    saved_priority = scan_boost_enter(&boosted);
     if (aic_netif_get_info(AIC_IF_ROLE_STA, &interface) == 0 &&
         interface.vif_idx >= 0 && interface.net_if)
         result = adapter_scan_existing(interface.vif_idx, ssid);
@@ -261,6 +307,7 @@ static rt_err_t adapter_scan(struct rt_wlan_device *wlan, struct rt_scan_info *f
         result = driver_result(aic_wifi_super_scan((uint8_t *)ssid));
     else
         result = driver_result(aic_wifi_scan());
+    scan_boost_leave(boosted, saved_priority);
     if (result == RT_EOK && !(cancelled_operations & WLAN_CANCEL_SCAN))
     {
         memset(scan_results, 0, sizeof(*scan_results));

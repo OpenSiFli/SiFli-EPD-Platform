@@ -59,6 +59,21 @@ SCAN = r'''
 #define RT_802_11_BAND_2_4GHZ 2
 #define RT_WLAN_DEV_EVT_SCAN_REPORT 1
 #define RT_WLAN_DEV_EVT_SCAN_DONE 2
+#define RT_LWIP_TCPTHREAD_PRIORITY 10
+#define RT_THREAD_CTRL_CHANGE_PRIORITY 1
+#define SCAN_BOOST_PRIORITY ((rt_uint8_t)(RT_LWIP_TCPTHREAD_PRIORITY + 2))
+struct mock_rt_thread { rt_uint8_t current_priority; };
+typedef struct mock_rt_thread *rt_thread_t;
+static struct mock_rt_thread mock_thread = {20};
+static rt_uint8_t observed_scan_priority, inject_pi_priority;
+static unsigned prio_changes;
+static rt_thread_t rt_thread_self(void) {return &mock_thread;}
+static rt_err_t rt_thread_control(rt_thread_t t, int cmd, void *arg) {
+    CHECK(t == &mock_thread && cmd == RT_THREAD_CTRL_CHANGE_PRIORITY && arg);
+    t->current_priority = *(rt_uint8_t *)arg;
+    ++prio_changes;
+    return RT_EOK;
+}
 struct rt_wlan_device {int index;};
 struct ssid {unsigned len; char val[33];};
 struct rt_scan_info {struct ssid ssid; int channel_min,channel_max; uint8_t bssid[6];};
@@ -81,9 +96,14 @@ static void epd_app_free(void *p) {free(p);}
 static int aic_netif_get_info(int role,struct aic_netif_info *i) {CHECK(role==0);i->vif_idx=0;i->net_if=&control;return have_vif?0:-1;}
 static struct fhost_cntrl_link *fhost_cntrl_cfgrwnx_link_open(void) {return link_fail?NULL:&control;}
 static void fhost_cntrl_cfgrwnx_link_close(struct fhost_cntrl_link *p) {CHECK(p==&control);}
-static int fhost_scan(struct fhost_cntrl_link *p,int vif,int *freqs) {CHECK(p==&control&&vif==0&&!freqs);++scan_calls;return scan_result;}
-static int aic_wifi_scan(void) {++temp_calls;return scan_result;}
-static int aic_wifi_super_scan(uint8_t *s) {++temp_super_calls;strcpy(requested_ssid,(char*)s);return scan_result;}
+static int fhost_scan(struct fhost_cntrl_link *p,int vif,int *freqs) {
+    CHECK(p==&control&&vif==0&&!freqs);
+    observed_scan_priority=mock_thread.current_priority;
+    if(inject_pi_priority) mock_thread.current_priority=inject_pi_priority;
+    ++scan_calls;return scan_result;
+}
+static int aic_wifi_scan(void) {observed_scan_priority=mock_thread.current_priority;++temp_calls;return scan_result;}
+static int aic_wifi_super_scan(uint8_t *s) {observed_scan_priority=mock_thread.current_priority;++temp_super_calls;strcpy(requested_ssid,(char*)s);return scan_result;}
 static void aic_wifi_getscan(wifi_ap_list_t *p) {p->ap_count=1;p->ap_info[0].channel=48;}
 static int scan_matches(const struct rt_scan_info *f,const wifi_ap_info_t *p) {(void)f;(void)p;return 1;}
 static int scan_security(unsigned a) {return (int)a;}
@@ -92,20 +112,25 @@ static void indicate(struct rt_wlan_device *d,int evt) {(void)d;CHECK(evt==2);++
 '''
 
 SCAN_MAIN = r'''
-static void reset(void) {scan_calls=super_calls=temp_calls=temp_super_calls=done=reports=alloc_fail=link_fail=scan_result=cancelled_operations=0;}
+static void reset(void) {scan_calls=super_calls=temp_calls=temp_super_calls=done=reports=alloc_fail=link_fail=scan_result=cancelled_operations=0;observed_scan_priority=0;inject_pi_priority=0;prio_changes=0;mock_thread.current_priority=20;}
 int main(void) {
     struct rt_wlan_device dev={0}; struct rt_scan_info filter={0};
     have_vif=1; reset(); CHECK(adapter_scan(&dev,NULL)==0&&scan_calls==1&&temp_calls==0&&done==1&&reports==1);
+    CHECK(observed_scan_priority==SCAN_BOOST_PRIORITY&&mock_thread.current_priority==20&&prio_changes==2);
     /* A retained, disconnected STA follows the same path as an associated STA. */
     reset(); filter.ssid.len=6;memcpy(filter.ssid.val,"hidden",6);
     CHECK(adapter_scan(&dev,&filter)==0&&super_calls==1&&temp_super_calls==0&&!strcmp(requested_ssid,"hidden"));
-    reset();scan_result=-1;CHECK(adapter_scan(&dev,NULL)<0&&reports==0&&done==1);
-    reset();link_fail=1;CHECK(adapter_scan(&dev,NULL)<0&&done==1&&scan_calls==0);
-    reset();alloc_fail=1;CHECK(adapter_scan(&dev,NULL)==-RT_ENOMEM&&done==1);
-    reset();cancelled_operations=1;CHECK(adapter_scan(&dev,NULL)==-RT_EBUSY&&reports==0&&done==1);
-    reset();have_vif=0;CHECK(adapter_scan(&dev,NULL)==0&&temp_calls==1&&scan_calls==0);
-    reset();CHECK(adapter_scan(&dev,&filter)==0&&temp_super_calls==1&&super_calls==0);
-    puts("WLAN existing/disconnected/directed/temporary scan regressions passed");return 0;
+    CHECK(observed_scan_priority==SCAN_BOOST_PRIORITY&&mock_thread.current_priority==20&&prio_changes==2);
+    reset();scan_result=-1;CHECK(adapter_scan(&dev,NULL)<0&&reports==0&&done==1&&mock_thread.current_priority==20);
+    reset();link_fail=1;CHECK(adapter_scan(&dev,NULL)<0&&done==1&&scan_calls==0&&mock_thread.current_priority==20);
+    reset();alloc_fail=1;CHECK(adapter_scan(&dev,NULL)==-RT_ENOMEM&&done==1&&mock_thread.current_priority==20&&prio_changes==0);
+    reset();cancelled_operations=1;CHECK(adapter_scan(&dev,NULL)==-RT_EBUSY&&reports==0&&done==1&&mock_thread.current_priority==20);
+    reset();have_vif=0;CHECK(adapter_scan(&dev,NULL)==0&&temp_calls==1&&scan_calls==0&&observed_scan_priority==SCAN_BOOST_PRIORITY&&mock_thread.current_priority==20);
+    reset();CHECK(adapter_scan(&dev,&filter)==0&&temp_super_calls==1&&super_calls==0&&observed_scan_priority==SCAN_BOOST_PRIORITY&&mock_thread.current_priority==20);
+    /* Already high-priority callers are not demoted, and PI inheritance is preserved. */
+    reset();have_vif=1;mock_thread.current_priority=10;CHECK(adapter_scan(&dev,NULL)==0&&observed_scan_priority==10&&mock_thread.current_priority==10&&prio_changes==0);
+    reset();have_vif=1;inject_pi_priority=10;CHECK(adapter_scan(&dev,NULL)==0&&observed_scan_priority==SCAN_BOOST_PRIORITY&&mock_thread.current_priority==10&&prio_changes==1);
+    puts("WLAN existing/disconnected/directed/temporary scan & priority-boost regressions passed");return 0;
 }
 '''
 
@@ -396,12 +421,14 @@ def main():
     super_mock = r'''
 static int fhost_super_scan(struct fhost_cntrl_link *link,int vif,const struct adapter_scan_parameters *p) {
  CHECK(link==&control&&vif==0&&p->ssid_count==1&&p->band==-1&&!p->frequencies&&!p->bssid&&!p->extra_ies&&!p->extra_ies_length);
- CHECK(p->ssids->length==6);memcpy(requested_ssid,p->ssids->value,6);requested_ssid[6]=0;++super_calls;return scan_result;
+ CHECK(p->ssids->length==6);memcpy(requested_ssid,p->ssids->value,6);requested_ssid[6]=0;observed_scan_priority=mock_thread.current_priority;++super_calls;return scan_result;
 }
 '''
     programs = {
         'scan': COMMON + SCAN + structures + super_mock + '\n'.join(function(adapter, s) for s in (
-            'static rt_err_t driver_result(', 'static rt_err_t adapter_scan_existing(', 'static rt_err_t adapter_scan(')) + SCAN_MAIN,
+            'static rt_err_t driver_result(', 'static rt_err_t adapter_scan_existing(',
+            'static rt_uint8_t scan_boost_enter(', 'static void scan_boost_leave(',
+            'static rt_err_t adapter_scan(')) + SCAN_MAIN,
         'radio': COMMON + RADIO + '\n'.join(function(radio, s) for s in (
             'static void radio_bus_end(', 'void __wrap_mmcsd_send_request(', 'HAL_StatusTypeDef __wrap_HAL_DMA_PollForTransfer(', 'static void radio_bus_operation(')) + RADIO_MAIN,
         'cache': COMMON + CACHE + function(mgnt, 'static rt_err_t rt_wlan_scan_result_cache(') + CACHE_MAIN,
