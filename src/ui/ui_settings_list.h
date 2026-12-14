@@ -33,6 +33,7 @@ typedef struct {
     bool black_value;
     bool joined_value;
     bool enabled;
+    bool clickable; /* Opt-in tap/focus callback for INFO / INLINE_INFO rows. */
     bool checked;
     lv_coord_t min_height;
     bool no_chevron;
@@ -65,9 +66,9 @@ bool ui_settings_list_update_layout(ui_settings_list_t *list);
 bool ui_settings_list_refresh_fonts(ui_settings_list_t *list,
     const lv_font_t *body, const lv_font_t *small_font);
 
-/* Only enabled, visible non-INFO rows are added, in visible row order. Calling
- * again with the same group restores externally removed members. Detach before
- * deleting group. */
+/* Only enabled, visible interactive rows (non-INFO, or INFO/INLINE_INFO with
+ * clickable=true) are added, in visible row order. Calling again with the same
+ * group restores externally removed members. Detach before deleting group. */
 void ui_settings_list_set_group(ui_settings_list_t *list, lv_group_t *group);
 bool ui_settings_list_show_key(ui_settings_list_t *list, int key);
 bool ui_settings_list_focus_key(ui_settings_list_t *list, int key);

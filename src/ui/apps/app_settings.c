@@ -1077,9 +1077,9 @@ static void information_rows(settings_page_t *view)
         ui_settings_list_row_t rows[] = {
             INFO(-1, epd_get_str(settings_product), info.product),
             INFO(-2, epd_get_str(settings_model), info.model),
-            {.key=ABOUT_VERSION_TAP, .kind=UI_SETTINGS_ROW_LINK,
+            {.key=ABOUT_VERSION_TAP, .kind=UI_SETTINGS_ROW_INLINE_INFO,
              .title=epd_get_str(settings_ui_version), .value=info.ui_version,
-             .enabled=true, .no_chevron=true, .no_separator=true},
+             .enabled=true, .clickable=true, .no_separator=true},
             INFO(-4, epd_get_str(settings_rtos_version), rtos),
             INFO(-5, epd_get_str(settings_sdk_version), info.sdk[0] ? info.sdk : "--"),
             INFO(-6, epd_get_str(settings_build_date), info.build_date),

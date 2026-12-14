@@ -114,6 +114,7 @@ static bool rows_equal_except_selection(const ui_settings_list_t *list,
     {
         const ui_settings_list_row_t *a = &list->rows[i].item, *b = &rows[i];
         if (a->key != b->key || a->kind != b->kind || a->enabled != b->enabled ||
+            a->clickable != b->clickable ||
             a->min_height != b->min_height || a->icon_size != b->icon_size ||
             a->no_chevron != b->no_chevron || a->bottom_gap != b->bottom_gap ||
             a->no_separator != b->no_separator || a->draw_icon != b->draw_icon ||
@@ -717,8 +718,10 @@ failed:
 
 static bool interactive(const settings_row_t *row)
 {
-    return row && row->item.enabled && row->item.kind != UI_SETTINGS_ROW_INFO &&
-        row->item.kind != UI_SETTINGS_ROW_INLINE_INFO && row->item.kind != UI_SETTINGS_ROW_SECTION;
+    if (!row || !row->item.enabled) return false;
+    if (row->item.kind == UI_SETTINGS_ROW_INFO || row->item.kind == UI_SETTINGS_ROW_INLINE_INFO)
+        return row->item.clickable;
+    return row->item.kind != UI_SETTINGS_ROW_SECTION;
 }
 
 static lv_obj_t *visible_key(ui_settings_list_t *list, int key)
