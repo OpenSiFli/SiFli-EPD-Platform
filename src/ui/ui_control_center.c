@@ -27,6 +27,7 @@
 #include "platform/app_catalog.h"
 #include "platform/app_recovery.h"
 #include "icons/ui_icons.h"
+#include "src/core/lv_obj_private.h"
 #include <rtdevice.h>
 #include "mem_section.h"
 #include <stdio.h>
@@ -298,7 +299,18 @@ static void page_draw_restore(void)
     covered_page.was_hidden = false;
     if (!screen) return;
     lv_obj_remove_event_cb(screen, covered_page_deleted);
-    if (!was_hidden) lv_obj_remove_flag(screen, LV_OBJ_FLAG_HIDDEN);
+    if (!was_hidden && lv_obj_has_flag(screen, LV_OBJ_FLAG_HIDDEN)) {
+        if (lv_obj_get_parent(screen)) {
+            lv_obj_remove_flag(screen, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            /* LVGL v9 lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN) unconditionally
+             * calls lv_obj_mark_layout_as_dirty(lv_obj_get_parent(obj)) with no
+             * NULL check, causing a MemManage fault at NULL+0x2a on root screens. */
+            screen->flags &= ~LV_OBJ_FLAG_HIDDEN;
+            lv_obj_invalidate(screen);
+            lv_obj_mark_layout_as_dirty(screen);
+        }
+    }
 }
 
 static void page_draw_suspend(void)
@@ -312,7 +324,14 @@ static void page_draw_suspend(void)
     /* Hide covered screen (not merely opa_layered=0) so LVGL's lv_obj_area_is_visible()
      * blocks background app invalidations (e.g. music lyrics/progress ticks) from
      * leaking into Control Center's 1-bit slider drag pipe or PARTIAL gray-repaint. */
-    if (!covered_page.was_hidden) lv_obj_add_flag(screen, LV_OBJ_FLAG_HIDDEN);
+    if (!covered_page.was_hidden) {
+        if (lv_obj_get_parent(screen)) {
+            lv_obj_add_flag(screen, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_invalidate(screen);
+            screen->flags |= LV_OBJ_FLAG_HIDDEN;
+        }
+    }
 }
 
 static void center_text(lv_obj_t *label, const char *text)
