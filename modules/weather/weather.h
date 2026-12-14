@@ -10,6 +10,8 @@
 #define WEATHER_FORECAST_MAX 3
 #define WEATHER_MISSING INT_MIN
 #define WEATHER_CITY_ID_MAX 16
+#define WEATHER_SEARCH_MAX 6
+#define WEATHER_SEARCH_QUERY_MAX 64
 #define WEATHER_CONFIG_FILE "qweather.json"
 #define WEATHER_CITY_LOOKUP_URL "https://dev.qweather.com/docs/resource/location-list/"
 
@@ -85,8 +87,40 @@ typedef enum
 typedef enum
 {
     WEATHER_JOB_NONE, WEATHER_JOB_SYNC, WEATHER_JOB_IMPORT, WEATHER_JOB_CITY,
-    WEATHER_JOB_HISTORY_CITY, WEATHER_JOB_AUTO_LOCATE
+    WEATHER_JOB_HISTORY_CITY, WEATHER_JOB_AUTO_LOCATE, WEATHER_JOB_SELECT_CITY,
+    WEATHER_JOB_SEARCH
 } weather_job_t;
+
+typedef struct
+{
+    char city_id[WEATHER_CITY_ID_MAX];
+    char name[48];
+    char adm2[48];
+    char adm1[48];
+    char country[32];
+    int32_t latitude;
+    int32_t longitude;
+} weather_city_candidate_t;
+
+typedef enum
+{
+    WEATHER_SEARCH_IDLE,
+    WEATHER_SEARCH_LOADING,
+    WEATHER_SEARCH_OK,
+    WEATHER_SEARCH_EMPTY,
+    WEATHER_SEARCH_NO_CONFIG,
+    WEATHER_SEARCH_NO_NETWORK,
+    WEATHER_SEARCH_FAILED
+} weather_search_status_t;
+
+typedef struct
+{
+    uint32_t revision;
+    weather_search_status_t status;
+    char query[WEATHER_SEARCH_QUERY_MAX];
+    unsigned count;
+    weather_city_candidate_t items[WEATHER_SEARCH_MAX];
+} weather_search_state_t;
 
 typedef struct
 {
@@ -108,5 +142,10 @@ bool weather_get_info(weather_info_t *out);
 weather_state_t weather_get_state(void);
 rt_err_t weather_request_refresh(void);
 rt_err_t weather_set_city(const char *city_id);
+rt_err_t weather_search_cities(const char *query);
+void weather_search_clear(void);
+uint32_t weather_search_revision(void);
+void weather_get_search_state(weather_search_state_t *out);
+rt_err_t weather_select_city_candidate(const weather_city_candidate_t *candidate, uint32_t *ticket);
 
 #endif

@@ -24,6 +24,7 @@ enum { UI_PAGE_WEATHER, UI_PAGE_WEATHER_SETTINGS, UI_PAGE_CITY, UI_PAGE_CITY_INP
        UI_PAGE_CITY_HISTORY };
 enum { NAV_BACK = -2, CITY_CONFIRM = -4, POPUP_CLOSE = -5, WEATHER_SYNC = -9,
        WEATHER_IMPORT = -10, CITY_ERASE = -11, WEATHER_AUTO_LOCATE = -12,
+       CITY_CANDIDATE_BASE = -30,
        CITY_DIGIT_BASE = -40,
        HISTORY_PREVIOUS = -50, HISTORY_NEXT = -51, HISTORY_CITY_BASE = -70 };
 
@@ -59,6 +60,7 @@ typedef struct
     } weather_widgets;
     lv_obj_t *city_input, *city_keyboard, *weather_config_label;
     void *history_view;
+    void *search_view;
     char city_digits[WEATHER_CITY_ID_MAX];
     uint32_t weather_ticket;
     weather_job_t weather_job;
@@ -114,11 +116,16 @@ void weather_create(lv_obj_t *screen);
 void weather_pause(void);
 bool weather_time_update(void);
 void weather_action_start(weather_job_t job);
+void weather_select_candidate_start(const weather_city_candidate_t *candidate);
 void weather_ui_process(void);
 void weather_data_update(void);
 void city_create(lv_obj_t *screen);
 void city_input_create(lv_obj_t *screen);
+void city_input_resume(void);
+bool city_input_translate(void);
+void city_input_render(void);
 void city_input_pause(void);
+void city_input_stop(void);
 void settings_city_committed(void);
 bool weather_settings_render(void);
 void weather_settings_create(lv_obj_t *screen);

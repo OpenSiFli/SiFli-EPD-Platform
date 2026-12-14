@@ -313,6 +313,20 @@ void weather_action_start(weather_job_t job)
     weather_ui_process();
 }
 
+void weather_select_candidate_start(const weather_city_candidate_t *candidate)
+{
+    if (!current || !current->foreground || current->popup || current->weather_popup_phase || !candidate) return;
+    if (weather_select_city_candidate(candidate, &current->weather_ticket) != RT_EOK)
+    {
+        weather_popup_code(WEATHER_RESULT_OPERATION_FAILED);
+        return;
+    }
+    current->weather_job = WEATHER_JOB_SELECT_CITY;
+    current->weather_popup_tick = lv_tick_get();
+    current->weather_popup_phase = 1;
+    weather_ui_process();
+}
+
 void weather_ui_process(void)
 {
     if (!current || !current->foreground) return;
@@ -322,7 +336,11 @@ void weather_ui_process(void)
     if (!lv_refreshing_done()) return;
     if (!current->weather_popup_phase)
     {
-        if (!current->popup) weather_time_update();
+        if (!current->popup)
+        {
+            weather_time_update();
+            if (current->id == UI_PAGE_CITY_INPUT) city_input_render();
+        }
         return;
     }
     weather_result_t result;
@@ -354,7 +372,8 @@ void weather_ui_process(void)
     if (result.success)
     {
         bool return_to_settings = current->weather_job == WEATHER_JOB_CITY ||
-                                  current->weather_job == WEATHER_JOB_HISTORY_CITY;
+                                  current->weather_job == WEATHER_JOB_HISTORY_CITY ||
+                                  current->weather_job == WEATHER_JOB_SELECT_CITY;
         popup_close();
         if (return_to_settings)
         {

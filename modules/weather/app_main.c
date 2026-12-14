@@ -37,7 +37,11 @@ void weather_locale_update(void)
     weather_data_update();
     if (current->id == UI_PAGE_WEATHER) translated = weather_time_update() && translated;
     else if (current->id == UI_PAGE_WEATHER_SETTINGS) translated = weather_settings_render() && translated;
-    else if (current->id == UI_PAGE_CITY_INPUT && current->city_keyboard) epd_keyboard_refresh(current->city_keyboard);
+    else if (current->id == UI_PAGE_CITY_INPUT)
+    {
+        if (current->city_keyboard) epd_keyboard_refresh(current->city_keyboard);
+        translated = city_input_translate() && translated;
+    }
     else if (current->id == UI_PAGE_CITY_HISTORY)
     {
         translated = city_history_translate() && translated;
@@ -285,6 +289,7 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
             weather_time_update();
         }
         else if (page->id == UI_PAGE_WEATHER_SETTINGS) weather_settings_render();
+        else if (page->id == UI_PAGE_CITY_INPUT) city_input_resume();
         else if (page->id == UI_PAGE_CITY_HISTORY) city_history_resume();
         weather_ui_process();
         break;
@@ -298,6 +303,7 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
     case GUI_APP_MSG_ONSTOP:
         if (page->timer) lv_timer_delete(page->timer);
         if (page->id == UI_PAGE_WEATHER) weather_symbols_release();
+        if (page->id == UI_PAGE_CITY_INPUT) city_input_stop();
         if (page->id == UI_PAGE_CITY_HISTORY) city_history_stop();
         current = previous == page ? NULL : previous;
         /* Screen deletion releases input groups; app_fwk owns page memory. */

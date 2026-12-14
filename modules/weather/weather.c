@@ -52,6 +52,13 @@ static char user_api_host[128], user_api_key[128];
 static rt_tick_t last_period;
 static bool retry_initialized, retry_dirty;
 static bool refresh_complete;
+static weather_search_state_t search_state;
+static char search_pending_query[WEATHER_SEARCH_QUERY_MAX];
+static uint32_t search_pending_seq, search_handled_seq;
+static bool search_job_queued;
+static epd_service_t *search_job_service;
+static weather_city_candidate_t pending_selected_city;
+static weather_city_candidate_t search_scratch[WEATHER_SEARCH_MAX];
 
 static void overlay_eval_creds(weather_config_t *cfg, char *fallback_city, size_t fallback_cap)
 {
@@ -387,6 +394,133 @@ static bool lookup_city(weather_config_t *cfg, const char *location)
     return lookup_city_query(cfg, location, NULL);
 }
 
+static bool search_error_is_not_found(const char *detail)
+{
+    if (!detail || !detail[0]) return false;
+    return strstr(detail, "type=no-such-location") != NULL ||
+           strstr(detail, "type=not-found") != NULL ||
+           strstr(detail, "HTTP=204") != NULL ||
+           strstr(detail, "API=404") != NULL;
+}
+
+static void search_cities_worker(void)
+{
+    while (!weather_cancelled())
+    {
+        char query[WEATHER_SEARCH_QUERY_MAX];
+        uint32_t seq;
+        rt_mutex_take(lock, RT_WAITING_FOREVER);
+        if (result.busy || search_pending_seq == search_handled_seq)
+        {
+            search_job_queued = false;
+            search_job_service = NULL;
+            rt_mutex_release(lock);
+            return;
+        }
+        rt_snprintf(query, sizeof(query), "%s", search_pending_query);
+        seq = search_pending_seq;
+        search_handled_seq = seq;
+        rt_mutex_release(lock);
+
+        if (!query[0]) continue;
+
+        weather_config_t cfg;
+        weather_get_config(&cfg);
+        weather_search_status_t status = WEATHER_SEARCH_FAILED;
+        unsigned count = 0;
+
+        if (!weather_config_valid(&cfg))
+        {
+            status = WEATHER_SEARCH_NO_CONFIG;
+        }
+        else if (!network_ready())
+        {
+            status = WEATHER_SEARCH_NO_NETWORK;
+        }
+        else
+        {
+            char loc_enc[192], path[288];
+            if (!url_encode(loc_enc, sizeof(loc_enc), query))
+            {
+                status = WEATHER_SEARCH_EMPTY;
+            }
+            else
+            {
+                rt_snprintf(path, sizeof(path), "/geo/v2/city/lookup?location=%s&number=%u&lang=zh",
+                            loc_enc, (unsigned)WEATHER_SEARCH_MAX);
+                cJSON *root = get_json(&cfg, path);
+                if (!root)
+                {
+                    if (weather_cancelled()) break;
+                    if (search_error_is_not_found(server_detail))
+                        status = WEATHER_SEARCH_EMPTY;
+                    else if (!network_ready())
+                        status = WEATHER_SEARCH_NO_NETWORK;
+                    else
+                        status = WEATHER_SEARCH_FAILED;
+                }
+                else
+                {
+                    if (!api_ok(root))
+                    {
+                        const char *ptype = weather_problem_type(root);
+                        if (weather_api_code(root) == 404 ||
+                            !strcmp(ptype, "no-such-location") || !strcmp(ptype, "not-found"))
+                            status = WEATHER_SEARCH_EMPTY;
+                        else
+                            status = WEATHER_SEARCH_FAILED;
+                    }
+                    else
+                    {
+                        cJSON *cities = cJSON_GetObjectItemCaseSensitive(root, "location");
+                        cJSON *item = NULL;
+                        cJSON_ArrayForEach(item, cities)
+                        {
+                            if (count >= WEATHER_SEARCH_MAX) break;
+                            weather_city_candidate_t *cand = &search_scratch[count];
+                            memset(cand, 0, sizeof(*cand));
+                            if (!copy_string(cand->city_id, sizeof(cand->city_id), item, "id") ||
+                                !weather_city_id_valid(cand->city_id))
+                                continue;
+                            if (!copy_string(cand->name, sizeof(cand->name), item, "name"))
+                                continue;
+                            if (!parse_coordinate(item, "lat", 90, &cand->latitude) ||
+                                !parse_coordinate(item, "lon", 180, &cand->longitude))
+                                continue;
+                            copy_string(cand->adm2, sizeof(cand->adm2), item, "adm2");
+                            copy_string(cand->adm1, sizeof(cand->adm1), item, "adm1");
+                            copy_string(cand->country, sizeof(cand->country), item, "country");
+                            ++count;
+                        }
+                        status = count > 0 ? WEATHER_SEARCH_OK : WEATHER_SEARCH_EMPTY;
+                    }
+                    cJSON_Delete(root);
+                }
+            }
+        }
+
+        bool published = false;
+        rt_mutex_take(lock, RT_WAITING_FOREVER);
+        if (search_pending_seq == seq)
+        {
+            search_state.status = status;
+            rt_snprintf(search_state.query, sizeof(search_state.query), "%s", query);
+            search_state.count = count;
+            if (count > 0)
+                memcpy(search_state.items, search_scratch, count * sizeof(search_scratch[0]));
+            ++search_state.revision;
+            published = (service != NULL);
+        }
+        rt_mutex_release(lock);
+        if (published) epd_service_ui_request(service, 0);
+    }
+
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    search_job_queued = false;
+    search_job_service = NULL;
+    rt_mutex_release(lock);
+}
+
 static bool try_auto_locate(weather_config_t *cfg, bool fetch_if_uncached)
 {
     if (!cfg || cfg->manual_city || !weather_config_valid(cfg)) return false;
@@ -455,6 +589,11 @@ static bool restore_city(weather_config_t *cfg, const char *id)
 
 static bool run_request(const weather_request_t *request)
 {
+    if (request->job == WEATHER_JOB_SEARCH)
+    {
+        search_cities_worker();
+        return true;
+    }
     weather_config_t candidate;
     weather_info_t snapshot;
     weather_result_t completed = {0};
@@ -529,47 +668,82 @@ static bool run_request(const weather_request_t *request)
             }
         }
     }
-    else if (request->job == WEATHER_JOB_CITY || request->job == WEATHER_JOB_HISTORY_CITY)
+    else if (request->job == WEATHER_JOB_CITY || request->job == WEATHER_JOB_HISTORY_CITY ||
+             request->job == WEATHER_JOB_SELECT_CITY)
     {
         bool from_history = request->job == WEATHER_JOB_HISTORY_CITY;
-        if (from_history && !restore_city(&candidate, request->city_id))
-            completed.code = WEATHER_RESULT_HISTORY_NOT_FOUND;
-        else if (!from_history && !weather_config_valid(&candidate))
+        bool from_select = request->job == WEATHER_JOB_SELECT_CITY;
+        bool resolved = false;
+        if (from_select)
+        {
+            weather_city_candidate_t sel;
+            rt_mutex_take(lock, RT_WAITING_FOREVER);
+            sel = pending_selected_city;
+            rt_mutex_release(lock);
+            if (weather_city_id_valid(sel.city_id) && !strcmp(sel.city_id, request->city_id) && sel.name[0])
+            {
+                rt_snprintf(candidate.city_id, sizeof(candidate.city_id), "%s", sel.city_id);
+                rt_snprintf(candidate.city, sizeof(candidate.city), "%s", sel.name);
+                if (sel.country[0] && sel.adm1[0])
+                    rt_snprintf(candidate.region, sizeof(candidate.region), "%s %s", sel.country, sel.adm1);
+                else if (sel.adm1[0])
+                    rt_snprintf(candidate.region, sizeof(candidate.region), "%s", sel.adm1);
+                else
+                    rt_snprintf(candidate.region, sizeof(candidate.region), "%s", sel.country);
+                candidate.latitude = sel.latitude;
+                candidate.longitude = sel.longitude;
+                resolved = true;
+            }
+            else completed.code = WEATHER_RESULT_CITY_LOOKUP_FAILED;
+        }
+        else if (from_history)
+        {
+            if (!restore_city(&candidate, request->city_id))
+                completed.code = WEATHER_RESULT_HISTORY_NOT_FOUND;
+            else resolved = true;
+        }
+        else if (!weather_config_valid(&candidate))
         {
             LOG_W("stage=city-config credentials not configured");
             completed.code = WEATHER_RESULT_CONFIG_REQUIRED;
         }
-        else if (!from_history && !wait_network())
+        else if (!wait_network())
         {
             LOG_W("stage=city-network IP route not ready");
             completed.code = WEATHER_RESULT_NETWORK_UNAVAILABLE;
         }
-        else if (!from_history && !lookup_city(&candidate, request->city_id))
+        else if (!lookup_city(&candidate, request->city_id))
             completed.code = WEATHER_RESULT_CITY_LOOKUP_FAILED;
-        else if (!weather_history_record(&candidate, true))
-            completed.code = WEATHER_RESULT_HISTORY_SAVE_FAILED;
-        else
+        else resolved = true;
+
+        if (resolved)
         {
-            candidate.manual_city = 1;
-            if (strcmp(candidate.city_id, snapshot.city_id)) empty_info(&snapshot, &candidate);
-            rt_snprintf(snapshot.city, sizeof(snapshot.city), "%s", candidate.city);
-            rt_snprintf(snapshot.region, sizeof(snapshot.region), "%s", candidate.region);
-            ok = store_save_safe(&candidate, &snapshot);
-            if (ok)
-            {
-                publish(&candidate, &snapshot);
-                completed.code = WEATHER_RESULT_CITY_OK;
-                rt_snprintf(completed.city, sizeof(completed.city), "%s", candidate.city);
-            }
+            if (!weather_history_record(&candidate, true))
+                completed.code = WEATHER_RESULT_HISTORY_SAVE_FAILED;
             else
             {
-                LOG_W("stage=city-store save failed");
-                completed.code = WEATHER_RESULT_CITY_SAVE_FAILED;
+                candidate.manual_city = 1;
+                if (strcmp(candidate.city_id, snapshot.city_id)) empty_info(&snapshot, &candidate);
+                rt_snprintf(snapshot.city, sizeof(snapshot.city), "%s", candidate.city);
+                rt_snprintf(snapshot.region, sizeof(snapshot.region), "%s", candidate.region);
+                ok = store_save_safe(&candidate, &snapshot);
+                if (ok)
+                {
+                    publish(&candidate, &snapshot);
+                    completed.code = WEATHER_RESULT_CITY_OK;
+                    rt_snprintf(completed.city, sizeof(completed.city), "%s", candidate.city);
+                }
+                else
+                {
+                    LOG_W("stage=city-store save failed");
+                    completed.code = WEATHER_RESULT_CITY_SAVE_FAILED;
+                }
             }
         }
     }
     if (ok && (request->job == WEATHER_JOB_IMPORT || request->job == WEATHER_JOB_CITY ||
-               request->job == WEATHER_JOB_HISTORY_CITY || request->job == WEATHER_JOB_AUTO_LOCATE))
+               request->job == WEATHER_JOB_HISTORY_CITY || request->job == WEATHER_JOB_AUTO_LOCATE ||
+               request->job == WEATHER_JOB_SELECT_CITY))
         schedule_refresh(true);
     completed.success = ok;
     if (!ok) rt_snprintf(completed.detail, sizeof(completed.detail), "%s", server_detail);
@@ -708,7 +882,7 @@ static rt_err_t weather_service_init(void)
     /* Seed before pages can take their first history snapshot. */
     if (config.city[0] && weather_city_id_valid(config.city_id) &&
         !weather_history_record(&config, false)) LOG_W("city history seed failed");
-    requests = rt_mq_create("wx_jobs", sizeof(weather_request_t), 2, RT_IPC_FLAG_FIFO);
+    requests = rt_mq_create("wx_jobs", sizeof(weather_request_t), 4, RT_IPC_FLAG_FIFO);
     if (!requests)
     {
         weather_history_deinit();
@@ -716,6 +890,12 @@ static rt_err_t weather_service_init(void)
         lock = RT_NULL;
         return -RT_ENOMEM;
     }
+    memset(&search_state, 0, sizeof(search_state));
+    search_pending_query[0] = '\0';
+    search_pending_seq = search_handled_seq = 0;
+    search_job_queued = false;
+    search_job_service = NULL;
+    memset(&pending_selected_city, 0, sizeof(pending_selected_city));
     return RT_EOK;
 }
 
@@ -748,6 +928,13 @@ static bool weather_service_ui_process(epd_service_t *context, bool stopping)
     if (stopping)
     {
         if (retry_dirty) LOG_W("retry state not saved; stopping with memory-only cooldown");
+        if (lock)
+        {
+            rt_mutex_take(lock, RT_WAITING_FOREVER);
+            search_job_queued = false;
+            search_job_service = NULL;
+            rt_mutex_release(lock);
+        }
         summary_published = false;
         summary_revision = summary_locale_revision = 0;
         return true;
@@ -784,8 +971,9 @@ rt_err_t weather_request_job(weather_job_t job, const char *city_id, uint32_t *t
 {
     weather_request_t request = {0};
     if (!requests) return -RT_ERROR;
-    if (job <= WEATHER_JOB_NONE || job > WEATHER_JOB_AUTO_LOCATE ||
-        ((job == WEATHER_JOB_CITY || job == WEATHER_JOB_HISTORY_CITY) &&
+    if (job <= WEATHER_JOB_NONE || job > WEATHER_JOB_SELECT_CITY ||
+        ((job == WEATHER_JOB_CITY || job == WEATHER_JOB_HISTORY_CITY ||
+          job == WEATHER_JOB_SELECT_CITY) &&
          !weather_city_id_valid(city_id))) return -RT_EINVAL;
     rt_mutex_take(lock, RT_WAITING_FOREVER);
     if (!requests || !service || weather_cancelled()) { rt_mutex_release(lock); return -RT_EBUSY; }
@@ -861,6 +1049,96 @@ rt_err_t weather_request_refresh(void)
 rt_err_t weather_set_city(const char *city_id)
 {
     return weather_request_job(WEATHER_JOB_CITY, city_id, RT_NULL);
+}
+
+rt_err_t weather_search_cities(const char *query)
+{
+    if (!requests || !lock) return -RT_ERROR;
+    if (!query || !query[0]) return -RT_EINVAL;
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    if (!requests || !service || weather_cancelled())
+    {
+        rt_mutex_release(lock);
+        return -RT_EBUSY;
+    }
+    rt_snprintf(search_pending_query, sizeof(search_pending_query), "%s", query);
+    ++search_pending_seq;
+    search_state.status = WEATHER_SEARCH_LOADING;
+    rt_snprintf(search_state.query, sizeof(search_state.query), "%s", query);
+    search_state.count = 0;
+    ++search_state.revision;
+    rt_err_t ret = RT_EOK;
+    if (!search_job_queued || search_job_service != service)
+    {
+        if (!epd_service_reclaim_hold(service))
+        {
+            search_state.status = WEATHER_SEARCH_FAILED;
+            ++search_state.revision;
+            rt_mutex_release(lock);
+            return -RT_EBUSY;
+        }
+        weather_request_t req = {0};
+        req.job = WEATHER_JOB_SEARCH;
+        ret = rt_mq_send(requests, &req, sizeof(req));
+        if (ret == RT_EOK)
+        {
+            search_job_queued = true;
+            search_job_service = service;
+            epd_service_wake(service);
+        }
+        else
+        {
+            epd_service_reclaim_release(service);
+            search_state.status = WEATHER_SEARCH_FAILED;
+            ++search_state.revision;
+        }
+    }
+    rt_mutex_release(lock);
+    return ret;
+}
+
+void weather_search_clear(void)
+{
+    if (!lock) return;
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    search_pending_query[0] = '\0';
+    ++search_pending_seq;
+    search_handled_seq = search_pending_seq;
+    search_state.status = WEATHER_SEARCH_IDLE;
+    search_state.query[0] = '\0';
+    search_state.count = 0;
+    ++search_state.revision;
+    rt_mutex_release(lock);
+}
+
+uint32_t weather_search_revision(void)
+{
+    if (!lock) return 0;
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    uint32_t rev = search_state.revision;
+    rt_mutex_release(lock);
+    return rev;
+}
+
+void weather_get_search_state(weather_search_state_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!lock) return;
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    *out = search_state;
+    rt_mutex_release(lock);
+}
+
+rt_err_t weather_select_city_candidate(const weather_city_candidate_t *candidate, uint32_t *ticket)
+{
+    if (!candidate || !weather_city_id_valid(candidate->city_id) || !candidate->name[0])
+        return -RT_EINVAL;
+    if (!lock) return -RT_ERROR;
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    pending_selected_city = *candidate;
+    rt_mutex_release(lock);
+    return weather_request_job(WEATHER_JOB_SELECT_CITY, candidate->city_id, ticket);
 }
 
 static void coordinate_text(char *buffer, size_t capacity, int32_t coordinate)
