@@ -96,9 +96,10 @@ env.Append(CPPDEFINES=[
 
 # Cloud Ops & OTA build-time configuration (open-source defaults: OFF / empty).
 # Official releases may supply an untracked release.env file or SCons ARGUMENTS / os.environ.
+# Pass RELEASE_ENV=none to ignore any local project/release.env for an offline community build.
 _cloud_cfg = {}
 _release_env_path = ARGUMENTS.get('RELEASE_ENV', os.path.join(os.getcwd(), 'release.env'))
-if os.path.isfile(_release_env_path):
+if _release_env_path and _release_env_path.lower() != 'none' and os.path.isfile(_release_env_path):
     with open(_release_env_path, 'r', encoding='utf-8') as _f:
         for _line in _f:
             _line = _line.strip()
@@ -110,10 +111,11 @@ if os.path.isfile(_release_env_path):
 def _resolve_cloud_opt(name, default_val=''):
     if name in ARGUMENTS:
         return str(ARGUMENTS.get(name)).strip()
-    if name in _cloud_cfg:
+    if name in _cloud_cfg and _cloud_cfg[name] != '':
         return _cloud_cfg[name]
-    if name in os.environ:
-        return str(os.environ[name]).strip()
+    _env_val = str(os.environ.get(name, '')).strip()
+    if _env_val:
+        return _env_val
     return default_val
 
 import version_info as _epd_version_info
@@ -125,33 +127,9 @@ _cloud_enabled = (_cloud_enabled_str in ('1', 'y', 'Y', 'true', 'TRUE')) or bool
 _cloud_base_url = _resolve_cloud_opt('EPD_CLOUD_BASE_URL', str(getattr(rtconfig, 'EPD_CLOUD_BASE_URL', '')).strip('"'))
 _build_flavor = _resolve_cloud_opt('EPD_BUILD_FLAVOR', str(getattr(rtconfig, 'EPD_BUILD_FLAVOR', 'community')).strip('"')) or 'community'
 _build_attest = _resolve_cloud_opt('EPD_BUILD_ATTEST_TOKEN', str(getattr(rtconfig, 'EPD_BUILD_ATTEST_TOKEN', '')).strip('"'))
+_build_attest_secret = _resolve_cloud_opt('EPD_BUILD_ATTEST_SECRET', '') or _resolve_cloud_opt('EPD_CLOUD_BUILD_ATTEST_SECRET', '')
 _ota_pubkey_hex = _resolve_cloud_opt('EPD_OTA_PUBKEY_HEX', str(getattr(rtconfig, 'EPD_OTA_PUBKEY_HEX', '')).strip('"'))
 _fw_version_code = _resolve_cloud_opt('EPD_FW_VERSION_CODE', str(_fw_ver['version_code']))
-
-def _c_escape(s):
-    return s.replace('\\', '\\\\').replace('"', '\\"')
-
-_cloud_hdr_dir = os.path.abspath(rtconfig.OUTPUT_DIR)
-os.makedirs(_cloud_hdr_dir, exist_ok=True)
-_cloud_hdr_path = os.path.join(_cloud_hdr_dir, 'epd_cloud_build_config.h')
-_cloud_hdr_body = (
-    '#ifndef EPD_CLOUD_BUILD_CONFIG_H\n'
-    '#define EPD_CLOUD_BUILD_CONFIG_H\n'
-    '#define EPD_CLOUD_DEFAULT_ENABLED ' + ('1' if _cloud_enabled else '0') + '\n'
-    '#define EPD_CLOUD_DEFAULT_BASE_URL "' + _c_escape(_cloud_base_url) + '"\n'
-    '#define EPD_BUILD_FLAVOR_STR "' + _c_escape(_build_flavor) + '"\n'
-    '#define EPD_BUILD_ATTEST_STR "' + _c_escape(_build_attest) + '"\n'
-    '#define EPD_OTA_PUBKEY_HEX_STR "' + _c_escape(_ota_pubkey_hex) + '"\n'
-    '#define EPD_FW_VERSION_CODE_VAL ' + (str(int(_fw_version_code)) if _fw_version_code.isdigit() else str(_fw_ver['version_code'])) + '\n'
-    '#endif\n'
-)
-_cloud_hdr_old = None
-if os.path.isfile(_cloud_hdr_path):
-    with open(_cloud_hdr_path, 'r', encoding='utf-8') as _hf:
-        _cloud_hdr_old = _hf.read()
-if _cloud_hdr_old != _cloud_hdr_body:
-    with open(_cloud_hdr_path, 'w', encoding='utf-8') as _hf:
-        _hf.write(_cloud_hdr_body)
    
 # Prepare building environment
 objs = PrepareBuilding(env)
@@ -348,10 +326,25 @@ compute_registry = env['EPD_COMPUTE_REGISTRY']
 compute_targets = env['EPD_COMPUTE_TARGETS']
 objs += compute_registry.scons_objects(env, 'hcpu_firmware',
                                       os.path.join(env['build_dir'], 'compute-components'))
-from app_profile import scons_generate as generate_app_profile
+from app_profile import (
+    scons_generate as generate_app_profile,
+    scons_generate_cloud_config as generate_cloud_config,
+)
 profile_nodes = generate_app_profile(env, '..', env['BUILD_DIR_FULL_PATH'], rtconfig,
                                      compute_targets[3],
                                      version_override=_fw_ver_override or None)
+cloud_config_nodes = generate_cloud_config(
+    env,
+    env['BUILD_DIR_FULL_PATH'],
+    profile_nodes[0],
+    cloud_enabled=_cloud_enabled,
+    cloud_base_url=_cloud_base_url,
+    build_flavor=_build_flavor,
+    build_attest_token=_build_attest,
+    build_attest_secret=_build_attest_secret,
+    ota_pubkey_hex=_ota_pubkey_hex,
+    fw_version_code=_fw_version_code,
+)
 
 # Build application.
 DoBuilding(TARGET, objs)
@@ -390,6 +383,8 @@ while pending_nodes:
         env.Depends(node, config_header)
         env.Depends(node, env.get('PTAB_HEADER', []))
         env.Depends(node, profile_nodes)
+        if os.path.basename(str(node)) in ('epd_cloud.o', 'epd_cloud.obj'):
+            env.Depends(node, cloud_config_nodes)
     pending_nodes.extend(node.sources)
 
 # Preserve the captured main configuration before entering another core.

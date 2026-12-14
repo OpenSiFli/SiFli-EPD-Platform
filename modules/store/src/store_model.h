@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define STORE_DEFAULT_URL       "https://47.100.214.25:8443"
+#define STORE_DEFAULT_URL       "https://epd.sifli.com"
 #define STORE_ROOT_DIR          STORAGE_SD_ROOT "/.epd/store"
 #define STORE_TMP_DIR           STORE_ROOT_DIR "/tmp"
 #define STORE_ICON_DIR          STORE_ROOT_DIR "/icons"

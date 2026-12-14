@@ -1,6 +1,7 @@
 """Generate the firmware configuration identity used by native app packages."""
 import ast
 import hashlib
+import hmac
 import json
 import os
 import shutil
@@ -198,3 +199,104 @@ def scons_generate(env, repo, build, config, compute_exports, version_override=N
                         sources, action)
     env.AlwaysBuild(nodes)
     return nodes
+
+
+def compute_build_attest(attest_secret, target, build_id):
+    """Official release build proof matching epd-cloud-server verify_build_attest."""
+    secret = str(attest_secret or '').strip()
+    clean_target = str(target or '').strip()
+    clean_bid = str(build_id or '').strip().lower()
+    if not secret or not clean_target or not clean_bid:
+        return ''
+    msg = f'{clean_target}:{clean_bid}'.encode('utf-8')
+    return hmac.new(secret.encode('utf-8'), msg, hashlib.sha256).hexdigest()
+
+
+def _c_escape(value):
+    return str(value or '').replace('\\', '\\\\').replace('"', '\\"')
+
+
+def generate_cloud_config(
+    build,
+    *,
+    cloud_enabled=False,
+    cloud_base_url='',
+    build_flavor='community',
+    build_attest_token='',
+    build_attest_secret='',
+    ota_pubkey_hex='',
+    fw_version_code=None,
+):
+    build = Path(build).resolve()
+    profile = json.loads((build / 'app-profile.json').read_text(encoding='utf-8'))
+    attest = str(build_attest_token or '').strip()
+    if not attest and build_attest_secret:
+        attest = compute_build_attest(
+            build_attest_secret,
+            profile.get('board', ''),
+            profile.get('build_id', ''),
+        )
+    if fw_version_code is None or not str(fw_version_code).strip().isdigit():
+        ver_code = int(profile.get('version_code', 0))
+    else:
+        ver_code = int(str(fw_version_code).strip())
+    body = (
+        '#ifndef EPD_CLOUD_BUILD_CONFIG_H\n'
+        '#define EPD_CLOUD_BUILD_CONFIG_H\n'
+        f'#define EPD_CLOUD_DEFAULT_ENABLED {1 if cloud_enabled else 0}\n'
+        f'#define EPD_CLOUD_DEFAULT_BASE_URL "{_c_escape(cloud_base_url)}"\n'
+        f'#define EPD_BUILD_FLAVOR_STR "{_c_escape(build_flavor or "community")}"\n'
+        f'#define EPD_BUILD_ATTEST_STR "{_c_escape(attest)}"\n'
+        f'#define EPD_OTA_PUBKEY_HEX_STR "{_c_escape(ota_pubkey_hex)}"\n'
+        f'#define EPD_FW_VERSION_CODE_VAL {ver_code}\n'
+        '#endif\n'
+    )
+    out_path = build / 'epd_cloud_build_config.h'
+    write_changed(out_path, body.encode('utf-8'))
+    return out_path
+
+
+def scons_generate_cloud_config(
+    env,
+    build,
+    profile_json_node,
+    *,
+    cloud_enabled=False,
+    cloud_base_url='',
+    build_flavor='community',
+    build_attest_token='',
+    build_attest_secret='',
+    ota_pubkey_hex='',
+    fw_version_code=None,
+):
+    """Generate epd_cloud_build_config.h after app-profile.json so build_id attestation stays in sync."""
+    build = Path(build).resolve()
+    # Never record raw secrets in .sconsign.dblite; track only a digest for rebuild detection.
+    fingerprint = json.dumps({
+        'cloud_enabled': bool(cloud_enabled),
+        'cloud_base_url': str(cloud_base_url or ''),
+        'build_flavor': str(build_flavor or 'community'),
+        'build_attest_token_sha256': digest(str(build_attest_token).encode('utf-8')) if build_attest_token else '',
+        'build_attest_secret_sha256': digest(str(build_attest_secret).encode('utf-8')) if build_attest_secret else '',
+        'ota_pubkey_hex': str(ota_pubkey_hex or ''),
+        'fw_version_code': str(fw_version_code or ''),
+    }, sort_keys=True)
+
+    def action(target, source, env):
+        generate_cloud_config(
+            build,
+            cloud_enabled=cloud_enabled,
+            cloud_base_url=cloud_base_url,
+            build_flavor=build_flavor,
+            build_attest_token=build_attest_token,
+            build_attest_secret=build_attest_secret,
+            ota_pubkey_hex=ota_pubkey_hex,
+            fw_version_code=fw_version_code,
+        )
+        return 0
+
+    return env.Command(
+        [str(build / 'epd_cloud_build_config.h')],
+        [profile_json_node, env.Value(fingerprint)],
+        action,
+    )

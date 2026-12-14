@@ -152,6 +152,13 @@ jobs:
 
       - name: Build firmware, bundle release assets, and verify preinstalled apps
         shell: pwsh
+        env:
+          EPD_CLOUD_ENABLED: ${{ vars.EPD_CLOUD_ENABLED || secrets.EPD_CLOUD_ENABLED }}
+          EPD_CLOUD_BASE_URL: ${{ vars.EPD_CLOUD_BASE_URL || secrets.EPD_CLOUD_BASE_URL }}
+          EPD_BUILD_FLAVOR: ${{ vars.EPD_BUILD_FLAVOR || secrets.EPD_BUILD_FLAVOR }}
+          EPD_OTA_PUBKEY_HEX: ${{ vars.EPD_OTA_PUBKEY_HEX || secrets.EPD_OTA_PUBKEY_HEX }}
+          EPD_BUILD_ATTEST_SECRET: ${{ secrets.EPD_BUILD_ATTEST_SECRET }}
+          EPD_BUILD_ATTEST_TOKEN: ${{ secrets.EPD_BUILD_ATTEST_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
           function Invoke-Checked {
@@ -189,6 +196,27 @@ jobs:
           }
           if ($profileHdr -notmatch '#define EPD_FW_IS_RELEASE_TAG 1') {
             throw "Expected EPD_FW_IS_RELEASE_TAG 1 in epd_app_profile.h:`n$profileHdr"
+          }
+
+          if ($env:EPD_CLOUD_ENABLED -in @('1', 'y', 'Y', 'true', 'TRUE')) {
+            $cloudHdr = Get-Content -Raw "$fwDir/epd_cloud_build_config.h"
+            if ($cloudHdr -notmatch '#define EPD_CLOUD_DEFAULT_ENABLED 1') {
+              throw "Expected EPD_CLOUD_DEFAULT_ENABLED 1 in epd_cloud_build_config.h"
+            }
+            if ($cloudHdr -notmatch '#define EPD_CLOUD_DEFAULT_BASE_URL "https://[^"]+"') {
+              throw "Expected valid HTTPS EPD_CLOUD_DEFAULT_BASE_URL in epd_cloud_build_config.h"
+            }
+            if ($cloudHdr -notmatch '#define EPD_BUILD_ATTEST_STR "[0-9a-f]{64}"') {
+              throw "Expected 64-hex EPD_BUILD_ATTEST_STR for official cloud-enabled build"
+            }
+            if ($cloudHdr -notmatch '#define EPD_OTA_PUBKEY_HEX_STR "[0-9a-f]{64}"') {
+              throw "Expected 64-hex EPD_OTA_PUBKEY_HEX_STR for official cloud-enabled build"
+            }
+            $dfuKeyHdr = Get-Content -Raw "$fwDir/dfu/dfu_ota_key.h"
+            if ($dfuKeyHdr -notmatch '#define DFU_OTA_PUBKEY_HEX "[0-9a-f]{64}"') {
+              throw "Expected 64-hex DFU_OTA_PUBKEY_HEX in dfu/dfu_ota_key.h"
+            }
+            Write-Host "Verified official cloud/OTA build configuration (attest + Ed25519 pubkey embedded)."
           }
 
           Invoke-Checked {

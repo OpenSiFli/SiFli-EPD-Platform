@@ -52,7 +52,7 @@
     "store_search_hint": {"zh_cn": "输入应用名称或关键词", "en_us": "Type app name or keyword"},
     "store_settings_title": {"zh_cn": "商店设置", "en_us": "Store Settings"},
     "store_settings_url": {"zh_cn": "应用商店服务器地址（HTTPS）", "en_us": "Store Server URL (HTTPS)"},
-    "store_settings_url_hint": {"zh_cn": "例如 https://47.100.214.25:8443", "en_us": "e.g. https://47.100.214.25:8443"},
+    "store_settings_url_hint": {"zh_cn": "例如 https://epd.sifli.com", "en_us": "e.g. https://epd.sifli.com"},
     "store_settings_device": {"zh_cn": "设备与存储信息", "en_us": "Device & Storage"},
     "store_toast_saved": {"zh_cn": "服务器地址已保存", "en_us": "Server URL saved"},
     "store_toast_url_invalid": {"zh_cn": "请输入有效的 https:// 地址", "en_us": "Enter a valid https:// URL"},

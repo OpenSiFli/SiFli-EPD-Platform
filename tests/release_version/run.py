@@ -14,7 +14,10 @@ ROOT = HERE.parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / 'tools'))
 
+import app_profile
 import build_release
+import hashlib
+import hmac
 import render_release_notes
 import version_info
 
@@ -245,6 +248,64 @@ class ReleaseBundlerTests(unittest.TestCase):
             with mock.patch.object(build_release, 'build_sdk', side_effect=fake_build_sdk):
                 with self.assertRaises(ValueError):
                     build_release.bundle_release(fw_dir, pub_dir, version='v0.6.0')
+
+    def test_cloud_config_attest_secret_and_offline_defaults(self):
+        with tempfile.TemporaryDirectory(prefix='epd-cloud-cfg-') as tmp:
+            fw_dir = Path(tmp) / 'build_sf32lb57-epd-gyd7n6_hcpu'
+            fw_dir.mkdir(parents=True)
+            board = 'sf32lb57-epd-gyd7n6_hcpu'
+            bid = 'A1B2C3D4' * 8
+            (fw_dir / 'app-profile.json').write_text(json.dumps({
+                'board': board,
+                'build_id': bid,
+                'version': '0.6.0-rc.1',
+                'version_code': 60060,
+            }), encoding='utf-8')
+
+            # 1. Open-source defaults: OFF, empty URL/attest/pubkey
+            hdr = app_profile.generate_cloud_config(fw_dir)
+            txt = hdr.read_text(encoding='utf-8')
+            self.assertIn('#define EPD_CLOUD_DEFAULT_ENABLED 0', txt)
+            self.assertIn('#define EPD_CLOUD_DEFAULT_BASE_URL ""', txt)
+            self.assertIn('#define EPD_BUILD_FLAVOR_STR "community"', txt)
+            self.assertIn('#define EPD_BUILD_ATTEST_STR ""', txt)
+            self.assertIn('#define EPD_OTA_PUBKEY_HEX_STR ""', txt)
+            self.assertIn('#define EPD_FW_VERSION_CODE_VAL 60060', txt)
+
+            # 2. Official secret computes HMAC-SHA256(secret, f"{target}:{build_id.lower()}")
+            secret = 'test-attest-secret-0123456789'
+            expected = hmac.new(
+                secret.encode('utf-8'),
+                f'{board}:{bid.lower()}'.encode('utf-8'),
+                hashlib.sha256,
+            ).hexdigest()
+            pubkey = '3e' * 32
+            app_profile.generate_cloud_config(
+                fw_dir,
+                cloud_enabled=True,
+                cloud_base_url='https://epd.sifli.com',
+                build_flavor='official',
+                build_attest_secret=secret,
+                ota_pubkey_hex=pubkey,
+            )
+            txt2 = hdr.read_text(encoding='utf-8')
+            self.assertIn('#define EPD_CLOUD_DEFAULT_ENABLED 1', txt2)
+            self.assertIn('#define EPD_CLOUD_DEFAULT_BASE_URL "https://epd.sifli.com"', txt2)
+            self.assertIn('#define EPD_BUILD_FLAVOR_STR "official"', txt2)
+            self.assertIn(f'#define EPD_BUILD_ATTEST_STR "{expected}"', txt2)
+            self.assertIn(f'#define EPD_OTA_PUBKEY_HEX_STR "{pubkey}"', txt2)
+
+            # 3. Explicit token takes precedence over secret
+            app_profile.generate_cloud_config(
+                fw_dir,
+                cloud_enabled=True,
+                cloud_base_url='https://epd.sifli.com',
+                build_flavor='official',
+                build_attest_token='explicit-token',
+                build_attest_secret=secret,
+                ota_pubkey_hex=pubkey,
+            )
+            self.assertIn('#define EPD_BUILD_ATTEST_STR "explicit-token"', hdr.read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':
