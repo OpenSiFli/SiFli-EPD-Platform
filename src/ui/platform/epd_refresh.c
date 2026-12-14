@@ -253,6 +253,8 @@ static bool first_frame_waiting;
  * preview and release callbacks still run at their normal rate. */
 #define SLIDER_FRAME_INTERVAL_MS 100u
 static bool slider_dragging, slider_submitted, slider_a2_used, slider_pipe_want, slider_pipe_active;
+static bool slider_pipe_has_dirty;
+static lv_area_t slider_pipe_dirty_area;
 static unsigned animation_depth;
 static unsigned fast_ui_depth;
 static bool animation_a2_used, animation_pipe_used, pipe_aborting;
@@ -368,6 +370,7 @@ static void cancel_animation(void)
     animation_pipe_used = false;
     slider_pipe_want = false;
     slider_pipe_active = false;
+    slider_pipe_has_dirty = false;
     for (screen_region_t *r = screen_regions; r; r = r->next)
         r->anim_depth = 0u;
     if (had_fast) sync_refr_timer_period();
@@ -391,6 +394,7 @@ void epd_refresh_abort_animation(void)
     animation_pipe_used = false;
     slider_pipe_want = false;
     slider_pipe_active = false;
+    slider_pipe_has_dirty = false;
     for (screen_region_t *r = screen_regions; r; r = r->next)
         r->anim_depth = 0u;
     if (had_fast) sync_refr_timer_period();
@@ -408,6 +412,8 @@ static void finish_slider_drag(bool allow_settle)
 {
     lv_obj_t *released_slider = slider_obj;
     bool was_slider_pipe = slider_pipe_active;
+    bool has_pipe_dirty = slider_pipe_has_dirty;
+    lv_area_t pipe_dirty_area = slider_pipe_dirty_area;
     lv_obj_t *slider_scr = released_slider && lv_obj_is_valid(released_slider) &&
                            lv_obj_is_visible(released_slider) ?
                            lv_obj_get_screen(released_slider) : NULL;
@@ -420,6 +426,7 @@ static void finish_slider_drag(bool allow_settle)
     slider_a2_used = false;
     slider_pipe_want = false;
     slider_pipe_active = false;
+    slider_pipe_has_dirty = false;
     slider_obj = NULL;
     slider_pointer = NULL;
     if (was_slider_pipe && animation_depth == 0u)
@@ -430,7 +437,12 @@ static void finish_slider_drag(bool allow_settle)
             epd_display_pipe_end(settle && !locked && !maintenance);
 #endif
     }
-    if (settle && !locked && !maintenance) lv_obj_invalidate(released_slider);
+    if (settle && !locked && !maintenance)
+    {
+        lv_obj_invalidate(released_slider);
+        if (was_slider_pipe && has_pipe_dirty && refresh_display)
+            lv_inv_area(refresh_display, &pipe_dirty_area);
+    }
 }
 
 static uint32_t first_frame_delay(void)
@@ -461,6 +473,7 @@ static void pointer_event(lv_event_t *event)
         slider_a2_used = false;
         slider_pipe_want = slider_dragging && !locked && !maintenance;
         slider_pipe_active = false;
+        slider_pipe_has_dirty = false;
         if (slider_pipe_want) (void)try_start_pipe(false);
     }
     else if (code == LV_EVENT_RELEASED || code == LV_EVENT_INDEV_RESET ||
@@ -2050,6 +2063,18 @@ static void display_flush(lv_display_t *display, const lv_area_t *area, uint8_t 
     if (prepare_enabled)
     {
         bool piped = frame.piped;
+        if (piped && slider_pipe_active && area && area->x1 <= area->x2 && area->y1 <= area->y2)
+        {
+            if (!slider_pipe_has_dirty)
+            {
+                slider_pipe_dirty_area = *area;
+                slider_pipe_has_dirty = true;
+            }
+            else
+            {
+                lv_area_join(&slider_pipe_dirty_area, &slider_pipe_dirty_area, area);
+            }
+        }
 #if defined(DRV_EPIC_NEW_API)
         if (!frame.direct_decided)
         {

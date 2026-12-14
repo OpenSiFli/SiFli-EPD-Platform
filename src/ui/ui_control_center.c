@@ -216,11 +216,15 @@ static void vertical_slider_draw(lv_event_t *event)
     int32_t fill_h = (span > 0 && cur_v > min_v) ? ((cur_v - min_v) * h + span / 2) / span : 0;
     if (fill_h > h) fill_h = h;
 
-    /* 1. Capsule track background */
+    /* 1. Capsule track background with crisp 1px rim (drawn BEFORE fill so the
+     *    black filled bottom half has pure single-pass 16-gray AA without any
+     *    light-gray outer fringe, while the unfilled top retains its 1px rim). */
     lv_draw_rect_dsc_t track;
     lv_draw_rect_dsc_init(&track);
     track.bg_color = CC_COLOR_SURFACE;
     track.bg_opa = LV_OPA_COVER;
+    track.border_color = CC_COLOR_RIM;
+    track.border_width = 1;
     track.radius = radius;
     lv_draw_rect(layer, &track, &coords);
 
@@ -245,16 +249,7 @@ static void vertical_slider_draw(lv_event_t *event)
         }
     }
 
-    /* 3. Crisp 1px outer rim */
-    lv_draw_rect_dsc_t rim;
-    lv_draw_rect_dsc_init(&rim);
-    rim.bg_opa = LV_OPA_TRANSP;
-    rim.border_color = CC_COLOR_RIM;
-    rim.border_width = 1;
-    rim.radius = radius;
-    lv_draw_rect(layer, &rim, &coords);
-
-    /* 4. Embedded bottom MingCute 1:1 EZIP icon with dual-clip black/white inversion */
+    /* 3. Embedded bottom MingCute 1:1 EZIP icon with dual-clip black/white inversion */
     int32_t cx = (coords.x1 + coords.x2) / 2;
     int32_t icon_half = 24;
     int32_t cy = coords.y2 - 48;
@@ -492,8 +487,7 @@ static void tile_set_active(tile_t *t, bool active)
     if (active) {
         lv_obj_set_style_bg_color(t->panel, BLOOM_COLOR_INK, 0);
         lv_obj_set_style_bg_color(t->panel, BLOOM_COLOR_INK_PRESS, LV_STATE_PRESSED);
-        lv_obj_set_style_border_color(t->panel, BLOOM_COLOR_INK, 0);
-        lv_obj_set_style_border_width(t->panel, 1, 0);
+        lv_obj_set_style_border_width(t->panel, 0, 0);
         if (t->title) lv_obj_set_style_text_color(t->title, BLOOM_COLOR_PAPER, 0);
         if (t->sub) lv_obj_set_style_text_color(t->sub, BLOOM_COLOR_SURFACE_MID, 0);
     } else {
@@ -825,22 +819,27 @@ static void controls_render(void)
         status.bluetooth == UI_RADIO_CONNECTED ? epd_get_str(center_connected) :
         bt_on ? epd_get_str(center_on) : epd_get_str(center_off));
 
-    /* Row 3: 4 Circular Pure-Icon Quick Action Tiles */
-    bool tone_lit = center.light_available && center.light_percent > 0;
-    tile_t *tone = &center.tiles[TILE_TONE];
-    tone->icon_dark = center.light_mode == FRONTLIGHT_COOL ? &ui_icon_cc_tone_cool :
-                      center.light_mode == FRONTLIGHT_WARM ? &ui_icon_cc_tone_warm :
-                                                             &ui_icon_cc_tone_mixed;
-    tone->icon_light = center.light_mode == FRONTLIGHT_COOL ? &ui_icon_cc_tone_cool_white :
-                       center.light_mode == FRONTLIGHT_WARM ? &ui_icon_cc_tone_warm_white :
-                                                              &ui_icon_cc_tone_mixed_white;
-    tile_set_active(tone, tone_lit);
-    {
-        const lv_image_dsc_t *tsrc = tone_lit ? tone->icon_light : tone->icon_dark;
-        if (tone->img && lv_image_get_src(tone->img) != tsrc) lv_image_set_src(tone->img, tsrc);
+    /* Row 3: 4 Circular Pure-Icon Quick Action Tiles.
+     * Defer Tone circle active toggle while dragging the brightness slider so it is
+     * never quantized to jagged 1-bit edges inside the 85 Hz slider pipe; it updates
+     * in full 16-gray AA immediately on finger release. */
+    if (!center.light_dragging) {
+        bool tone_lit = center.light_available && center.light_percent > 0;
+        tile_t *tone = &center.tiles[TILE_TONE];
+        tone->icon_dark = center.light_mode == FRONTLIGHT_COOL ? &ui_icon_cc_tone_cool :
+                          center.light_mode == FRONTLIGHT_WARM ? &ui_icon_cc_tone_warm :
+                                                                 &ui_icon_cc_tone_mixed;
+        tone->icon_light = center.light_mode == FRONTLIGHT_COOL ? &ui_icon_cc_tone_cool_white :
+                           center.light_mode == FRONTLIGHT_WARM ? &ui_icon_cc_tone_warm_white :
+                                                                  &ui_icon_cc_tone_mixed_white;
+        tile_set_active(tone, tone_lit);
+        {
+            const lv_image_dsc_t *tsrc = tone_lit ? tone->icon_light : tone->icon_dark;
+            if (tone->img && lv_image_get_src(tone->img) != tsrc) lv_image_set_src(tone->img, tsrc);
+        }
+        disable(tone->panel, !center.light_mode_available);
+        center.rendered_light_mode = center.light_mode;
     }
-    disable(tone->panel, !center.light_mode_available);
-    center.rendered_light_mode = center.light_mode;
 
     tile_set_active(&center.tiles[TILE_REFRESH], false);
 
