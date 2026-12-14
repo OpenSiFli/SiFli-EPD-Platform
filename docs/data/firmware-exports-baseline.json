@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "target": "sf32lb57-epd-gyd7n6_hcpu",
-  "build_id": "07c49096d90413dfa1ac7873a0781dcae86b25725aa506a790307fc4cb4feba0",
-  "platform_commit": "a3b64bdbefcfb331d4c03e18c36ac4b535f57d8e",
-  "sdk_commit": "a39dfb1822823b62bba69bf3d4d328a30cfe8434",
-  "export_count": 1596,
+  "build_id": "bbadee8d9a45a7f913905735c0cacde4c1f9097085289103f8bbc0813770e7d9",
+  "platform_commit": "3d79f7d7f92f6e9eb9d4fa5cf3b962181785b157",
+  "sdk_commit": "08a1178d01e1e79b8d6ca6ca655bca5f5d87d1d2",
+  "export_count": 1598,
   "exports": [
     "FLAC__stream_decoder_delete",
     "FLAC__stream_decoder_finish",
@@ -140,6 +140,8 @@
     "epd_app_clean_draw_buffer",
     "epd_app_clear_cover",
     "epd_app_defer_first_frame",
+    "epd_app_fast_ui_begin",
+    "epd_app_fast_ui_end",
     "epd_app_font",
     "epd_app_font_cache_stats",
     "epd_app_font_cancel",

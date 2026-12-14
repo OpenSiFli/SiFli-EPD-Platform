@@ -11,6 +11,7 @@
 #include "epd_input_test.h"
 #include "rtthread.h"
 #include "ui_nav_gesture.h"
+#include "ui_shell_battery.h"
 #include "ui_shell_model.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); ExitProcess(1); } } while (0)

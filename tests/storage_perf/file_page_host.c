@@ -211,6 +211,7 @@ static void lv_obj_invalidate(void *obj){(void)obj;}
 static void lv_timer_delete(void *timer){(void)timer;}
 static void ui_settings_list_destroy(void *list){(void)list;}
 static void lv_free(void *view){free(view);}
+static void files_row_icon_update(lv_obj_t *badge, file_kind_t k){(void)badge;(void)k;}
 #include "file_page_actual.inc"
 static void files_sheet_close(files_view_t *view){(void)view;}
 static void files_retranslate(void){files_render_directory(current->feature);}
