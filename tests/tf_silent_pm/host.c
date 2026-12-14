@@ -47,9 +47,12 @@ typedef bool rt_bool_t;
 
 #define PM_SLEEP_MODE_IDLE 1
 
-#define SD_CLKCR_STOP_CLK (1u << 8)
+#define CORE_ID_HCPU      1
+#define SD_CLKCR_STOP_CLK (1u << 0)
+#define SD_CLKCR_DIV_Pos  (8u)
+#define SD_CLKCR_DIV      (0x1FFFu << SD_CLKCR_DIV_Pos)
 #define SD_SR_CMD_BUSY    (1u << 0)
-#define SD_SR_DATA_BUSY   (1u << 1)
+#define SD_SR_DATA_BUSY   (1u << 4)
 #define SET_BIT(reg, bit)   ((reg) |= (bit))
 #define CLEAR_BIT(reg, bit) ((reg) &= ~(bit))
 
@@ -230,10 +233,14 @@ static int phys_bus_width = MMCSD_BUS_WIDTH_4;
 static int mock_outer_requests_seen = 0;
 static uint32_t mock_last_outer_cmd_code = 0;
 static uint32_t mock_last_outer_cmd_arg = 0;
+static uint32_t mock_hclk_hz = 240000000u;
+static uint32_t mock_last_req_div = 0;
+static int mock_fail_next_data_req = 0;
 static int mock_sem_ack = 0;
 static int mock_app_cmd_armed = 0;
 
 /* ---- Mock helpers ---- */
+static uint32_t HAL_RCC_GetHCLKFreq(int core) { CHECK(core == CORE_ID_HCPU); return mock_hclk_hz; }
 static rt_base_t rt_hw_interrupt_disable(void) { return ++mock_irq_level; }
 static void rt_hw_interrupt_enable(rt_base_t level) { (void)level; --mock_irq_level; }
 static rt_tick_t rt_tick_get(void) { return mock_tick; }
@@ -431,6 +438,12 @@ static void mock_sdk_request(struct rt_mmcsd_host *host, struct rt_mmcsd_req *re
         ++mock_outer_requests_seen;
         mock_last_outer_cmd_code = c->cmd_code;
         mock_last_outer_cmd_arg = c->arg;
+        mock_last_req_div = ((mock_sdmmc2.CLKCR & SD_CLKCR_DIV) >> SD_CLKCR_DIV_Pos) + 1u;
+        if (req->data && mock_fail_next_data_req > 0) {
+            --mock_fail_next_data_req;
+            c->err = -RT_ERROR;
+            req->data->err = -RT_ERROR;
+        }
         break;
     }
     mmcsd_req_complete(host);
@@ -461,7 +474,11 @@ static void reset_env(void) {
     sdk_tf_ops = NULL;
     tf_host = NULL;
     tf_poweroffs = tf_poweroff_resumes = tf_poweroff_resume_fails = 0;
+    tf_div3_guards = tf_retry_fallbacks = 0;
     tf_last_resume_us = 0;
+    mock_hclk_hz = 240000000u;
+    mock_last_req_div = 0;
+    mock_fail_next_data_req = 0;
     mock_tick = 1000;
     mock_gtimer = 0;
     mock_irq_level = 0;
@@ -678,6 +695,75 @@ int main(void) {
     CHECK(mock_irq_level == 0);
     CHECK(mock_storage_lock_depth == 0);
 
-    puts("PASS tf_silent_pm (all 8 test groups: idle/write guards, writer veto, RO allowed, RCA patch, retry, CID mismatch isolation, removal)");
+    /* 9. 144 MHz EPD scan DVFS div=3 guard preserves 240 MHz 48 MHz High-Speed */
+    reset_env();
+    mock_hclk_hz = 240000000u;
+    mock_sdmmc2.CLKCR = (4u << SD_CLKCR_DIV_Pos); /* div=5 -> 48 MHz */
+    board_pm_tf_guard_clk_div();
+    CHECK(mock_host.ops == &board_tf_ops); /* Early attach succeeded */
+    CHECK(((mock_sdmmc2.CLKCR & SD_CLKCR_DIV) >> SD_CLKCR_DIV_Pos) == 4u); /* 48 MHz untouched */
+    CHECK(tf_div3_guards == 0u);
+
+    mock_hclk_hz = 144000000u;
+    mock_sdmmc2.CLKCR = (2u << SD_CLKCR_DIV_Pos) | SD_CLKCR_STOP_CLK; /* SDK div=3 parked */
+    board_pm_tf_guard_clk_div();
+    CHECK(((mock_sdmmc2.CLKCR & SD_CLKCR_DIV) >> SD_CLKCR_DIV_Pos) == 3u); /* div=4 -> 36 MHz 50% duty */
+    CHECK((mock_sdmmc2.CLKCR & SD_CLKCR_STOP_CLK) != 0u); /* STOP_CLK preserved */
+    CHECK(tf_div3_guards == 1u);
+
+    mock_hclk_hz = 48000000u;
+    mock_sdmmc2.CLKCR = (1u << SD_CLKCR_DIV_Pos); /* div=2 -> 24 MHz */
+    board_pm_tf_guard_clk_div();
+    CHECK(((mock_sdmmc2.CLKCR & SD_CLKCR_DIV) >> SD_CLKCR_DIV_Pos) == 1u); /* Untouched */
+
+    /* 10. Single-retry even-divider fallback on transient 48 MHz DCRCFAIL restores 48 MHz */
+    mock_hclk_hz = 240000000u;
+    mock_sdmmc2.CLKCR = (4u << SD_CLKCR_DIV_Pos); /* div=5 -> 48 MHz */
+    mock_fail_next_data_req = 1;
+    memset(&rcmd, 0, sizeof(rcmd));
+    memset(&rdata, 0, sizeof(rdata));
+    memset(&rreq, 0, sizeof(rreq));
+    rcmd.cmd_code = 18;
+    rcmd.arg = 0x0077f300u;
+    rdata.flags = DATA_DIR_READ;
+    rreq.cmd = &rcmd;
+    rreq.data = &rdata;
+    mmcsd_send_request(&mock_host, &rreq); /* attempt 0: fails at 48 MHz */
+    CHECK(rcmd.err == -RT_ERROR && rdata.err == -RT_ERROR);
+    CHECK(mock_last_req_div == 5u);
+    CHECK(tf_consec_data_errs == 1u);
+    /* block_dev recovery CMD13 (no data) must NOT clear tf_consec_data_errs */
+    memset(&scmd, 0, sizeof(scmd));
+    scmd.cmd_code = SEND_STATUS;
+    scmd.arg = mock_card.rca << 16;
+    CHECK(mmcsd_send_cmd(&mock_host, &scmd, 1) == RT_EOK);
+    CHECK(tf_consec_data_errs == 1u);
+    /* attempt 1 retry steps to even div=10 (24 MHz), succeeds, restores div=5 (48 MHz) */
+    memset(&rcmd, 0, sizeof(rcmd));
+    memset(&rdata, 0, sizeof(rdata));
+    rcmd.cmd_code = 18;
+    rcmd.arg = 0x0077f300u;
+    rdata.flags = DATA_DIR_READ;
+    rreq.cmd = &rcmd;
+    rreq.data = &rdata;
+    mmcsd_send_request(&mock_host, &rreq);
+    CHECK(rcmd.err == RT_EOK && rdata.err == RT_EOK);
+    CHECK(mock_last_req_div == 10u);
+    CHECK(((mock_sdmmc2.CLKCR & SD_CLKCR_DIV) >> SD_CLKCR_DIV_Pos) == 4u); /* Restored to div=5 (48 MHz)! */
+    CHECK(tf_consec_data_errs == 0u);
+    CHECK(tf_retry_fallbacks == 1u);
+    /* Next normal read immediately runs at full 48 MHz (div=5) */
+    memset(&rcmd, 0, sizeof(rcmd));
+    memset(&rdata, 0, sizeof(rdata));
+    rcmd.cmd_code = 18;
+    rcmd.arg = 0x0077f310u;
+    rdata.flags = DATA_DIR_READ;
+    rreq.cmd = &rcmd;
+    rreq.data = &rdata;
+    mmcsd_send_request(&mock_host, &rreq);
+    CHECK(rcmd.err == RT_EOK && rdata.err == RT_EOK);
+    CHECK(mock_last_req_div == 5u);
+
+    puts("PASS tf_silent_pm (all 10 test groups: idle/write guards, writer veto, RO allowed, RCA patch, retry, CID mismatch isolation, removal, 144MHz div=3 guard, 48MHz DCRCFAIL fallback)");
     return 0;
 }

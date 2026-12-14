@@ -60,6 +60,35 @@ static bool tf_io_seen, tf_write_seen;
 static uint32_t tf_clock_parks, tf_clock_resumes;
 static uint32_t tf_poweroffs, tf_poweroff_resumes, tf_poweroff_resume_fails;
 static uint32_t tf_last_resume_us;
+static uint8_t tf_consec_data_errs;
+static uint32_t tf_div3_guards, tf_retry_fallbacks;
+
+static uint32_t board_tf_even_div_for_hz(uint32_t hclk, uint32_t target_hz)
+{
+    uint32_t div = (target_hz > 0u) ? ((hclk + target_hz - 1u) / target_hz) : 2u;
+    if (div < 2u) div = 2u;
+    if (div & 1u) ++div;
+    return div;
+}
+
+static void board_tf_write_div_locked(uint32_t new_div)
+{
+    if (new_div < 2u) new_div = 2u;
+    uint32_t reg_div = new_div - 1u;
+    if (reg_div > 0x1FFFu) reg_div = 0x1FFFu;
+    uint32_t clkcr = hwp_sdmmc2->CLKCR;
+    if (((clkcr & SD_CLKCR_DIV) >> SD_CLKCR_DIV_Pos) == reg_div) return;
+    bool stopped = (clkcr & SD_CLKCR_STOP_CLK) != 0u;
+    hwp_sdmmc2->CLKCR = clkcr | SD_CLKCR_STOP_CLK;
+    HAL_Delay_us(2);
+    uint32_t next = (clkcr & ~SD_CLKCR_DIV) | (reg_div << SD_CLKCR_DIV_Pos);
+    if (stopped) next |= SD_CLKCR_STOP_CLK;
+    else next &= ~SD_CLKCR_STOP_CLK;
+    hwp_sdmmc2->CLKCR = next;
+    if (!stopped) HAL_Delay_us(2);
+}
+
+static bool board_tf_attach_ops_locked(struct rt_mmcsd_host *host);
 
 static uint32_t board_tf_ticks_to_ms(rt_tick_t ticks)
 {
@@ -369,6 +398,33 @@ void board_pm_tf_clock_ensure_running(void)
     if (was_parked) HAL_Delay_us(20);
 }
 
+void board_pm_tf_guard_clk_div(void)
+{
+    if (!tf_host) tf_host = sdcard_sdio_find(EPD_SDCARD_DEVICE_NAME);
+    if (tf_host && tf_host->ops != &board_tf_ops &&
+        rt_mutex_take(&tf_host->bus_lock, 0) == RT_EOK)
+    {
+        rt_base_t level = rt_hw_interrupt_disable();
+        if (sdcard_sdio_state(tf_host) == SDCARD_SDIO_DONE &&
+            tf_host->card && tf_host->card->card_type == CARD_TYPE_SD)
+            (void)board_tf_attach_ops_locked(tf_host);
+        rt_hw_interrupt_enable(level);
+        mmcsd_host_unlock(tf_host);
+    }
+    if (tf_silent_powered_off || tf_reinit_in_progress) return;
+    uint32_t clkcr = hwp_sdmmc2->CLKCR;
+    uint32_t reg_div = (clkcr & SD_CLKCR_DIV) >> SD_CLKCR_DIV_Pos;
+    /* Under 144 MHz EPD scan DVFS, SDK's div=3 (reg_div=2) outputs a 33%/67%
+     * asymmetric 48 MHz SDCLK (6.94 ns short phase < 7.0 ns SD HS spec).
+     * Bump only div=3 -> even div=4 (36 MHz, 50% duty, 13.9 ns); 240 MHz keeps
+     * full 48 MHz High-Speed (div=5) untouched. */
+    if (reg_div == 2u && HAL_RCC_GetHCLKFreq(CORE_ID_HCPU) <= 150000000u)
+    {
+        board_tf_write_div_locked(4u);
+        ++tf_div3_guards;
+    }
+}
+
 void board_pm_tf_clock_reset(void)
 {
     rt_base_t level = rt_hw_interrupt_disable();
@@ -378,6 +434,7 @@ void board_pm_tf_clock_reset(void)
     tf_saved_card = RT_NULL;
     tf_io_seen = false;
     tf_write_seen = false;
+    tf_consec_data_errs = 0u;
     rt_hw_interrupt_enable(level);
 }
 
@@ -391,6 +448,8 @@ bool board_pm_tf_is_silent_powered_off(void)
 
 static void board_tf_request(struct rt_mmcsd_host *host, struct rt_mmcsd_req *req)
 {
+    bool slowed_retry = false;
+    uint32_t saved_div = 0u;
     if (!tf_reinit_in_progress)
     {
         if (tf_silent_powered_off)
@@ -406,6 +465,20 @@ static void board_tf_request(struct rt_mmcsd_host *host, struct rt_mmcsd_req *re
         {
             board_pm_tf_clock_ensure_running();
         }
+        board_pm_tf_guard_clk_div();
+        if (req && req->data && tf_consec_data_errs > 0u)
+        {
+            uint32_t hclk = HAL_RCC_GetHCLKFreq(CORE_ID_HCPU);
+            uint32_t cur_div = ((hwp_sdmmc2->CLKCR & SD_CLKCR_DIV) >> SD_CLKCR_DIV_Pos) + 1u;
+            uint32_t safe_div = board_tf_even_div_for_hz(hclk, 24000000u);
+            if (safe_div > cur_div)
+            {
+                saved_div = cur_div;
+                board_tf_write_div_locked(safe_div);
+                slowed_retry = true;
+                ++tf_retry_fallbacks;
+            }
+        }
         rt_tick_t now = rt_tick_get();
         tf_last_io_tick = now;
         tf_io_seen = true;
@@ -416,6 +489,25 @@ static void board_tf_request(struct rt_mmcsd_host *host, struct rt_mmcsd_req *re
         }
     }
     sdk_tf_ops->request(host, req);
+    if (slowed_retry)
+    {
+        /* Restore High-Speed clock immediately after the single retry transfer. */
+        board_tf_write_div_locked(saved_div);
+    }
+    if (!tf_reinit_in_progress && req && req->data)
+    {
+        bool failed = (req->cmd && req->cmd->err != RT_EOK) ||
+                      (req->data->err != RT_EOK) ||
+                      (req->stop && req->stop->err != RT_EOK);
+        if (failed)
+        {
+            if (tf_consec_data_errs < 255u) ++tf_consec_data_errs;
+        }
+        else
+        {
+            tf_consec_data_errs = 0u;
+        }
+    }
 }
 
 static void board_tf_set_iocfg(struct rt_mmcsd_host *host, struct rt_mmcsd_io_cfg *io_cfg)
@@ -428,6 +520,8 @@ static void board_tf_set_iocfg(struct rt_mmcsd_host *host, struct rt_mmcsd_io_cf
             board_pm_tf_clock_ensure_running();
     }
     sdk_tf_ops->set_iocfg(host, io_cfg);
+    if (!tf_reinit_in_progress && io_cfg && io_cfg->power_mode != MMCSD_POWER_OFF && io_cfg->clock)
+        board_pm_tf_guard_clk_div();
 }
 
 static bool board_tf_attach_ops_locked(struct rt_mmcsd_host *host)
@@ -564,6 +658,7 @@ uint32_t board_pm_tf_poweroff_remaining_ms(void)
 }
 #else
 void board_pm_tf_clock_ensure_running(void) {}
+void board_pm_tf_guard_clk_div(void) {}
 void board_pm_tf_clock_reset(void) {}
 bool board_pm_tf_is_silent_powered_off(void) { return false; }
 bool board_pm_tf_maybe_power_down(bool immediate) { (void)immediate; return false; }
@@ -1174,6 +1269,7 @@ static void epd_pm_stats(void)
     uint32_t touch_poll = touch_poll_returns;
     unsigned tf = 0, tf_res = 0, wifi_stop = 0;
     unsigned tf_off = 0, tf_offs = 0, tf_off_res = 0, tf_off_fail = 0, tf_us = 0;
+    unsigned tf_d3 = 0, tf_fb = 0;
 #if defined(BSP_USING_SDMMC2) && defined(PKG_USING_EPD_SDCARD)
     tf = tf_clock_parks;
     tf_res = tf_clock_resumes;
@@ -1182,6 +1278,8 @@ static void epd_pm_stats(void)
     tf_off_res = tf_poweroff_resumes;
     tf_off_fail = tf_poweroff_resume_fails;
     tf_us = tf_last_resume_us;
+    tf_d3 = tf_div3_guards;
+    tf_fb = tf_retry_fallbacks;
 #endif
 #ifdef BSP_USING_SDMMC1
     wifi_stop = (hwp_sdmmc1->CLKCR & SD_CLKCR_STOP_CLK) != 0;
@@ -1189,10 +1287,10 @@ static void epd_pm_stats(void)
     unsigned touch_disabled = bsp_touch_disabled();
     unsigned touch_supply = rt_pin_read(5) == PIN_HIGH;
     rt_hw_interrupt_enable(level);
-    rt_kprintf("epd_pm %lu %lu %u/%u %u %u %u tf_off=%u(%u/%u/%u %uus)\n",
+    rt_kprintf("epd_pm %lu %lu %u/%u %u %u %u tf_off=%u(%u/%u/%u %uus) tf_clk=%u/%u\n",
                (unsigned long)foreground, (unsigned long)touch_poll,
                tf, tf_res, wifi_stop, touch_disabled, touch_supply,
-               tf_off, tf_offs, tf_off_res, tf_off_fail, tf_us);
+               tf_off, tf_offs, tf_off_res, tf_off_fail, tf_us, tf_d3, tf_fb);
 }
 MSH_CMD_EXPORT(epd_pm_stats, DEEP touch_poll TF SD1 touch_disabled touch_rail);
 
@@ -1229,6 +1327,7 @@ void board_pm_panel_sleep(void) {}
 bool board_pm_panel_clock_owned(void) { return false; }
 uint32_t board_pm_non_aon_snapshot(void) { return 0; }
 void board_pm_tf_clock_ensure_running(void) {}
+void board_pm_tf_guard_clk_div(void) {}
 void board_pm_tf_clock_reset(void) {}
 bool board_pm_tf_is_silent_powered_off(void) { return false; }
 bool board_pm_tf_maybe_power_down(bool immediate) { (void)immediate; return false; }

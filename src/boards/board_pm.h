@@ -43,6 +43,9 @@ void board_pm_panel_sleep(void);
 bool board_pm_panel_clock_owned(void);
 /* Ensure the SDMMC2 TF clock is running before an explicit host/card access. */
 void board_pm_tf_clock_ensure_running(void);
+/* Guard SDMMC2 against asymmetric odd div=3 (6.94 ns) under 144 MHz scan DVFS
+ * without lowering 240 MHz High-Speed 48 MHz operation. */
+void board_pm_tf_guard_clk_div(void);
 /* Clear parked-clock and silent-poweroff state when the TF slot is powered down. */
 void board_pm_tf_clock_reset(void);
 /* True when the TF slot is silently powered off (Stage 2) with FatFs mounted. */

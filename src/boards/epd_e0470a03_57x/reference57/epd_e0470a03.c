@@ -26,6 +26,7 @@
 #include "../epd_display_chunks.h"
 #include "../epd_gray_pixels.h"
 #include "../epd_panel_pm.h"
+#include "../../board_pm.h"
 #ifdef RT_USING_PM
 #include "platform/epd_power.h"
 #if defined(SF32LB57X) && defined(SOC_BF0_HCPU)
@@ -158,6 +159,7 @@ static bool dvfs_try_enter(uint8_t mode, uint32_t expected_hz)
         rt_exit_critical();
         ok = HAL_RCC_GetHCLKFreq(CORE_ID_HCPU) == expected_hz;
     }
+    if (ok) board_pm_tf_guard_clk_div();
     dvfs_unlock_buses();
     return ok;
 }
@@ -166,9 +168,13 @@ static void dvfs_restore_high(void)
 {
     if (rt_pm_run_mode_get() == PM_RUN_MODE_HIGH_SPEED &&
         HAL_RCC_GetHCLKFreq(CORE_ID_HCPU) == 240000000u)
+    {
+        board_pm_tf_guard_clk_div();
         return;
+    }
     dvfs_lock_buses();
     rt_pm_run_enter(PM_RUN_MODE_HIGH_SPEED);
+    board_pm_tf_guard_clk_div();
     dvfs_unlock_buses();
 }
 #endif
@@ -716,28 +722,11 @@ static int start_power_on(LCDC_HandleTypeDef *lcdc, bool *cold)
     }
     epd_sample_ambient_temp(woke_deep);
 #ifdef EPD_SCAN_DVFS
-    /* Lower HCLK to 144 MHz S0 (DLL2=240 MHz -> PSRAM 120 MHz, 2.5x margin)
-     * on single non-burst scans, then sync LCDC SDCLK=24 MHz and PTM1 cycles
-     * to the settled HCLK before arming the panel. */
-    if (!pipe_active && !bench_active && rail_keepalive_ms == 0u)
-    {
-        if (dvfs_try_enter(PM_RUN_MODE_NORMAL_SPEED, 144000000u))
-        {
-            scan_dvfs_active = true;
-            ++dvfs_scan_hits;
-        }
-        else
-        {
-            scan_dvfs_active = false;
-            dvfs_restore_high();
-            ++dvfs_scan_skips;
-        }
-    }
-    else
-    {
-        scan_dvfs_active = false;
-        dvfs_restore_high();
-    }
+    /* Keep HCLK at 240 MHz during panel scan (only the 150 ms passive rail
+     * discharge drops to 48 MHz D1) so SDMMC1/SDMMC2 never enter the 144 MHz
+     * odd div=3 (6.94 ns) clock state while keeping 48 MHz High-Speed stable. */
+    scan_dvfs_active = false;
+    dvfs_restore_high();
     dvfs_last_scan_mhz = HAL_RCC_GetHCLKFreq(CORE_ID_HCPU) / 1000000u;
     HAL_LCDC_SetFreq(lcdc, lcdc_config.freq);
 #endif
