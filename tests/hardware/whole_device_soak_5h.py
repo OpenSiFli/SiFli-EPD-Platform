@@ -58,7 +58,7 @@ AUDIO_STATS_RE = re.compile(
 )
 MUSIC_STATUS_RE = re.compile(
     r"music state=(\w+) playing=(\d+) ready=(\d+) seek=(\d+) fmt=(\S+) rate=(\d+) ch=(\d+) "
-    r"pos=(\d+) dur=(\d+) err=(\d+) detail=(-?\d+) vol=(\d+) mode=(\d+) path=([^\r\n]*)"
+    r"pos=(\d+) dur=(\d+) err=(\d+) detail=(-?\d+) vol=(\d+) mode=(\d+) (?:lyrics=\S+ )?path=([^\r\n]*)"
 )
 MEM_STATE_RE = re.compile(
     r"mem_state initialized=(\d+) metadata=(\d+) sram=(\d+) psram=(\d+) "
@@ -948,6 +948,10 @@ class WholeDeviceSoak:
         t0 = monotonic()
         # Note: nav_app to the already-active app may not emit `switch app=... complete`
         out = self.console.cmd(f"nav_app {app}", expected=rf"switch app={app} complete ms=(\d+)|msh [^\r\n>]*>", timeout=timeout, settle=0.25)
+        if "switch request rejected" in out:
+            self.ensure_unlocked()
+            sw_before = len(self.console.switch_events)
+            out = self.console.cmd(f"nav_app {app}", expected=rf"switch app={app} complete ms=(\d+)|msh [^\r\n>]*>", timeout=timeout, settle=0.25)
         m = re.search(rf"switch app={app} complete ms=(\d+)", out)
         if not m:
             # Wait briefly to see if switch finishes asynchronously right after prompt
@@ -2194,6 +2198,8 @@ class WholeDeviceSoak:
 
         # Discover/import installed reading fonts (distinct from global system font replacement)
         self.ensure_reading_fonts()
+        # Long font import (>60s) may allow auto-lock timer to fire; unlock before continuing
+        self.ensure_unlocked()
 
         # Discover bookshelf count (retry once if display busy during initial shelf cover render)
         self.nav_app("books")

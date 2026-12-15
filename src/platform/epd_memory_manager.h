@@ -129,6 +129,7 @@ typedef struct {
     epd_memory_usage_t usage;
     size_t available; /* Last allocator observation; not a reservation. */
     size_t headroom; /* Shared free-space floor for new prefetch reservations. */
+    size_t system_reserve; /* Mandatory free-space floor for all credit reservations (SYSTEM exempt). */
     bool available_known;
 } epd_memory_backend_snapshot_t;
 
@@ -291,6 +292,9 @@ bool epd_memory_backend_get(epd_memory_backend_t backend,
 bool epd_memory_backend_set_name(epd_memory_backend_t backend, const char *name);
 /* Existing grants remain usable. INTERACTIVE/NORMAL work may use this space. */
 bool epd_memory_backend_set_headroom(epd_memory_backend_t backend, size_t bytes);
+/* Mandatory free-space floor enforced against all credit priorities (including
+ * INTERACTIVE/NORMAL), while leaving uncredited SYSTEM allocations exempt. */
+bool epd_memory_backend_set_system_reserve(epd_memory_backend_t backend, size_t bytes);
 /* Sums independent heaps' net capacity (capacity minus unavailable) only.
  * A child heap is a view of its already charged
  * parent backing block, so its capacity and usage are excluded here. The

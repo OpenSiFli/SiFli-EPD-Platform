@@ -15,6 +15,7 @@
 #include "../formats/formats.h"
 #ifdef BUILD_DLMODULE
 #include "epd_image.h"
+#include "epd_pcm_output.h"
 #include "epd_tjpgd.h"
 #include "miniz.h"
 #include "../../../src/ui/platform/epd_gray_quantize.h"
@@ -2744,7 +2745,15 @@ bool document_worker_step(epd_service_t *service)
     if (persist) entry_cache_queue();
     if (!d)
     {
-        if (saves && persist) return save_work();
+        /* Defer derived /sdcard doccache writes while audio is active to prevent
+         * 1000 ms SD DAT0 write-busy stalls on FatFS fs->sobj; queued saves flush
+         * automatically once audio stops or on worker shutdown. */
+#ifdef BUILD_DLMODULE
+        bool audio_busy = epd_audio_is_active();
+#else
+        bool audio_busy = false;
+#endif
+        if (saves && persist && !audio_busy) return save_work();
         return false;
     }
     epd_activity_guard_t activity_guard;

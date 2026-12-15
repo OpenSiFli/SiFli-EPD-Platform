@@ -2,6 +2,7 @@
 #include "../../common/image/raster.h"
 #include "../../../src/ui/platform/epd_gray_quantize.h"
 #include "../../../src/ui/platform/epd_gray_enhance.h"
+#include "epd_memory.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,10 +62,10 @@ int book_image_decode(book_stream_t *stream, unsigned max_width, unsigned max_he
     {
         size_t scratch_bytes = (decoder.width >= 16u && decoder.height >= 16u)
                                    ? (size_t)decoder.width * 2u : 0u;
-        uint8_t *scratch = scratch_bytes ? (uint8_t *)malloc(scratch_bytes) : NULL;
+        uint8_t *scratch = scratch_bytes ? (uint8_t *)epd_app_alloc(scratch_bytes, EPD_APP_PSRAM) : NULL;
         epd_gray_enhance_l8(decoder.gray, decoder.width, decoder.height, decoder.width,
                             scratch, scratch ? scratch_bytes : 0u);
-        free(scratch);
+        epd_app_free(scratch);
         for (unsigned y = 0; y < decoder.height; ++y)
         {
             if (cancelled(&input)) { ok = false; break; }

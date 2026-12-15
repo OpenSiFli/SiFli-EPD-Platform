@@ -6,6 +6,7 @@
 #include <string.h>
 #include <dfs_posix.h>
 #include <rtthread.h>
+#include <rthw.h>
 #include "epd_memory.h"
 #include <audio_server.h>
 #include <FLAC/stream_decoder.h>
@@ -17,8 +18,17 @@ enum {
     EVENT_RESUME = 1u << 2
 };
 
-#define FLAC_IO_BUF_BYTES (128u * 1024u)
-#define FLAC_IO_READ_CHUNK (32u * 1024u)
+enum {
+    PF_EV_WAKE   = 1u << 0,
+    PF_EV_DATA   = 1u << 1,
+    PF_EV_ACK    = 1u << 2,
+    PF_EV_EXITED = 1u << 3
+};
+
+#define FLAC_IO_BUF_BYTES    (384u * 1024u)
+#define FLAC_IO_READ_CHUNK   (32u * 1024u)
+#define FLAC_PF_STACK_BYTES  (4096u)
+#define FLAC_PF_PRIORITY     (RT_THREAD_PRIORITY_HIGH + 4)
 
 struct music_decoder {
     music_backend_wake_fn wake;
@@ -35,6 +45,20 @@ struct music_decoder {
     uint64_t io_offset;
     size_t io_pos;
     size_t io_len;
+    /* Async PSRAM ring prefetcher state (runs at prio 16 to decouple FatFS/SDIO
+     * from the prio-12 flacaudio decode/write thread). */
+    bool pf_running;
+    bool pf_want_pause;
+    bool pf_is_paused;
+    bool pf_stop;
+    bool pf_eof;
+    int pf_err;
+    uint64_t pf_base;
+    uint64_t pf_rpos;
+    uint64_t pf_wpos;
+    struct rt_event pf_event;
+    struct rt_thread pf_thread;
+    void *pf_stack;
     epd_pcm_output_t *output;
     int16_t *pcm;
     size_t pcm_capacity;
@@ -153,6 +177,188 @@ static void update_state(music_decoder_t *b)
     else b->snapshot.state = MUSIC_BACKEND_PLAYING;
 }
 
+static int close_output(music_decoder_t *b);
+
+static void cancel_close_output(music_decoder_t *b)
+{
+    if (b && b->output) {
+        epd_pcm_output_set_draining(b->output);
+        (void)close_output(b);
+    }
+}
+
+static bool pf_async_active(music_decoder_t *b)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool active = b->pf_running && !b->pf_is_paused;
+    rt_hw_interrupt_enable(level);
+    return active;
+}
+
+static void pf_thread_entry(void *param)
+{
+    music_decoder_t *b = param;
+    for (;;) {
+        rt_base_t level = rt_hw_interrupt_disable();
+        bool stop = b->pf_stop;
+        bool want_pause = b->pf_want_pause;
+        bool eof = b->pf_eof;
+        int err = b->pf_err;
+        uint64_t r = b->pf_rpos;
+        uint64_t w = b->pf_wpos;
+        size_t cap = b->io_cap;
+        if (!stop && want_pause) {
+            b->pf_is_paused = true;
+            rt_hw_interrupt_enable(level);
+            rt_event_send(&b->pf_event, PF_EV_ACK);
+            rt_uint32_t recvd = 0;
+            (void)rt_event_recv(&b->pf_event, PF_EV_WAKE,
+                RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, RT_WAITING_FOREVER, &recvd);
+            continue;
+        }
+        if (b->pf_is_paused && !want_pause) {
+            b->pf_is_paused = false;
+        }
+        rt_hw_interrupt_enable(level);
+        if (stop) break;
+
+        size_t used = (size_t)(w - r);
+        size_t space = cap > used ? cap - used : 0u;
+        if (!eof && err == 0 && space >= 4096u) {
+            size_t tail = (size_t)(w % cap);
+            size_t contig = cap - tail;
+            size_t req = space < contig ? space : contig;
+            if (req > FLAC_IO_READ_CHUNK) req = FLAC_IO_READ_CHUNK;
+            ssize_t n = read(b->file_fd, b->io_buf + tail, req);
+            int saved_errno = errno;
+            level = rt_hw_interrupt_disable();
+            bool abort_commit = b->pf_stop || b->pf_want_pause;
+            if (!abort_commit) {
+                if (n > 0) {
+                    b->pf_wpos += (uint64_t)n;
+                    if (b->pf_wpos - b->pf_base > (uint64_t)cap)
+                        b->pf_base = b->pf_wpos - (uint64_t)cap;
+                } else if (n == 0) {
+                    b->pf_eof = true;
+                } else {
+                    b->pf_err = saved_errno ? saved_errno : EIO;
+                }
+            }
+            rt_hw_interrupt_enable(level);
+            rt_event_send(&b->pf_event, PF_EV_DATA);
+            continue;
+        }
+
+        rt_uint32_t recvd = 0;
+        (void)rt_event_recv(&b->pf_event, PF_EV_WAKE,
+            RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+            (rt_int32_t)rt_tick_from_millisecond(50), &recvd);
+    }
+    rt_event_send(&b->pf_event, PF_EV_EXITED);
+}
+
+static void pf_start_thread(music_decoder_t *b, uint64_t start_offset)
+{
+    if (!b || !b->io_buf || b->io_cap < FLAC_IO_READ_CHUNK || b->pf_running) return;
+    b->pf_stack = epd_app_alloc(FLAC_PF_STACK_BYTES, EPD_APP_PSRAM);
+    if (!b->pf_stack) return;
+    if (rt_event_init(&b->pf_event, "flacpf", RT_IPC_FLAG_PRIO) != RT_EOK) {
+        epd_app_free(b->pf_stack);
+        b->pf_stack = NULL;
+        return;
+    }
+    b->pf_base = start_offset;
+    b->pf_rpos = start_offset;
+    b->pf_wpos = start_offset;
+    b->pf_want_pause = true;
+    b->pf_is_paused = true;
+    b->pf_stop = false;
+    b->pf_eof = false;
+    b->pf_err = 0;
+    if (rt_thread_init(&b->pf_thread, "flacread", pf_thread_entry, b, b->pf_stack,
+                       FLAC_PF_STACK_BYTES, FLAC_PF_PRIORITY, 10) != RT_EOK) {
+        rt_event_detach(&b->pf_event);
+        epd_app_free(b->pf_stack);
+        b->pf_stack = NULL;
+        return;
+    }
+    b->pf_running = true;
+    if (rt_thread_startup(&b->pf_thread) != RT_EOK) {
+        b->pf_running = false;
+        rt_thread_detach(&b->pf_thread);
+        rt_event_detach(&b->pf_event);
+        epd_app_free(b->pf_stack);
+        b->pf_stack = NULL;
+    }
+}
+
+static void pf_set_paused(music_decoder_t *b, bool pause)
+{
+    if (!b || !b->pf_running) return;
+    if (pause) {
+        rt_base_t level = rt_hw_interrupt_disable();
+        bool already = b->pf_is_paused && b->pf_want_pause;
+        b->pf_want_pause = true;
+        rt_hw_interrupt_enable(level);
+        if (!already) {
+            rt_event_send(&b->pf_event, PF_EV_WAKE);
+            for (;;) {
+                level = rt_hw_interrupt_disable();
+                bool parked = b->pf_is_paused;
+                rt_hw_interrupt_enable(level);
+                if (parked) break;
+                rt_uint32_t recvd = 0;
+                (void)rt_event_recv(&b->pf_event, PF_EV_ACK,
+                    RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+                    (rt_int32_t)rt_tick_from_millisecond(10), &recvd);
+            }
+        }
+        /* Synchronize fd and linear io_buf state to exact logical consumer offset. */
+        b->io_offset = b->pf_rpos;
+        b->io_pos = b->io_len = 0u;
+        b->io_eof = false;
+        if (b->file_fd >= 0) (void)lseek(b->file_fd, (off_t)b->pf_rpos, SEEK_SET);
+    } else {
+        uint64_t pos = b->io_offset + (uint64_t)b->io_pos;
+        if (b->file_fd >= 0) (void)lseek(b->file_fd, (off_t)pos, SEEK_SET);
+        rt_base_t level = rt_hw_interrupt_disable();
+        b->pf_base = pos;
+        b->pf_rpos = pos;
+        b->pf_wpos = pos;
+        b->pf_eof = false;
+        b->pf_err = 0;
+        b->pf_want_pause = false;
+        b->pf_is_paused = false;
+        rt_hw_interrupt_enable(level);
+        rt_event_send(&b->pf_event, PF_EV_WAKE);
+    }
+}
+
+static void pf_stop_thread(music_decoder_t *b)
+{
+    if (!b || !b->pf_running) return;
+    rt_base_t level = rt_hw_interrupt_disable();
+    b->pf_stop = true;
+    b->pf_want_pause = false;
+    rt_hw_interrupt_enable(level);
+    rt_event_send(&b->pf_event, PF_EV_WAKE);
+    for (;;) {
+        level = rt_hw_interrupt_disable();
+        bool exited = (b->pf_thread.stat & RT_THREAD_STAT_MASK) == RT_THREAD_CLOSE;
+        rt_hw_interrupt_enable(level);
+        if (exited) break;
+        rt_uint32_t recvd = 0;
+        (void)rt_event_recv(&b->pf_event, PF_EV_EXITED,
+            RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+            (rt_int32_t)rt_tick_from_millisecond(5), &recvd);
+        rt_thread_mdelay(1);
+    }
+    b->pf_running = false;
+    rt_event_detach(&b->pf_event);
+    epd_app_free(b->pf_stack);
+    b->pf_stack = NULL;
+}
+
 static int consume_events(music_decoder_t *b)
 {
     unsigned events;
@@ -160,7 +366,10 @@ static int consume_events(music_decoder_t *b)
     events = b->events;
     b->events = 0;
     rt_hw_interrupt_enable(level);
-    if (cancelled(b)) return fail(b, MUSIC_BACKEND_CANCELLED, 0);
+    if (cancelled(b)) {
+        cancel_close_output(b);
+        return fail(b, MUSIC_BACKEND_CANCELLED, 0);
+    }
     if (b->snapshot.state == MUSIC_BACKEND_ERROR) return -(int)b->snapshot.error;
     if (b->snapshot.state == MUSIC_BACKEND_ENDED) return 0;
     if (events & EVENT_SUSPEND) b->suspended = true;
@@ -184,6 +393,56 @@ static FLAC__StreamDecoderReadStatus flac_read(const FLAC__StreamDecoder *decode
     (void)decoder;
     if (!*bytes || cancelled(b)) return FLAC__STREAM_DECODER_READ_STATUS_ABORT;
     if (*bytes > INT_MAX) *bytes = INT_MAX;
+    if (pf_async_active(b)) {
+        size_t want = *bytes;
+        size_t copied = 0;
+        size_t cap = b->io_cap;
+        while (copied < want) {
+            if (cancelled(b)) return FLAC__STREAM_DECODER_READ_STATUS_ABORT;
+            rt_base_t level = rt_hw_interrupt_disable();
+            uint64_t r = b->pf_rpos;
+            uint64_t w = b->pf_wpos;
+            bool eof = b->pf_eof;
+            int err = b->pf_err;
+            rt_hw_interrupt_enable(level);
+            if (w > r) {
+                size_t avail = (size_t)(w - r);
+                size_t take = want - copied;
+                if (take > avail) take = avail;
+                size_t idx = (size_t)(r % cap);
+                size_t first = cap - idx;
+                if (first > take) first = take;
+                memcpy(buffer + copied, b->io_buf + idx, first);
+                if (take > first) memcpy(buffer + copied + first, b->io_buf, take - first);
+                level = rt_hw_interrupt_disable();
+                b->pf_rpos += (uint64_t)take;
+                size_t free_after = cap - (size_t)(b->pf_wpos - b->pf_rpos);
+                rt_hw_interrupt_enable(level);
+                if (free_after >= FLAC_IO_READ_CHUNK)
+                    rt_event_send(&b->pf_event, PF_EV_WAKE);
+                copied += take;
+                continue;
+            }
+            if (copied > 0) break;
+            if (err) {
+                fail(b, MUSIC_BACKEND_IO, err);
+                return FLAC__STREAM_DECODER_READ_STATUS_ABORT;
+            }
+            if (eof) {
+                b->file_eof = true;
+                *bytes = 0;
+                return FLAC__STREAM_DECODER_READ_STATUS_END_OF_STREAM;
+            }
+            rt_event_send(&b->pf_event, PF_EV_WAKE);
+            rt_uint32_t recvd = 0;
+            (void)rt_event_recv(&b->pf_event, PF_EV_DATA,
+                RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+                (rt_int32_t)rt_tick_from_millisecond(10), &recvd);
+        }
+        *bytes = copied;
+        b->file_eof = false;
+        return FLAC__STREAM_DECODER_READ_STATUS_CONTINUE;
+    }
     if (!b->io_buf) {
         count = read(b->file_fd, buffer, *bytes);
         if (count < 0) {
@@ -241,7 +500,12 @@ static FLAC__StreamDecoderReadStatus flac_read(const FLAC__StreamDecoder *decode
  * TF card FTL/contention stalls without adding PSRAM footprint. */
 static void flac_prefetch(music_decoder_t *b)
 {
-    if (!b || !b->io_buf || b->io_eof || b->eof || cancelled(b)) return;
+    if (!b || !b->io_buf || b->eof || cancelled(b)) return;
+    if (pf_async_active(b)) {
+        rt_event_send(&b->pf_event, PF_EV_WAKE);
+        return;
+    }
+    if (b->io_eof) return;
     size_t avail = b->io_len - b->io_pos;
     if (b->io_cap < FLAC_IO_READ_CHUNK || avail > b->io_cap - FLAC_IO_READ_CHUNK) return;
     if (b->io_pos > 0) {
@@ -268,6 +532,17 @@ static FLAC__StreamDecoderSeekStatus flac_file_seek(const FLAC__StreamDecoder *d
         fail(b, MUSIC_BACKEND_SEEK, EOVERFLOW);
         return FLAC__STREAM_DECODER_SEEK_STATUS_ERROR;
     }
+    if (pf_async_active(b)) {
+        rt_base_t level = rt_hw_interrupt_disable();
+        bool hit = offset >= b->pf_base && offset <= b->pf_wpos;
+        if (hit) b->pf_rpos = offset;
+        rt_hw_interrupt_enable(level);
+        if (hit) {
+            b->file_eof = false;
+            return FLAC__STREAM_DECODER_SEEK_STATUS_OK;
+        }
+        pf_set_paused(b, true);
+    }
     if (b->io_buf && offset >= b->io_offset && offset <= b->io_offset + (uint64_t)b->io_len) {
         b->io_pos = (size_t)(offset - b->io_offset);
         b->file_eof = false;
@@ -291,6 +566,12 @@ static FLAC__StreamDecoderTellStatus flac_tell(const FLAC__StreamDecoder *decode
     off_t position;
     (void)decoder;
     if (cancelled(b)) return FLAC__STREAM_DECODER_TELL_STATUS_ERROR;
+    if (pf_async_active(b)) {
+        rt_base_t level = rt_hw_interrupt_disable();
+        *offset = b->pf_rpos;
+        rt_hw_interrupt_enable(level);
+        return FLAC__STREAM_DECODER_TELL_STATUS_OK;
+    }
     if (b->io_buf) {
         *offset = b->io_offset + (uint64_t)b->io_pos;
         return FLAC__STREAM_DECODER_TELL_STATUS_OK;
@@ -474,6 +755,7 @@ static int seek_flac_samples(music_decoder_t *b, uint64_t sample)
 {
     bool ok;
     if (close_output(b) < 0) return -(int)b->snapshot.error;
+    pf_set_paused(b, true);
     b->pcm_bytes = b->pcm_offset = 0;
     b->snapshot.pending_samples = 0;
     b->snapshot.decoded_samples = b->snapshot.submitted_samples = 0;
@@ -496,6 +778,7 @@ static int seek_flac_samples(music_decoder_t *b, uint64_t sample)
                          b->decoder ? (int)FLAC__stream_decoder_get_state(b->decoder) : 0);
     b->base_sample = b->resume_sample = sample;
     b->snapshot.position_ms = samples_to_ms(sample, b->snapshot.sample_rate);
+    if (b->snapshot.want_play && !b->eof) pf_set_paused(b, false);
     return 0;
 }
 
@@ -514,10 +797,13 @@ music_decoder_t *music_decoder_create(music_backend_wake_fn wake, void *userdata
 void music_decoder_request_cancel(music_decoder_t *b)
 {
     rt_base_t level;
+    bool running;
     if (!b) return;
     level = rt_hw_interrupt_disable();
     b->cancelled = true;
+    running = b->pf_running;
     rt_hw_interrupt_enable(level);
+    if (running) rt_event_send(&b->pf_event, PF_EV_DATA | PF_EV_WAKE);
     wake_service(b);
 }
 
@@ -528,7 +814,9 @@ int music_decoder_close(music_decoder_t *b)
     if (!b) return -MUSIC_BACKEND_INVALID;
     music_decoder_request_cancel(b);
     callback_gate(b, false);
+    if (b->output) epd_pcm_output_set_draining(b->output);
     if (close_output(b) < 0) return -(int)b->snapshot.error;
+    pf_stop_thread(b);
     if (b->decoder) {
         FLAC__stream_decoder_finish(b->decoder);
         FLAC__stream_decoder_delete(b->decoder);
@@ -605,6 +893,7 @@ int music_decoder_open(music_decoder_t *b, const char *path)
     if (b->snapshot.state == MUSIC_BACKEND_ERROR) return -(int)b->snapshot.error;
     if (!rc || !b->metadata_seen)
         return fail(b, MUSIC_BACKEND_DECODE, (int)FLAC__stream_decoder_get_state(b->decoder));
+    pf_start_thread(b, b->io_offset + (uint64_t)b->io_pos);
     return 0;
 }
 
@@ -619,8 +908,12 @@ int music_decoder_play(music_decoder_t *b)
         rc = seek_flac_samples(b, b->resume_sample);
         if (rc < 0) return rc;
     }
-    if (cancelled(b)) return fail(b, MUSIC_BACKEND_CANCELLED, 0);
+    if (cancelled(b)) {
+        cancel_close_output(b);
+        return fail(b, MUSIC_BACKEND_CANCELLED, 0);
+    }
     b->snapshot.want_play = true;
+    if (!b->eof) pf_set_paused(b, false);
     update_state(b);
     wake_service(b);
     return consume_events(b);
@@ -630,6 +923,7 @@ int music_decoder_pause(music_decoder_t *b)
 {
     if (!b || (!b->decoder)) return -MUSIC_BACKEND_INVALID;
     if (consume_events(b) < 0) return -(int)b->snapshot.error;
+    pf_set_paused(b, true);
     if (b->snapshot.state == MUSIC_BACKEND_ENDED) return b->output ? close_output(b) : 0;
     b->snapshot.want_play = false;
     if (b->output) {
@@ -699,7 +993,10 @@ int music_decoder_pump(music_decoder_t *b)
         if (bytes > max_chunk) bytes = max_chunk;
         bytes -= bytes % frame_bytes;
         if (!bytes) return 0;
-        if (cancelled(b)) return fail(b, MUSIC_BACKEND_CANCELLED, 0);
+        if (cancelled(b)) {
+            cancel_close_output(b);
+            return fail(b, MUSIC_BACKEND_CANCELLED, 0);
+        }
         rc = epd_pcm_output_write(b->output, (uint8_t *)b->pcm + b->pcm_offset, (uint32_t)bytes);
         if (rc == -1) {
             b->suspended = true;
@@ -751,7 +1048,10 @@ int music_decoder_pump(music_decoder_t *b)
         state = FLAC__STREAM_DECODER_END_OF_STREAM;
     } else {
         rc = FLAC__stream_decoder_process_single(b->decoder);
-        if (cancelled(b)) return fail(b, MUSIC_BACKEND_CANCELLED, 0);
+        if (cancelled(b)) {
+            cancel_close_output(b);
+            return fail(b, MUSIC_BACKEND_CANCELLED, 0);
+        }
         if (b->snapshot.state == MUSIC_BACKEND_ERROR) return -(int)b->snapshot.error;
         state = FLAC__stream_decoder_get_state(b->decoder);
         if (!rc) return fail(b, MUSIC_BACKEND_DECODE, (int)state);

@@ -1361,7 +1361,8 @@ static uint32_t observe_now(uint32_t sampled)
 static size_t admission_headroom(const epd_memory_backend_snapshot_t *heap,
                                  epd_memory_priority_t priority)
 {
-    return priority >= EPD_MEMORY_PRIORITY_NEARBY ? heap->headroom : 0;
+    size_t floor = priority >= EPD_MEMORY_PRIORITY_NEARBY ? heap->headroom : 0;
+    return heap->system_reserve > floor ? heap->system_reserve : floor;
 }
 
 static size_t after_headroom(size_t bytes, size_t headroom)
@@ -1375,6 +1376,19 @@ bool epd_memory_backend_set_headroom(epd_memory_backend_t b, size_t bytes)
     if (!manager.backend[b].key) { unlock_manager(level); return false; }
     if (manager.backend[b].headroom != bytes) capacity_changed();
     manager.backend[b].headroom = bytes;
+    unlock_manager(level);
+    epd_memory_dispatch_changes();
+    return true;
+}
+
+bool epd_memory_backend_set_system_reserve(epd_memory_backend_t b, size_t bytes)
+{
+    rt_base_t level;
+    if (b >= EPD_MEMORY_BACKEND_COUNT) return false;
+    level = lock_manager();
+    if (!manager.backend[b].key) { unlock_manager(level); return false; }
+    if (manager.backend[b].system_reserve != bytes) capacity_changed();
+    manager.backend[b].system_reserve = bytes;
     unlock_manager(level);
     epd_memory_dispatch_changes();
     return true;

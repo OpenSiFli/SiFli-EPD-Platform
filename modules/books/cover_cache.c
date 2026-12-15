@@ -5,6 +5,9 @@
 #include "epd_resource_runtime.h"
 #include "epd_activity_work.h"
 #include "epd_cold_budget.h"
+#ifdef BUILD_DLMODULE
+#include "epd_pcm_output.h"
+#endif
 #include <rthw.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -434,8 +437,15 @@ bool books_cover_cache_worker_step(epd_service_t *service, bool reader_active)
     if (!job) {
         level = rt_hw_interrupt_disable();
         /* Drain pending thumbnail writes before starting new lookups so fast
-         * HCPU extractions cannot overwrite an unstarted single-slot save. */
-        if (cache.write) { job = cache.write; cache.write = NULL; }
+         * HCPU extractions cannot overwrite an unstarted single-slot save.
+         * While audio is active, defer derived SD thumbnail writes so SD DAT0
+         * busy waits do not stall audio/font I/O; reads still proceed. */
+#ifdef BUILD_DLMODULE
+        bool defer_write = epd_audio_is_active();
+#else
+        bool defer_write = false;
+#endif
+        if (cache.write && !defer_write) { job = cache.write; cache.write = NULL; }
         else if (cache.read) { job = cache.read; cache.read = NULL; }
         cache.active = job;
         rt_hw_interrupt_enable(level);
@@ -462,18 +472,21 @@ bool books_cover_cache_worker_step(epd_service_t *service, bool reader_active)
         bool primary_exists = false;
         if (job->writing) {
             unsigned chosen = base, empty_slot = COVER_SLOTS, same_slot = COVER_SLOTS;
-            storage_lock();
-            bool valid_src = cover_source_valid(job) && storage_session_valid(job->volume, job->session);
+            bool valid_src = true;
             for (unsigned probe = 0; valid_src && probe < COVER_PROBES; ++probe) {
                 unsigned slot = (base + probe) % COVER_SLOTS;
                 char candidate[STORAGE_PATH_MAX];
                 if (!cover_slot_path(slot, job->volume, candidate, sizeof(candidate))) continue;
+                storage_lock();
+                valid_src = cover_source_valid(job) && storage_session_valid(job->volume, job->session);
+                if (!valid_src) { storage_unlock(); break; }
                 int fd = open(candidate, O_RDONLY, 0);
                 if (fd < 0) {
                     char backup[STORAGE_PATH_MAX];
                     struct stat st;
                     bool has_old = snprintf(backup, sizeof(backup), "%s.old", candidate) < (int)sizeof(backup) &&
                         stat(backup, &st) == 0;
+                    storage_unlock();
                     if (!has_old && empty_slot == COVER_SLOTS) empty_slot = slot;
                     continue;
                 }
@@ -482,6 +495,7 @@ bool books_cover_cache_worker_step(epd_service_t *service, bool reader_active)
                     existing.magic == COVER_MAGIC && existing.version == COVER_VERSION &&
                     memchr(existing.key.path, 0, sizeof(existing.key.path));
                 close(fd);
+                storage_unlock();
                 if (!ok_hdr) {
                     if (empty_slot == COVER_SLOTS) empty_slot = slot;
                     continue;
@@ -491,26 +505,28 @@ bool books_cover_cache_worker_step(epd_service_t *service, bool reader_active)
                     break;
                 }
             }
-            storage_unlock();
             if (!valid_src) goto abort;
             if (same_slot != COVER_SLOTS) chosen = same_slot;
             else if (empty_slot != COVER_SLOTS) chosen = empty_slot;
             if (!cover_slot_path(chosen, job->volume, job->path, sizeof(job->path))) goto abort;
         } else {
             unsigned matched_slot = COVER_SLOTS;
-            storage_lock();
-            bool valid_src = cover_source_valid(job) && storage_session_valid(job->volume, job->session);
+            bool valid_src = true;
             for (unsigned probe = 0; valid_src && probe < COVER_PROBES; ++probe) {
                 unsigned slot = (base + probe) % COVER_SLOTS;
                 char candidate[STORAGE_PATH_MAX];
                 if (!cover_slot_path(slot, job->volume, candidate, sizeof(candidate))) continue;
                 char backup[STORAGE_PATH_MAX];
                 bool has_backup = snprintf(backup, sizeof(backup), "%s.old", candidate) < (int)sizeof(backup);
+                storage_lock();
+                valid_src = cover_source_valid(job) && storage_session_valid(job->volume, job->session);
+                if (!valid_src) { storage_unlock(); break; }
                 struct stat st;
                 bool cand_primary = stat(candidate, &st) == 0;
                 bool cand_exists = cand_primary || (has_backup && stat(backup, &st) == 0);
-                if (!cand_exists) continue;
+                if (!cand_exists) { storage_unlock(); continue; }
                 int fd = cand_primary ? open(candidate, O_RDONLY, 0) : -1;
+                bool mismatch = false;
                 if (fd >= 0) {
                     cover_header_t existing = {0};
                     bool ok_hdr = read(fd, &existing, sizeof(existing)) == (int)sizeof(existing) &&
@@ -518,13 +534,14 @@ bool books_cover_cache_worker_step(epd_service_t *service, bool reader_active)
                         memchr(existing.key.path, 0, sizeof(existing.key.path));
                     close(fd);
                     if (ok_hdr && strcmp(existing.key.path, job->key.path) != 0)
-                        continue;
+                        mismatch = true;
                 }
+                storage_unlock();
+                if (mismatch) continue;
                 matched_slot = slot;
                 primary_exists = cand_primary;
                 break;
             }
-            storage_unlock();
             if (!valid_src || matched_slot == COVER_SLOTS) goto abort;
             if (!cover_slot_path(matched_slot, job->volume, job->path, sizeof(job->path))) goto abort;
         }

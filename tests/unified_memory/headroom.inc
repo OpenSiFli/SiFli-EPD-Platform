@@ -243,3 +243,27 @@ static void test_headroom_shared_fairness(void)
     epd_memory_owner_leave_trusted(previous);
     floor_drop(held); floor_drop(shared); floor_drop(source); audit();
 }
+
+static void test_system_reserve_priority(void)
+{
+    void *observed = rt_memheap_alloc(heaps[0], 16); assert(observed); rt_memheap_free(observed);
+    assert(epd_memory_backend_set_system_reserve(backends[0], 8192));
+    assert(epd_memory_backend_set_headroom(backends[0], 12288));
+    size_t free = epd_app_psram_available();
+    /* Speculative NEARBY stops at max(system_reserve, headroom) = 12288. */
+    epd_memory_credit_t nearby = floor_request(free - 12288, EPD_MEMORY_PRIORITY_NEARBY, 0, EPD_MEMORY_OK);
+    floor_request(1, EPD_MEMORY_PRIORITY_NEARBY, 0, EPD_MEMORY_NO_CAPACITY);
+    /* INTERACTIVE/NORMAL may use the band between headroom (12288) and system_reserve (8192),
+     * but MUST NOT breach system_reserve (8192). */
+    epd_memory_credit_t foreground = floor_request(4096, EPD_MEMORY_PRIORITY_INTERACTIVE, 0, EPD_MEMORY_OK);
+    floor_request(1, EPD_MEMORY_PRIORITY_INTERACTIVE, 0, EPD_MEMORY_NO_CAPACITY);
+    floor_request(1, EPD_MEMORY_PRIORITY_NORMAL, 0, EPD_MEMORY_NO_CAPACITY);
+    /* Uncredited SYSTEM allocation remains allowed inside the reserved 8192 B sanctuary. */
+    void *sys_dma = rt_memheap_alloc(heaps[0], 640);
+    assert(sys_dma != NULL);
+    rt_memheap_free(sys_dma);
+    floor_drop(foreground); floor_drop(nearby);
+    assert(epd_memory_backend_set_system_reserve(backends[0], 0));
+    assert(epd_memory_backend_set_headroom(backends[0], 0));
+    audit();
+}

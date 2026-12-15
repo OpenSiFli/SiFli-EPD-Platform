@@ -210,7 +210,7 @@ static epd_pcm_output_t *create_output(audio_type_t type, uint32_t rate,
     if (callback && audio_callback_context_capture(&callback_context) != RT_EOK) return NULL;
 #endif
     size_t psram_credit = (!controlled && type == AUDIO_TYPE_LOCAL_MUSIC) ? (192u * 1024u) : (32u * 1024u);
-    epd_activity_work_t *work = epd_activity_work_open(psram_credit, 4096u);
+    epd_activity_work_t *work = epd_activity_work_open(psram_credit, 1024u);
     if (!work) goto release_callback;
     epd_activity_guard_t guard;
     if (!epd_activity_work_enter(work, &guard)) {
@@ -586,6 +586,66 @@ int epd_pcm_output_close(epd_pcm_output_t *output)
 bool epd_audio_is_active(void)
 {
     return audio_server_is_tx_active();
+}
+
+void epd_audio_stats_external_open(uint32_t rate, uint8_t ch, bool a2dp)
+{
+#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
+    rt_base_t level = rt_hw_interrupt_disable();
+    pcm_audio_stats.active++;
+    pcm_audio_stats.opens++;
+    pcm_audio_stats.last_rate = rate;
+    pcm_audio_stats.last_ch = ch;
+    pcm_audio_stats.last_a2dp = a2dp ? 1u : 0u;
+    rt_hw_interrupt_enable(level);
+#else
+    (void)rate; (void)ch; (void)a2dp;
+#endif
+}
+
+void epd_audio_stats_external_close(void)
+{
+#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (pcm_audio_stats.active > 0u) pcm_audio_stats.active--;
+    pcm_audio_stats.closes++;
+    rt_hw_interrupt_enable(level);
+#endif
+}
+
+void epd_audio_stats_external_write(int result, uint32_t *last_write_tick)
+{
+#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
+    rt_tick_t now = rt_tick_get();
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (result > 0)
+    {
+        pcm_audio_stats.writes++;
+        pcm_audio_stats.bytes += (uint32_t)result;
+        if (last_write_tick && *last_write_tick != 0u)
+        {
+            uint32_t gap_ms = (uint32_t)(((rt_tick_t)(now - (rt_tick_t)(*last_write_tick)) * 1000u) / RT_TICK_PER_SECOND);
+            if (gap_ms > pcm_audio_stats.max_gap_ms) pcm_audio_stats.max_gap_ms = gap_ms;
+            if (gap_ms >= 50u) pcm_audio_stats.gap_gt50ms++;
+            if (gap_ms >= 100u) pcm_audio_stats.gap_gt100ms++;
+        }
+        if (last_write_tick) *last_write_tick = (uint32_t)(now ? now : 1u);
+    }
+    else if (result == 0)
+    {
+        /* Ring buffer is 100% full; caller will intentionally sleep until the
+         * SDK half-empty callback (~240-480 ms). Do not charge that idle wait
+         * as an audio decode/I/O stall gap. */
+        if (last_write_tick) *last_write_tick = 0u;
+    }
+    else if (result < 0 && result != -1)
+    {
+        pcm_audio_stats.errs++;
+    }
+    rt_hw_interrupt_enable(level);
+#else
+    (void)result; (void)last_write_tick;
+#endif
 }
 
 #if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)

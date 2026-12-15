@@ -2080,6 +2080,7 @@ static const struct testcase cases[] = {
     {"headroom_shared_growth", test_headroom_shared_growth},
     {"headroom_shared_contributors", test_headroom_shared_contributors},
     {"headroom_shared_fairness", test_headroom_shared_fairness},
+    {"system_reserve_priority", test_system_reserve_priority},
     {"recovery_credit", test_recovery_credit}, {"recovery_closed_limit", test_recovery_closed_limit},
     {"recovery_reserved", test_recovery_reserved}, {"recovery_fairness", test_recovery_fairness},
     {"recovery_physical", test_recovery_physical}, {"recovery_fragmentation", test_recovery_fragmentation},

@@ -64,6 +64,13 @@ int epd_pcm_output_drain_step(epd_pcm_output_t *output, uint32_t now_ms);
 /* True while any audio playback stream (FLAC, MP3/WAV, A2DP, or PCM TX) is active. */
 bool epd_audio_is_active(void);
 
+#if !defined(BUILD_DLMODULE) && !defined(RTT_IN_MODULE)
+/* Internal stats hooks for native firmware streams (MP3/WAV) that bypass epd_pcm_output. */
+void epd_audio_stats_external_open(uint32_t rate, uint8_t ch, bool a2dp);
+void epd_audio_stats_external_close(void);
+void epd_audio_stats_external_write(int result, uint32_t *last_write_tick);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

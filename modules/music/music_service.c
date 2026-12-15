@@ -852,13 +852,20 @@ static void advance(bool previous, bool natural)
     else dirty = true;
     automatic_chain = natural;
     music_queue_attempt_begin(&store.queue);
-    while (!open_current(play, true) && !controls_waiting()) {
+    while (!open_current(false, true) && !controls_waiting()) {
         if (!natural || failed_next() != MUSIC_MODEL_OK) break;
     }
     if (!session_active || !automatic_chain) music_queue_attempt_end(&store.queue);
     if (!session_active) { automatic_chain = false; working.state = MUSIC_ERROR; }
     list_publish();
+    /* Persist new track selection to /flash before starting audio so NOR erase
+     * IRQ disables cannot stall initial playback. */
     save();
+    if (play && session_active && !controls_waiting() && music_backend_play(backend) < 0) {
+        backend_result();
+        close_track(false);
+        working.state = MUSIC_ERROR;
+    }
 }
 
 static void open_path(const music_command_t *command)
@@ -870,8 +877,13 @@ static void open_path(const music_command_t *command)
         capture_position();
         if (music_queue_select(&store.queue, command->id) == MUSIC_MODEL_OK) {
             structure_changed();
-            open_current(true, true);
+            bool ok = open_current(false, true);
             save();
+            if (ok && !controls_waiting() && music_backend_play(backend) < 0) {
+                backend_result();
+                close_track(false);
+                working.state = MUSIC_ERROR;
+            }
         }
         else result(MUSIC_ERR_PATH, 0, "");
         return;
@@ -928,8 +940,16 @@ static void open_path(const music_command_t *command)
         store.queue = next;
         memset(&next, 0, sizeof(next));
         structure_changed();
-        if (!open_current(true, true)) working.state = MUSIC_ERROR;
+        bool ok = open_current(false, true);
+        if (!ok) working.state = MUSIC_ERROR;
+        /* Persist queue/track selection before starting audio so NOR flash
+         * writes do not disable interrupts during initial audio playback. */
         save();
+        if (ok && !controls_waiting() && music_backend_play(backend) < 0) {
+            backend_result();
+            close_track(false);
+            working.state = MUSIC_ERROR;
+        }
     } else model_result(code, command->path);
     music_queue_free(&next);
     list_publish();

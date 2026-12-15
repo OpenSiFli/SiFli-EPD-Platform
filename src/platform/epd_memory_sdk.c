@@ -334,7 +334,15 @@ epd_memory_result_t epd_memory_sdk_init(void)
         else if (configs[i].region == EPD_MEMORY_REGION_SRAM &&
                  configs[i].parent == EPD_MEMORY_BACKEND_NONE &&
                  !strcmp(name, "heap") && configs[i].capacity >= 64u * 1024u)
+        {
+            /* Keep 12 KB of internal SRAM unreserved for SYSTEM threads (audio_server,
+             * SDIO, Wi-Fi/LWIP, RT-Thread IPC; AUDPRC DMA rings use epd_audio_dma_pool)
+             * across all credit priorities, and 16 KB for speculative NEARBY/OPTIONAL work.
+             * Leaving 12 KB (rather than 20 KB) ensures foreground books + gallery
+             * file_io_peak (~6.2 KB each) still fit alongside background FLAC playback. */
+            (void)epd_memory_backend_set_system_reserve(ids[i], 12u * 1024u);
             (void)epd_memory_backend_set_headroom(ids[i], 16u * 1024u);
+        }
 #endif
     }
     for (i = 0; i < count; ++i) {

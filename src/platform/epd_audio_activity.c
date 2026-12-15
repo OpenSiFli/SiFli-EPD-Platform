@@ -34,7 +34,7 @@ typedef struct {
 
 void *audio_stream_memory_begin(void)
 {
-    epd_activity_work_t *work = epd_activity_work_open(576u * 1024u, 8192u);
+    epd_activity_work_t *work = epd_activity_work_open(896u * 1024u, 8192u);
     if (!work) return NULL;
     epd_activity_guard_t guard;
     if (!epd_activity_work_enter_trusted(work, &guard)) { epd_activity_work_close(work); return NULL; }

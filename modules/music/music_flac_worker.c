@@ -70,7 +70,7 @@ static void audio_run(void *context)
         backend_command_t command = pending(b);
         int result = 0;
         if (command == COMMAND_OPEN && !b->memory_work)
-            b->memory_work = epd_activity_work_open(768u * 1024u, 8192u);
+            b->memory_work = epd_activity_work_open(1024u * 1024u, 8192u);
         bool resume_failed = false;
         if (b->memory_work && b->memory_paused &&
             (command == COMMAND_OPEN || command == COMMAND_PLAY || command == COMMAND_SEEK)) {

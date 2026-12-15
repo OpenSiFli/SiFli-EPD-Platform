@@ -5,6 +5,7 @@
  */
 
 #include <rtthread.h>
+#include <rthw.h>
 #include <string.h>
 #include <stdlib.h>
 #include "os_adaptor.h"
@@ -14,6 +15,8 @@
 #endif
 #include "audio_mp3ctrl.h"
 #include "epd_audio_activity.h"
+#include "epd_memory.h"
+#include "epd_pcm_output.h"
 #include "sifli_resample.h"
 #ifdef SOLUTION
     #include "app_mem.h"
@@ -147,6 +150,25 @@ struct mp3ctrl_t
     uint8_t         is_record;
     uint8_t         old_channels;
     uint32_t        old_samplerate;
+    uint8_t         speaker_mono;
+    uint32_t        last_write_tick;
+#if RT_USING_DFS
+    /* Async 256 KB PSRAM ring prefetcher (prio 16) decouples SD/FatFS reads
+     * from the prio-12 mp3/wave decode threads. */
+    uint8_t        *pf_buf;
+    size_t          pf_cap;
+    void           *pf_stack;
+    struct rt_thread pf_thread;
+    struct rt_event pf_event;
+    uint64_t        pf_rpos;
+    uint64_t        pf_wpos;
+    uint8_t         pf_running;
+    uint8_t         pf_want_pause;
+    uint8_t         pf_is_paused;
+    uint8_t         pf_stop;
+    uint8_t         pf_eof;
+    int             pf_err;
+#endif
 #if BT_BAP_BROADCAST_SOURCE
     uint8_t         is_open_for_ble_src;
     uint32_t        ble_src_offset;
@@ -364,6 +386,320 @@ inline static void mp3_slist_unlock(mp3ctrl_handle handle)
     rt_mutex_release(handle->cmd_slist_mutex);
 }
 
+#if RT_USING_DFS
+#define MP3_PF_BUF_BYTES    (256u * 1024u)
+#define MP3_PF_READ_CHUNK   (32u * 1024u)
+#define MP3_PF_STACK_BYTES  (4096u)
+#define MP3_PF_PRIORITY     (RT_THREAD_PRIORITY_HIGH + 4)
+
+#define MP3_PF_EV_WAKE      (1u << 0)
+#define MP3_PF_EV_DATA      (1u << 1)
+#define MP3_PF_EV_ACK       (1u << 2)
+#define MP3_PF_EV_EXITED    (1u << 3)
+
+static bool mp3_pf_active(mp3ctrl_handle ctrl)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool active = ctrl->pf_running && !ctrl->pf_is_paused;
+    rt_hw_interrupt_enable(level);
+    return active;
+}
+
+static void mp3_pf_thread_entry(void *param)
+{
+    mp3ctrl_handle ctrl = (mp3ctrl_handle)param;
+    for (;;)
+    {
+        rt_base_t level = rt_hw_interrupt_disable();
+        uint8_t stop = ctrl->pf_stop;
+        uint8_t want_pause = ctrl->pf_want_pause;
+        uint8_t eof = ctrl->pf_eof;
+        int err = ctrl->pf_err;
+        uint64_t r = ctrl->pf_rpos;
+        uint64_t w = ctrl->pf_wpos;
+        size_t cap = ctrl->pf_cap;
+        if (!stop && want_pause)
+        {
+            ctrl->pf_is_paused = 1;
+            rt_hw_interrupt_enable(level);
+            rt_event_send(&ctrl->pf_event, MP3_PF_EV_ACK);
+            rt_uint32_t recvd = 0;
+            (void)rt_event_recv(&ctrl->pf_event, MP3_PF_EV_WAKE,
+                RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, RT_WAITING_FOREVER, &recvd);
+            continue;
+        }
+        if (ctrl->pf_is_paused && !want_pause)
+        {
+            ctrl->pf_is_paused = 0;
+        }
+        rt_hw_interrupt_enable(level);
+        if (stop) break;
+
+        size_t used = (size_t)(w - r);
+        size_t space = cap > used ? cap - used : 0u;
+        if (!eof && err == 0 && space >= 4096u)
+        {
+            size_t tail = (size_t)(w % cap);
+            size_t contig = cap - tail;
+            size_t req = space < contig ? space : contig;
+            if (req > MP3_PF_READ_CHUNK) req = MP3_PF_READ_CHUNK;
+            ssize_t n = read(ctrl->fd, ctrl->pf_buf + tail, req);
+            level = rt_hw_interrupt_disable();
+            uint8_t abort_commit = ctrl->pf_stop || ctrl->pf_want_pause;
+            if (!abort_commit)
+            {
+                if (n > 0)
+                {
+                    ctrl->pf_wpos += (uint64_t)n;
+                }
+                else if (n == 0)
+                {
+                    ctrl->pf_eof = 1;
+                }
+                else
+                {
+                    ctrl->pf_err = -1;
+                }
+            }
+            rt_hw_interrupt_enable(level);
+            rt_event_send(&ctrl->pf_event, MP3_PF_EV_DATA);
+            continue;
+        }
+
+        rt_uint32_t recvd = 0;
+        (void)rt_event_recv(&ctrl->pf_event, MP3_PF_EV_WAKE,
+            RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+            (rt_int32_t)rt_tick_from_millisecond(50), &recvd);
+    }
+    rt_event_send(&ctrl->pf_event, MP3_PF_EV_EXITED);
+}
+
+static void mp3_pf_start(mp3ctrl_handle ctrl, uint64_t start_off)
+{
+    if (!ctrl || !ctrl->is_file || ctrl->pf_running) return;
+    ctrl->pf_buf = (uint8_t *)epd_app_alloc(MP3_PF_BUF_BYTES, EPD_APP_PSRAM);
+    if (!ctrl->pf_buf) return;
+    ctrl->pf_stack = epd_app_alloc(MP3_PF_STACK_BYTES, EPD_APP_PSRAM);
+    if (!ctrl->pf_stack)
+    {
+        epd_app_free(ctrl->pf_buf);
+        ctrl->pf_buf = NULL;
+        return;
+    }
+    if (rt_event_init(&ctrl->pf_event, "mp3pf", RT_IPC_FLAG_PRIO) != RT_EOK)
+    {
+        epd_app_free(ctrl->pf_stack);
+        epd_app_free(ctrl->pf_buf);
+        ctrl->pf_stack = NULL;
+        ctrl->pf_buf = NULL;
+        return;
+    }
+    ctrl->pf_cap = MP3_PF_BUF_BYTES;
+    ctrl->pf_rpos = start_off;
+    ctrl->pf_wpos = start_off;
+    ctrl->pf_want_pause = 1;
+    ctrl->pf_is_paused = 1;
+    ctrl->pf_stop = 0;
+    ctrl->pf_eof = 0;
+    ctrl->pf_err = 0;
+    if (rt_thread_init(&ctrl->pf_thread, "mp3read", mp3_pf_thread_entry, ctrl,
+                       ctrl->pf_stack, MP3_PF_STACK_BYTES, MP3_PF_PRIORITY, 10) != RT_EOK)
+    {
+        rt_event_detach(&ctrl->pf_event);
+        epd_app_free(ctrl->pf_stack);
+        epd_app_free(ctrl->pf_buf);
+        ctrl->pf_stack = NULL;
+        ctrl->pf_buf = NULL;
+        ctrl->pf_cap = 0;
+        return;
+    }
+    ctrl->pf_running = 1;
+    if (rt_thread_startup(&ctrl->pf_thread) != RT_EOK)
+    {
+        ctrl->pf_running = 0;
+        rt_thread_detach(&ctrl->pf_thread);
+        rt_event_detach(&ctrl->pf_event);
+        epd_app_free(ctrl->pf_stack);
+        epd_app_free(ctrl->pf_buf);
+        ctrl->pf_stack = NULL;
+        ctrl->pf_buf = NULL;
+        ctrl->pf_cap = 0;
+    }
+}
+
+static void mp3_pf_set_paused(mp3ctrl_handle ctrl, bool pause)
+{
+    if (!ctrl || !ctrl->pf_running) return;
+    if (pause)
+    {
+        rt_base_t level = rt_hw_interrupt_disable();
+        uint8_t already = ctrl->pf_is_paused && ctrl->pf_want_pause;
+        ctrl->pf_want_pause = 1;
+        rt_hw_interrupt_enable(level);
+        if (!already)
+        {
+            rt_event_send(&ctrl->pf_event, MP3_PF_EV_WAKE);
+            for (;;)
+            {
+                level = rt_hw_interrupt_disable();
+                uint8_t parked = ctrl->pf_is_paused;
+                rt_hw_interrupt_enable(level);
+                if (parked) break;
+                rt_uint32_t recvd = 0;
+                (void)rt_event_recv(&ctrl->pf_event, MP3_PF_EV_ACK,
+                    RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+                    (rt_int32_t)rt_tick_from_millisecond(10), &recvd);
+            }
+        }
+        if (ctrl->fd >= 0) (void)lseek(ctrl->fd, (off_t)ctrl->pf_rpos, SEEK_SET);
+    }
+    else
+    {
+        off_t pos = ctrl->fd >= 0 ? lseek(ctrl->fd, 0, SEEK_CUR) : 0;
+        if (pos < 0) pos = 0;
+        rt_base_t level = rt_hw_interrupt_disable();
+        ctrl->pf_rpos = (uint64_t)pos;
+        ctrl->pf_wpos = (uint64_t)pos;
+        ctrl->pf_eof = 0;
+        ctrl->pf_err = 0;
+        ctrl->pf_want_pause = 0;
+        ctrl->pf_is_paused = 0;
+        rt_hw_interrupt_enable(level);
+        rt_event_send(&ctrl->pf_event, MP3_PF_EV_WAKE);
+    }
+}
+
+static void mp3_pf_stop(mp3ctrl_handle ctrl)
+{
+    if (!ctrl || !ctrl->pf_running) return;
+    rt_base_t level = rt_hw_interrupt_disable();
+    ctrl->pf_stop = 1;
+    ctrl->pf_want_pause = 0;
+    rt_hw_interrupt_enable(level);
+    rt_event_send(&ctrl->pf_event, MP3_PF_EV_WAKE);
+    for (;;)
+    {
+        level = rt_hw_interrupt_disable();
+        bool exited = (ctrl->pf_thread.stat & RT_THREAD_STAT_MASK) == RT_THREAD_CLOSE;
+        rt_hw_interrupt_enable(level);
+        if (exited) break;
+        rt_uint32_t recvd = 0;
+        (void)rt_event_recv(&ctrl->pf_event, MP3_PF_EV_EXITED,
+            RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+            (rt_int32_t)rt_tick_from_millisecond(5), &recvd);
+        rt_thread_mdelay(1);
+    }
+    ctrl->pf_running = 0;
+    rt_event_detach(&ctrl->pf_event);
+    epd_app_free(ctrl->pf_stack);
+    epd_app_free(ctrl->pf_buf);
+    ctrl->pf_stack = NULL;
+    ctrl->pf_buf = NULL;
+    ctrl->pf_cap = 0;
+}
+
+static int mp3_pf_read(mp3ctrl_handle ctrl, void *dst, int want)
+{
+    if (!mp3_pf_active(ctrl))
+    {
+        return (int)read(ctrl->fd, dst, (size_t)want);
+    }
+    uint8_t *out = (uint8_t *)dst;
+    size_t cap = ctrl->pf_cap;
+    int copied = 0;
+    while (copied < want)
+    {
+        rt_base_t level = rt_hw_interrupt_disable();
+        uint64_t r = ctrl->pf_rpos;
+        uint64_t w = ctrl->pf_wpos;
+        uint8_t eof = ctrl->pf_eof;
+        int err = ctrl->pf_err;
+        rt_hw_interrupt_enable(level);
+        if (w > r)
+        {
+            size_t avail = (size_t)(w - r);
+            size_t take = (size_t)(want - copied);
+            if (take > avail) take = avail;
+            size_t idx = (size_t)(r % cap);
+            size_t first = cap - idx;
+            if (first > take) first = take;
+            memcpy(out + copied, ctrl->pf_buf + idx, first);
+            if (take > first) memcpy(out + copied + first, ctrl->pf_buf, take - first);
+            level = rt_hw_interrupt_disable();
+            ctrl->pf_rpos += (uint64_t)take;
+            size_t free_after = cap - (size_t)(ctrl->pf_wpos - ctrl->pf_rpos);
+            rt_hw_interrupt_enable(level);
+            if (free_after >= MP3_PF_READ_CHUNK)
+                rt_event_send(&ctrl->pf_event, MP3_PF_EV_WAKE);
+            copied += (int)take;
+            continue;
+        }
+        if (copied > 0) break;
+        if (err) return -1;
+        if (eof) return 0;
+        rt_event_send(&ctrl->pf_event, MP3_PF_EV_WAKE);
+        rt_uint32_t recvd = 0;
+        (void)rt_event_recv(&ctrl->pf_event, MP3_PF_EV_DATA,
+            RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+            (rt_int32_t)rt_tick_from_millisecond(10), &recvd);
+    }
+    return copied;
+}
+
+static off_t mp3_pf_pos(mp3ctrl_handle ctrl)
+{
+    if (mp3_pf_active(ctrl))
+    {
+        rt_base_t level = rt_hw_interrupt_disable();
+        uint64_t r = ctrl->pf_rpos;
+        rt_hw_interrupt_enable(level);
+        return (off_t)r;
+    }
+    return lseek(ctrl->fd, 0, SEEK_CUR);
+}
+#endif /* RT_USING_DFS */
+
+static inline uint8_t mp3ctrl_want_speaker_mono(mp3ctrl_handle ctrl, uint8_t src_ch)
+{
+    return (get_server_current_device() != AUDIO_DEVICE_A2DP_SINK &&
+            ctrl->use_device != AUDIO_DEVICE_A2DP_SINK &&
+            src_ch == 2u) ? 1u : 0u;
+}
+
+static int mp3_audio_server_callback(audio_server_callback_cmt_t cmd, void *userdata, uint32_t reverved);
+
+static audio_client_t mp3ctrl_client_open(mp3ctrl_handle ctrl, audio_parameter_t *pa)
+{
+    ctrl->last_write_tick = 0u;
+    audio_client_t client = audio_open2(ctrl->type, AUDIO_TX, pa, mp3_audio_server_callback, (void *)ctrl, ctrl->use_device);
+    if (client)
+    {
+        bool a2dp = get_server_current_device() == AUDIO_DEVICE_A2DP_SINK;
+        epd_audio_stats_external_open(pa->write_samplerate, pa->write_channnel_num, a2dp);
+    }
+    return client;
+}
+
+static rt_err_t mp3ctrl_client_close(mp3ctrl_handle ctrl)
+{
+    if (!ctrl || !ctrl->client) return RT_EOK;
+    rt_err_t res = audio_close(ctrl->client);
+    if (res == RT_EOK)
+    {
+        ctrl->client = NULL;
+        ctrl->last_write_tick = 0u;
+        epd_audio_stats_external_close();
+    }
+    return res;
+}
+
+static int mp3ctrl_client_write(mp3ctrl_handle ctrl, const uint8_t *data, uint32_t size)
+{
+    int ret = audio_write(ctrl->client, (uint8_t *)data, size);
+    epd_audio_stats_external_write(ret, &ctrl->last_write_tick);
+    return ret;
+}
+
 static int load_file_to_cache(mp3ctrl_handle ctrl)
 {
     int readed = 0;
@@ -375,7 +711,7 @@ static int load_file_to_cache(mp3ctrl_handle ctrl)
         }
 #if RT_USING_DFS
         if (ctrl->is_file)
-            readed = read(ctrl->fd, ctrl->cache_ptr + ctrl->cache_bytesLeft, CACHE_BUF_SIZE - ctrl->cache_bytesLeft);
+            readed = mp3_pf_read(ctrl, ctrl->cache_ptr + ctrl->cache_bytesLeft, CACHE_BUF_SIZE - ctrl->cache_bytesLeft);
         else
 #endif
             readed = buf_read(ctrl, ctrl->cache_ptr + ctrl->cache_bytesLeft, CACHE_BUF_SIZE - ctrl->cache_bytesLeft);
@@ -582,24 +918,9 @@ static inline void mono2stereo(int16_t *mono, uint32_t samples, int16_t *stereo)
 }
 static void callback_playing_progress(mp3ctrl_handle ctrl)
 {
-    off_t pos;
-    if (ctrl->callback)
+    if (ctrl->callback && ctrl->frameinfo.samplerate > 0)
     {
-#if RT_USING_DFS
-        if (ctrl->is_file)
-        {
-            pos = lseek(ctrl->fd, 0, SEEK_CUR);
-        }
-        else
-#endif
-        {
-            pos = ctrl->fd;
-        }
-#if 1
         uint32_t senconds = ctrl->frame_index * ctrl->frameinfo.one_channel_sampels / ctrl->frameinfo.samplerate;
-#else
-        uint32_t senconds = ctrl->total_time_in_seconds * (pos - ctrl->tag_len) / (ctrl->mp3_data_len - ctrl->tag_len);
-#endif
         if (ctrl->last_display_seconds != senconds)
         {
             mp3ctrl_callback(ctrl, as_callback_cmd_user, (void *)ctrl->userdata, (uint32_t)senconds);
@@ -619,10 +940,11 @@ static int vbe_audio_write(audio_client_t client, int16_t *out, int size)
 }
 static inline void stereo2mono(int16_t *stereo, uint32_t samples, int16_t *mono)
 {
-    for (int i = 0; i < samples / 2; i++)
+    for (uint32_t i = 0; i < samples / 2u; i++)
     {
-        *mono++ = *stereo++;
-        stereo++;
+        int32_t mixed = ((int32_t)stereo[0] + (int32_t)stereo[1]) >> 1;
+        *mono++ = (int16_t)mixed;
+        stereo += 2;
     }
 }
 
@@ -790,7 +1112,7 @@ static int write_data(uint8_t is_new_data, mp3ctrl_handle ctrl, int16_t *outBuf,
                 {
                     if (!is_new_data)
                     {
-                        return audio_write(ctrl->client, (uint8_t *)sifli_resample_get_output(ctrl->resample), ctrl->resample->dst_bytes);
+                        return mp3ctrl_client_write(ctrl, (const uint8_t *)sifli_resample_get_output(ctrl->resample), ctrl->resample->dst_bytes);
                     }
                 }
                 else
@@ -804,23 +1126,23 @@ static int write_data(uint8_t is_new_data, mp3ctrl_handle ctrl, int16_t *outBuf,
                 if (mp3FrameInfo->nChans == 2)
                 {
                     bytes = sifli_resample_process(ctrl->resample, (int16_t *)outBuf, mp3FrameInfo->outputSamps * 2, 0);
-                    ret = audio_write(ctrl->client, (uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
+                    ret = mp3ctrl_client_write(ctrl, (const uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
                 }
                 else
                 {
                     mono2stereo((int16_t *)outBuf, mp3FrameInfo->outputSamps, (int16_t *)outBuf2);
                     bytes = sifli_resample_process(ctrl->resample, (int16_t *)outBuf2, mp3FrameInfo->outputSamps * 4, 0);
-                    ret = audio_write(ctrl->client, (uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
+                    ret = mp3ctrl_client_write(ctrl, (const uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
                 }
             }
             else if (mp3FrameInfo->nChans == 1)
             {
                 mono2stereo((int16_t *)outBuf, mp3FrameInfo->outputSamps, (int16_t *)outBuf2);
-                ret = audio_write(ctrl->client, (uint8_t *)outBuf2, mp3FrameInfo->outputSamps * 4);
+                ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf2, mp3FrameInfo->outputSamps * 4);
             }
             else
             {
-                ret = audio_write(ctrl->client, (uint8_t *)outBuf, mp3FrameInfo->outputSamps * 2);
+                ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf, mp3FrameInfo->outputSamps * 2);
             }
         }
         else
@@ -833,7 +1155,18 @@ static int write_data(uint8_t is_new_data, mp3ctrl_handle ctrl, int16_t *outBuf,
             }
             ret = vbe_audio_write(ctrl->client, vbe_out, ctrl->last_veb_out_bytes);
 #else
-            ret = audio_write(ctrl->client, (uint8_t *)outBuf, mp3FrameInfo->outputSamps * 2);
+            if (ctrl->speaker_mono && mp3FrameInfo->nChans == 2 && outBuf2)
+            {
+                if (is_new_data)
+                {
+                    stereo2mono(outBuf, (uint32_t)mp3FrameInfo->outputSamps, outBuf2);
+                }
+                ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf2, (uint32_t)mp3FrameInfo->outputSamps);
+            }
+            else
+            {
+                ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf, (uint32_t)(mp3FrameInfo->outputSamps * 2));
+            }
 #endif
         }
 
@@ -843,11 +1176,13 @@ static int write_data(uint8_t is_new_data, mp3ctrl_handle ctrl, int16_t *outBuf,
 #ifdef RT_USING_MEMHEAP_OWNER
 static rt_err_t mp3ctrl_memory_pause(mp3ctrl_handle ctrl)
 {
+#if RT_USING_DFS
+    if (ctrl->is_file) mp3_pf_set_paused(ctrl, true);
+#endif
     if (ctrl->client)
     {
-        rt_err_t result = audio_close(ctrl->client);
+        rt_err_t result = mp3ctrl_client_close(ctrl);
         if (result != RT_EOK) return result;
-        ctrl->client = NULL;
 #if PKG_USING_VBE_DRC
         if (ctrl->vbe)
         {
@@ -872,12 +1207,10 @@ static void mp3ctrl_thread_entry_file(void *parameter)
     HMP3Decoder hMP3Decoder = MP3InitDecoder();
     RT_ASSERT(hMP3Decoder);
     short *outBuf = audio_mem_malloc(sizeof(short) * MAX_NCHAN * MAX_NGRAN * MAX_NSAMP);
-#if !TWS_MIX_ENABLE || BT_BAP_BROADCAST_SOURCE
     short *outBuf2 = audio_mem_malloc(sizeof(short) * MAX_NCHAN * MAX_NGRAN * MAX_NSAMP);
     RT_ASSERT(outBuf2);
+#if !TWS_MIX_ENABLE || BT_BAP_BROADCAST_SOURCE
     RT_ASSERT(sizeof(short) * MAX_NCHAN * MAX_NGRAN * MAX_NSAMP >= SPEAKER_10MS_DMA_SIZE * MAX_NCHAN * 2);
-#else
-    short *outBuf2 = NULL;
 #endif
 #if PKG_USING_VBE_DRC
     short *vbe_out = audio_mem_malloc(VBE_OUT_BUFFER_SIZE);
@@ -890,6 +1223,9 @@ static void mp3ctrl_thread_entry_file(void *parameter)
 
     int nFrames = 0;
     rt_uint32_t evt;
+#if RT_USING_DFS
+    if (ctrl->is_file) mp3_pf_start(ctrl, ctrl->tag_len);
+#endif
     LOG_I("mp3 run...ctrl=0x%x", ctrl);
     while (1)
     {
@@ -961,8 +1297,7 @@ static void mp3ctrl_thread_entry_file(void *parameter)
                     audio_ioctl(ctrl->client, 1, &cache_time_ms);
                     rt_thread_mdelay(cache_time_ms + 20);
 #endif
-                    audio_close(ctrl->client);
-                    ctrl->client = NULL;
+                    mp3ctrl_client_close(ctrl);
 #if PKG_USING_VBE_DRC
                     if (ctrl->vbe)
                     {
@@ -972,6 +1307,9 @@ static void mp3ctrl_thread_entry_file(void *parameter)
 #endif
                 }
             }
+#endif
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, true);
 #endif
             cache_full_occured = 0;
             rt_event_send(ctrl->api_event, API_EVENT_PAUSE);
@@ -985,6 +1323,9 @@ static void mp3ctrl_thread_entry_file(void *parameter)
             {
                 is_paused = 0; //resume
             }
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, false);
+#endif
             rt_event_send(ctrl->api_event, API_EVENT_RESUME);
             rt_event_send(ctrl->event, MP3_EVENT_FLAG_DECODE);
             continue;
@@ -996,6 +1337,9 @@ static void mp3ctrl_thread_entry_file(void *parameter)
                 is_paused = 0; //resume
             }
             ctrl->is_suspended = 0;
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, false);
+#endif
             rt_event_send(ctrl->api_event, API_EVENT_PLAY);
         }
 
@@ -1005,6 +1349,9 @@ static void mp3ctrl_thread_entry_file(void *parameter)
             is_paused = 0; //pause
             if (ctrl->client)
                 audio_server_set_speaker_tx_draining();
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, true);
+#endif
             mp3_slist_lock(ctrl);
             mp3_cmt_t  *p_cmd;
             rt_slist_t *first = rt_slist_first(&ctrl->cmd_slist);
@@ -1059,6 +1406,9 @@ static void mp3ctrl_thread_entry_file(void *parameter)
                 }
             }
             callback_playing_progress(ctrl);
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, false);
+#endif
             audio_mem_free(p_cmd);
             rt_event_send(ctrl->api_event, API_EVENT_SEEK);
         }
@@ -1068,6 +1418,9 @@ static void mp3ctrl_thread_entry_file(void *parameter)
             frame_err = 0;
             ctrl->frame_index = 0;
             ctrl->last_display_seconds = -1;
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, true);
+#endif
             mp3_slist_lock(ctrl);
             replace(ctrl);
             cache_full_occured = 0; /* avoid MP3GetLastFrameInfo() without MP3Decode() */
@@ -1079,6 +1432,9 @@ static void mp3ctrl_thread_entry_file(void *parameter)
             {
                 is_paused = 0; //resume
             }
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, false);
+#endif
             rt_event_send(ctrl->api_event, API_EVENT_NEXT);
         }
 
@@ -1128,7 +1484,11 @@ static void mp3ctrl_thread_entry_file(void *parameter)
                 ctrl->loop_times--;
 #if RT_USING_DFS
                 if (ctrl->is_file)
+                {
+                    mp3_pf_set_paused(ctrl, true);
                     lseek(ctrl->fd, ctrl->tag_len + 0, SEEK_SET);
+                    mp3_pf_set_paused(ctrl, false);
+                }
                 else
 #endif
                     buf_seek(ctrl, ctrl->tag_len + 0);
@@ -1186,8 +1546,11 @@ static void mp3ctrl_thread_entry_file(void *parameter)
             frame_err = 0;
 
             MP3GetLastFrameInfo(hMP3Decoder, &mp3FrameInfo);
+            uint8_t want_mono = mp3ctrl_want_speaker_mono(ctrl, (uint8_t)mp3FrameInfo.nChans);
 
-            if ((mp3FrameInfo.nChans != ctrl->old_channels || mp3FrameInfo.samprate != ctrl->old_samplerate)
+            if ((mp3FrameInfo.nChans != ctrl->old_channels ||
+                    (uint32_t)mp3FrameInfo.samprate != ctrl->old_samplerate ||
+                    want_mono != ctrl->speaker_mono)
 #if BT_BAP_BROADCAST_SOURCE
                     && !ctrl->is_open_for_ble_src
 #endif
@@ -1195,8 +1558,7 @@ static void mp3ctrl_thread_entry_file(void *parameter)
             {
                 if (ctrl->client)
                 {
-                    audio_close(ctrl->client);
-                    ctrl->client = NULL;
+                    mp3ctrl_client_close(ctrl);
 #if PKG_USING_VBE_DRC
                     if (ctrl->vbe)
                     {
@@ -1215,10 +1577,11 @@ static void mp3ctrl_thread_entry_file(void *parameter)
             {
                 audio_parameter_t pa = {0};
                 pa.write_bits_per_sample = 16;
-                pa.write_channnel_num = mp3FrameInfo.nChans;
+                pa.write_channnel_num = want_mono ? 1 : mp3FrameInfo.nChans;
                 pa.write_samplerate = mp3FrameInfo.samprate;
                 ctrl->old_channels = mp3FrameInfo.nChans;
-                ctrl->old_samplerate = mp3FrameInfo.samprate;
+                ctrl->old_samplerate = (uint32_t)mp3FrameInfo.samprate;
+                ctrl->speaker_mono = want_mono;
 #if BT_BAP_BROADCAST_SOURCE
                 ctrl->is_open_for_ble_src = 0;
                 if (audio_server_is_ble_src_enable())
@@ -1229,13 +1592,14 @@ static void mp3ctrl_thread_entry_file(void *parameter)
                     ctrl->is_open_for_ble_src = 1;
                     ctrl->old_channels = 1;
                     ctrl->old_samplerate = 48000;
+                    ctrl->speaker_mono = 0;
                 }
 #endif
                 pa.write_cache_size = MP3_FRAME_CACHE_SIZE;
                 ctrl->frameinfo.samplerate = mp3FrameInfo.samprate;
                 ctrl->frameinfo.channels = mp3FrameInfo.nChans;
                 ctrl->frameinfo.one_channel_sampels = mp3FrameInfo.outputSamps / mp3FrameInfo.nChans;
-                ctrl->client = audio_open2(ctrl->type, AUDIO_TX, &pa, mp3_audio_server_callback, (void *)ctrl, ctrl->use_device);
+                ctrl->client = mp3ctrl_client_open(ctrl, &pa);
                 RT_ASSERT(ctrl->client);
 #if BT_BAP_BROADCAST_SOURCE
                 if (audio_server_is_ble_src_enable())
@@ -1280,9 +1644,7 @@ static void mp3ctrl_thread_entry_file(void *parameter)
             }
         }
     }
-    if (ctrl->client)
-        audio_close(ctrl->client);
-    ctrl->client = NULL;
+    mp3ctrl_client_close(ctrl);
 #if PKG_USING_VBE_DRC
     if (ctrl->vbe)
     {
@@ -1296,14 +1658,15 @@ static void mp3ctrl_thread_entry_file(void *parameter)
     MP3FreeDecoder(hMP3Decoder);
 #if RT_USING_DFS
     if (ctrl->is_file)
+    {
+        mp3_pf_stop(ctrl);
         close(ctrl->fd);
+    }
 #endif
     audio_mem_free(ctrl->cache_ptr);
     ctrl->cache_ptr = NULL;
     audio_mem_free(outBuf);
-#if !TWS_MIX_ENABLE
     audio_mem_free(outBuf2);
-#endif
 
     mp3_slist_lock(ctrl);
     while (1)
@@ -1345,12 +1708,13 @@ static void wave_thread_entry_file(void *parameter)
     mp3ctrl_handle ctrl = (mp3ctrl_handle)parameter;
     short *outBuf = audio_mem_malloc(WAV_FRAME_SIZE);
     RT_ASSERT(outBuf);
-#if !TWS_MIX_ENABLE
     short *outBuf2 = audio_mem_malloc(WAV_FRAME_SIZE * 2);
     RT_ASSERT(outBuf2);
-#endif
     int nFrames = 0;
     rt_uint32_t evt;
+#if RT_USING_DFS
+    if (ctrl->is_file) mp3_pf_start(ctrl, ctrl->tag_len);
+#endif
     LOG_I("wav run...ctrl=0x%x", ctrl);
     while (1)
     {
@@ -1416,10 +1780,12 @@ static void wave_thread_entry_file(void *parameter)
                 is_paused = 1;
                 if (ctrl->client)
                 {
-                    audio_close(ctrl->client);
-                    ctrl->client = NULL;
+                    mp3ctrl_client_close(ctrl);
                 }
             }
+#endif
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, true);
 #endif
             cache_full_occured = 0;
             rt_event_send(ctrl->api_event, API_EVENT_PAUSE);
@@ -1433,6 +1799,9 @@ static void wave_thread_entry_file(void *parameter)
             {
                 is_paused = 0; //resume
             }
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, false);
+#endif
             rt_event_send(ctrl->api_event, API_EVENT_RESUME);
             rt_event_send(ctrl->event, MP3_EVENT_FLAG_DECODE);
             continue;
@@ -1444,6 +1813,9 @@ static void wave_thread_entry_file(void *parameter)
             {
                 is_paused = 0; //resume
             }
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, false);
+#endif
             rt_event_send(ctrl->api_event, API_EVENT_PLAY);
         }
 
@@ -1452,6 +1824,11 @@ static void wave_thread_entry_file(void *parameter)
             uint32_t offset  = -1;
             is_paused = 0; //pause
             ctrl->last_display_seconds = -1;
+            if (ctrl->client)
+                audio_server_set_speaker_tx_draining();
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, true);
+#endif
             mp3_slist_lock(ctrl);
             mp3_cmt_t  *p_cmd;
             rt_slist_t *first = rt_slist_first(&ctrl->cmd_slist);
@@ -1473,6 +1850,9 @@ static void wave_thread_entry_file(void *parameter)
                 ctrl->cache_bytesLeft = 0;
                 ctrl->is_file_end = 0;
             }
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, false);
+#endif
             audio_mem_free(p_cmd);
             rt_event_send(ctrl->api_event, API_EVENT_SEEK);
         }
@@ -1481,6 +1861,9 @@ static void wave_thread_entry_file(void *parameter)
         {
             ctrl->last_display_seconds = -1;
             ctrl->frame_index = 0;
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, true);
+#endif
             mp3_slist_lock(ctrl);
             replace(ctrl);
             mp3_slist_unlock(ctrl);
@@ -1488,6 +1871,9 @@ static void wave_thread_entry_file(void *parameter)
             {
                 is_paused = 0; //resume
             }
+#if RT_USING_DFS
+            if (ctrl->is_file) mp3_pf_set_paused(ctrl, false);
+#endif
             rt_event_send(ctrl->api_event, API_EVENT_NEXT);
         }
 
@@ -1511,7 +1897,7 @@ static void wave_thread_entry_file(void *parameter)
                     {
                         if (ctrl->resample)
                         {
-                            ret = audio_write(ctrl->client, (uint8_t *)sifli_resample_get_output(ctrl->resample), ctrl->resample->dst_bytes);
+                            ret = mp3ctrl_client_write(ctrl, (const uint8_t *)sifli_resample_get_output(ctrl->resample), ctrl->resample->dst_bytes);
                             goto check_write_result;
                         }
                         else
@@ -1524,29 +1910,32 @@ static void wave_thread_entry_file(void *parameter)
                         if (ctrl->wave_channels == 2)
                         {
                             bytes = sifli_resample_process(ctrl->resample, (int16_t *)outBuf, last_frame_len, 0);
-                            ret = audio_write(ctrl->client, (uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
+                            ret = mp3ctrl_client_write(ctrl, (const uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
                         }
                         else
                         {
                             mono2stereo((int16_t *)outBuf, last_frame_len / 2, (int16_t *)outBuf2);
                             bytes = sifli_resample_process(ctrl->resample, (int16_t *)outBuf2, last_frame_len * 2, 0);
-                            ret = audio_write(ctrl->client, (uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
+                            ret = mp3ctrl_client_write(ctrl, (const uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
                         }
                     }
                     else if (ctrl->wave_channels == 1)
                     {
                         mono2stereo((int16_t *)outBuf, last_frame_len / 2, (int16_t *)outBuf2);
-                        ret = audio_write(ctrl->client, (uint8_t *)outBuf2, last_frame_len * 2);
+                        ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf2, last_frame_len * 2);
                     }
                     else
                     {
-                        ret = audio_write(ctrl->client, (uint8_t *)outBuf, last_frame_len);
+                        ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf, last_frame_len);
                     }
                 }
                 else
 #endif
                 {
-                    ret = audio_write(ctrl->client, (uint8_t *)outBuf, last_frame_len);
+                    if (ctrl->speaker_mono && ctrl->wave_channels == 2 && outBuf2)
+                        ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf2, (uint32_t)(last_frame_len / 2));
+                    else
+                        ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf, last_frame_len);
                 }
 check_write_result:
                 if (ret == 0)
@@ -1567,7 +1956,7 @@ check_write_result:
         if (ctrl->is_file)
         {
             uint32_t end = wave_pcm_end_offset(ctrl);
-            off_t pos = lseek(ctrl->fd, 0, SEEK_CUR);
+            off_t pos = mp3_pf_pos(ctrl);
             int rdmax = WAV_FRAME_SIZE;
 
             if (pos < 0 || (uint32_t)pos >= end)
@@ -1576,7 +1965,7 @@ check_write_result:
             {
                 if ((uint32_t)pos + (uint32_t)rdmax > end)
                     rdmax = (int)(end - (uint32_t)pos);
-                len = read(ctrl->fd, outBuf, rdmax);
+                len = mp3_pf_read(ctrl, outBuf, rdmax);
             }
         }
         else
@@ -1600,7 +1989,11 @@ check_write_result:
                 ctrl->is_file_end = 0;
 #if RT_USING_DFS
                 if (ctrl->is_file)
+                {
+                    mp3_pf_set_paused(ctrl, true);
                     lseek(ctrl->fd, ctrl->tag_len + 0, SEEK_SET);
+                    mp3_pf_set_paused(ctrl, false);
+                }
                 else
 #endif
                 {
@@ -1626,12 +2019,13 @@ check_write_result:
         }
         ctrl->frame_index++;
         nFrames++;
-        if (ctrl->wave_channels != old_channels || ctrl->wave_samplerate != old_samplerate)
+        uint8_t wav_want_mono = mp3ctrl_want_speaker_mono(ctrl, ctrl->wave_channels);
+        if (ctrl->wave_channels != old_channels || ctrl->wave_samplerate != old_samplerate ||
+            wav_want_mono != ctrl->speaker_mono)
         {
             if (ctrl->client)
             {
-                audio_close(ctrl->client);
-                ctrl->client = NULL;
+                mp3ctrl_client_close(ctrl);
             }
             if (ctrl->resample)
             {
@@ -1644,11 +2038,12 @@ check_write_result:
         {
             audio_parameter_t pa = {0};
             pa.write_bits_per_sample = 16;
-            pa.write_channnel_num = ctrl->wave_channels;
+            pa.write_channnel_num = wav_want_mono ? 1 : ctrl->wave_channels;
             pa.write_samplerate = ctrl->wave_samplerate;
             pa.write_cache_size = WAV_FRAME_SIZE * 2 + 10;
             old_channels = ctrl->wave_channels;
             old_samplerate = ctrl->wave_samplerate;
+            ctrl->speaker_mono = wav_want_mono;
             if (ctrl->wave_samplerate > 16000)
             {
                 pa.write_cache_size = WAV_FRAME_SIZE * 8 + 10;
@@ -1656,7 +2051,7 @@ check_write_result:
             ctrl->frameinfo.samplerate = ctrl->wave_samplerate;
             ctrl->frameinfo.channels = old_channels;
             ctrl->frameinfo.one_channel_sampels = WAV_FRAME_SIZE / 2 / old_channels;
-            ctrl->client = audio_open2(ctrl->type, AUDIO_TX, &pa, mp3_audio_server_callback, (void *)ctrl, ctrl->use_device);
+            ctrl->client = mp3ctrl_client_open(ctrl, &pa);
             RT_ASSERT(ctrl->client);
             LOG_I("wav open ctrl=0x%x, client=0x%x, c=%d samrate=%d",
                   ctrl, ctrl->client, ctrl->wave_channels, ctrl->wave_samplerate);
@@ -1679,29 +2074,37 @@ check_write_result:
                 if (ctrl->wave_channels == 2)
                 {
                     bytes = sifli_resample_process(ctrl->resample, (int16_t *)outBuf, last_frame_len, 0);
-                    ret = audio_write(ctrl->client, (uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
+                    ret = mp3ctrl_client_write(ctrl, (const uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
                 }
                 else
                 {
                     mono2stereo((int16_t *)outBuf, last_frame_len / 2, (int16_t *)outBuf2);
                     bytes = sifli_resample_process(ctrl->resample, (int16_t *)outBuf2, last_frame_len * 2, 0);
-                    ret = audio_write(ctrl->client, (uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
+                    ret = mp3ctrl_client_write(ctrl, (const uint8_t *)sifli_resample_get_output(ctrl->resample), bytes);
                 }
             }
             else if (ctrl->wave_channels == 1)
             {
                 mono2stereo((int16_t *)outBuf, last_frame_len / 2, (int16_t *)outBuf2);
-                ret = audio_write(ctrl->client, (uint8_t *)outBuf2, last_frame_len * 2);
+                ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf2, last_frame_len * 2);
             }
             else
             {
-                ret = audio_write(ctrl->client, (uint8_t *)outBuf, last_frame_len);
+                ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf, last_frame_len);
             }
         }
         else
 #endif
         {
-            ret = audio_write(ctrl->client, (uint8_t *)outBuf, len);
+            if (ctrl->speaker_mono && ctrl->wave_channels == 2 && outBuf2)
+            {
+                stereo2mono((int16_t *)outBuf, (uint32_t)len / 2u, (int16_t *)outBuf2);
+                ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf2, (uint32_t)(len / 2));
+            }
+            else
+            {
+                ret = mp3ctrl_client_write(ctrl, (const uint8_t *)outBuf, (uint32_t)len);
+            }
         }
 
         if (ret == -1)
@@ -1722,13 +2125,14 @@ check_write_result:
             rt_event_send(ctrl->event, MP3_EVENT_FLAG_DECODE);
         }
     }
-    if (ctrl->client)
-        audio_close(ctrl->client);
-    ctrl->client = NULL;
+    mp3ctrl_client_close(ctrl);
     LOG_I("wav exit..");
 #if RT_USING_DFS
     if (ctrl->is_file)
+    {
+        mp3_pf_stop(ctrl);
         close(ctrl->fd);
+    }
 #endif
     if (ctrl->cache_ptr)
     {
@@ -1736,9 +2140,7 @@ check_write_result:
         ctrl->cache_ptr = NULL;
     }
     audio_mem_free(outBuf);
-#if !TWS_MIX_ENABLE
     audio_mem_free(outBuf2);
-#endif
     mp3_slist_lock(ctrl);
     while (1)
     {
@@ -1969,9 +2371,9 @@ static mp3ctrl_handle mp3ctrl_open_allocated(audio_type_t type,
     handle->event = rt_event_create("mp3", RT_IPC_FLAG_FIFO);
 #if !defined(SYS_HEAP_IN_PSRAM)
     if (handle->is_wave)
-        handle->thread = rt_thread_create("wave", wave_thread_entry_file, handle, 2048, RT_THREAD_PRIORITY_HIGH + 1, 10);
+        handle->thread = rt_thread_create("wave", wave_thread_entry_file, handle, 2048, RT_THREAD_PRIORITY_HIGH, 10);
     else
-        handle->thread = rt_thread_create("mp3", mp3ctrl_thread_entry_file, handle, 2048, RT_THREAD_PRIORITY_HIGH + 1, 10);
+        handle->thread = rt_thread_create("mp3", mp3ctrl_thread_entry_file, handle, 2048, RT_THREAD_PRIORITY_HIGH, 10);
     RT_ASSERT(handle->thread);
 #else
     rt_err_t err;
@@ -1981,9 +2383,9 @@ static mp3ctrl_handle mp3ctrl_open_allocated(audio_type_t type,
     RT_ASSERT(handle->thread);
     rt_memset(handle->thread, 0, sizeof(struct rt_thread));
     if (handle->is_wave)
-        err = rt_thread_init(handle->thread, "wave", wave_thread_entry_file, handle, handle->stack_addr, 2048, RT_THREAD_PRIORITY_HIGH + 1, 10);
+        err = rt_thread_init(handle->thread, "wave", wave_thread_entry_file, handle, handle->stack_addr, 2048, RT_THREAD_PRIORITY_HIGH, 10);
     else
-        err = rt_thread_init(handle->thread, "mp3", mp3ctrl_thread_entry_file, handle, handle->stack_addr, 2048, RT_THREAD_PRIORITY_HIGH + 1, 10);
+        err = rt_thread_init(handle->thread, "mp3", mp3ctrl_thread_entry_file, handle, handle->stack_addr, 2048, RT_THREAD_PRIORITY_HIGH, 10);
     RT_ASSERT(RT_EOK == err);
 #endif
     rt_thread_startup(handle->thread);

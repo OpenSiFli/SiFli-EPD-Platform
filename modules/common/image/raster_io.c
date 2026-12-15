@@ -7,7 +7,6 @@
 #include <zlib.h>
 
 #define READ_BYTES (32u * 1024u)
-#define FAST_BUDGET (64u * 1024u)
 
 typedef struct
 {
@@ -17,22 +16,17 @@ typedef struct
 
 static void *fast_alloc(raster_decoder_t *decoder, size_t bytes)
 {
+    (void)decoder;
     if (!bytes || bytes > SIZE_MAX - sizeof(fast_header_t)) return NULL;
     size_t allocation = bytes + sizeof(fast_header_t);
     fast_header_t *memory = NULL;
-    /* Background codec workspaces share PSRAM with the decoded image. */
-    bool try_sram = !decoder->background && decoder->fast_used <= FAST_BUDGET &&
-                   allocation <= FAST_BUDGET - decoder->fast_used;
-    if (try_sram && raster_reserve(EPD_MEMORY_REGION_SRAM, &allocation, 1))
-        memory = epd_app_alloc(allocation, EPD_APP_SRAM);
-    bool sram = memory != NULL;
-    if (!memory && raster_reserve(EPD_MEMORY_REGION_HCPU_PSRAM, &allocation, 1))
+    /* Keep codec workspaces in PSRAM so large PNG/JPEG decodes never drain
+     * scarce internal SRAM needed by system DMA (AUDPRC/SDIO/Wi-Fi). */
+    if (raster_reserve(EPD_MEMORY_REGION_HCPU_PSRAM, &allocation, 1))
         memory = epd_app_alloc(allocation, EPD_APP_PSRAM);
     if (!memory) return NULL;
     memory->size = allocation;
-    memory->sram = sram;
-    if (sram)
-        decoder->fast_used += allocation;
+    memory->sram = false;
     return memory + 1;
 }
 

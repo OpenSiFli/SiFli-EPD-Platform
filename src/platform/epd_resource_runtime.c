@@ -700,6 +700,7 @@ int epd_resource_context_capacity(const epd_resource_context_request_t *request,
             if (physical < room) room = physical;
         }
         size_t floor = priority(spec.kind) >= EPD_MEMORY_PRIORITY_NEARBY ? heap.headroom : 0;
+        if (heap.system_reserve > floor) floor = heap.system_reserve;
         room = room > floor ? room - floor : 0;
         size_t committed = budget.private_committed + budget.associated;
         size_t account = budget.effective_limit > committed ? budget.effective_limit - committed : 0;
