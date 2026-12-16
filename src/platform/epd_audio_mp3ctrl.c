@@ -8,6 +8,7 @@
 #include <rthw.h>
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
 #include "os_adaptor.h"
 #if RT_USING_DFS
     #include "dfs_file.h"
@@ -387,10 +388,57 @@ inline static void mp3_slist_unlock(mp3ctrl_handle handle)
 }
 
 #if RT_USING_DFS
-#define MP3_PF_BUF_BYTES    (256u * 1024u)
-#define MP3_PF_READ_CHUNK   (32u * 1024u)
-#define MP3_PF_STACK_BYTES  (4096u)
-#define MP3_PF_PRIORITY     (RT_THREAD_PRIORITY_HIGH + 4)
+#define MP3_PF_BUF_BYTES         (256u * 1024u)
+#define MP3_PF_READ_CHUNK        (32u * 1024u)
+#define MP3_PF_TRANSIENT_RETRIES (4u)
+#define MP3_PF_STACK_BYTES       (4096u)
+#define MP3_PF_PRIORITY          (RT_THREAD_PRIORITY_HIGH + 4)
+
+static bool mp3_is_transient_io_err(int err)
+{
+    int abs_err = err < 0 ? -err : err;
+    return abs_err == ETIMEDOUT || abs_err == EAGAIN || abs_err == EINTR;
+}
+
+static bool mp3_pf_aborted(mp3ctrl_handle ctrl)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool aborted = ctrl->pf_stop || ctrl->pf_want_pause;
+    rt_hw_interrupt_enable(level);
+    return aborted;
+}
+
+static ssize_t mp3_io_read_retry(mp3ctrl_handle ctrl, void *buf, size_t req,
+                                 uint64_t expected_off, bool seek_on_retry,
+                                 bool is_pf)
+{
+    for (unsigned attempt = 0; attempt <= MP3_PF_TRANSIENT_RETRIES; ++attempt)
+    {
+        if (is_pf && mp3_pf_aborted(ctrl)) return -2;
+        if (attempt > 0 && seek_on_retry)
+        {
+            errno = 0;
+            if (lseek(ctrl->fd, (off_t)expected_off, SEEK_SET) != (off_t)expected_off)
+            {
+                int lerr = errno;
+                if (mp3_is_transient_io_err(lerr) && attempt < MP3_PF_TRANSIENT_RETRIES)
+                {
+                    rt_thread_mdelay(15);
+                    continue;
+                }
+                return -1;
+            }
+        }
+        errno = 0;
+        ssize_t n = read(ctrl->fd, buf, req);
+        if (n >= 0) return n;
+        int saved = errno;
+        if (!mp3_is_transient_io_err(saved) || attempt == MP3_PF_TRANSIENT_RETRIES)
+            return -1;
+        rt_thread_mdelay(15);
+    }
+    return -1;
+}
 
 #define MP3_PF_EV_WAKE      (1u << 0)
 #define MP3_PF_EV_DATA      (1u << 1)
@@ -443,7 +491,8 @@ static void mp3_pf_thread_entry(void *param)
             size_t contig = cap - tail;
             size_t req = space < contig ? space : contig;
             if (req > MP3_PF_READ_CHUNK) req = MP3_PF_READ_CHUNK;
-            ssize_t n = read(ctrl->fd, ctrl->pf_buf + tail, req);
+            ssize_t n = mp3_io_read_retry(ctrl, ctrl->pf_buf + tail, req, w, true, true);
+            if (n == -2) continue;
             level = rt_hw_interrupt_disable();
             uint8_t abort_commit = ctrl->pf_stop || ctrl->pf_want_pause;
             if (!abort_commit)
@@ -602,7 +651,7 @@ static int mp3_pf_read(mp3ctrl_handle ctrl, void *dst, int want)
 {
     if (!mp3_pf_active(ctrl))
     {
-        return (int)read(ctrl->fd, dst, (size_t)want);
+        return (int)mp3_io_read_retry(ctrl, dst, (size_t)want, 0, false, false);
     }
     uint8_t *out = (uint8_t *)dst;
     size_t cap = ctrl->pf_cap;

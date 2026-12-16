@@ -8,6 +8,8 @@
 #include "epd_memory.h"
 #include "storage.h"
 #include <dfs_posix.h>
+#include <errno.h>
+#include <rtthread.h>
 static void *lrc_alloc(size_t size) { return epd_app_alloc(size, EPD_APP_PSRAM); }
 static void lrc_free(void *ptr) { epd_app_free(ptr); }
 #else
@@ -580,13 +582,30 @@ static bool read_lrc_file(const char *path, bool card, uint8_t **out_buf, size_t
 
     size_t done = 0;
     bool ok = true;
+    unsigned retries = 0;
     while (done < want) {
         size_t chunk = want - done;
         if (chunk > 4096u) chunk = 4096u;
+        int saved_errno = 0;
         storage_lock();
+        errno = 0;
         int got = path_io_ready(path, card) ? (int)read(fd, buf + done, chunk) : -1;
+        saved_errno = errno;
         storage_unlock();
-        if (got < 0) { ok = false; break; }
+        if (got < 0) {
+            int abs_err = saved_errno < 0 ? -saved_errno : saved_errno;
+            if ((abs_err == ETIMEDOUT || abs_err == EAGAIN || abs_err == EINTR) && retries < 3u) {
+                ++retries;
+                rt_thread_mdelay(15);
+                storage_lock();
+                if (path_io_ready(path, card)) (void)lseek(fd, (off_t)done, SEEK_SET);
+                storage_unlock();
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        retries = 0;
         if (got == 0) break;
         done += (size_t)got;
     }

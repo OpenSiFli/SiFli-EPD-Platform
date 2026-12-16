@@ -44,7 +44,7 @@ def select_apps(value, repo=None):
     if not names or names == ['none']:
         return []
     if names == ['all']:
-        return list(PACKAGE_BUILDERS) + ["calendr"]
+        return list(PACKAGE_BUILDERS) + ["calendr", "notes"]
     names = list(dict.fromkeys(names))
     repo = Path(repo) if repo is not None else Path(__file__).resolve().parents[1]
     for name in names:

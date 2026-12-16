@@ -1129,7 +1129,7 @@ static void lyrics_apply_window(music_page_t *page, const music_lyric_window_t *
     const char *active_line = win->lines[2];
     bool intro = win->active < 0;
     bool interlude = !intro && active_line[0] == 0;
-    const char *center_text = (intro || interlude) ? "♪ ···" : active_line;
+    const char *center_text = (intro || interlude) ? "·  ·  ·" : active_line;
 
     if (page->lyric_preview) {
         const char *preview = (!intro && !interlude) ? active_line :

@@ -2172,6 +2172,7 @@ class WholeDeviceSoak:
         if not responsive:
             print(f"[{self.port}] Console unresponsive; triggering sftool_soft_reset...", flush=True)
             self.console.close()
+            sleep(0.8)
             sftool_soft_reset(self.port, 1500000)
             sleep(8.0)
             self.console.open()

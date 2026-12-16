@@ -25,10 +25,11 @@ enum {
     PF_EV_EXITED = 1u << 3
 };
 
-#define FLAC_IO_BUF_BYTES    (384u * 1024u)
-#define FLAC_IO_READ_CHUNK   (32u * 1024u)
-#define FLAC_PF_STACK_BYTES  (4096u)
-#define FLAC_PF_PRIORITY     (RT_THREAD_PRIORITY_HIGH + 4)
+#define FLAC_IO_BUF_BYTES         (384u * 1024u)
+#define FLAC_IO_READ_CHUNK        (32u * 1024u)
+#define FLAC_IO_TRANSIENT_RETRIES (4u)
+#define FLAC_PF_STACK_BYTES       (4096u)
+#define FLAC_PF_PRIORITY          (RT_THREAD_PRIORITY_HIGH + 4)
 
 struct music_decoder {
     music_backend_wake_fn wake;
@@ -195,6 +196,79 @@ static bool pf_async_active(music_decoder_t *b)
     return active;
 }
 
+static bool flac_is_transient_io_err(int err)
+{
+    int abs_err = err < 0 ? -err : err;
+    return abs_err == ETIMEDOUT || abs_err == EAGAIN || abs_err == EINTR;
+}
+
+static bool flac_pf_aborted(music_decoder_t *b)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool aborted = b->pf_stop || b->pf_want_pause;
+    rt_hw_interrupt_enable(level);
+    return aborted;
+}
+
+/* FatFS volume lock timeout (FR_TIMEOUT -> -ETIMEDOUT) can happen transiently
+ * when another thread holds the TF volume mutex across an SDIO recovery.
+ * Retry with a short yield and explicit re-seek rather than aborting playback. */
+static ssize_t flac_io_read_retry(music_decoder_t *b, void *buf, size_t req,
+                                  uint64_t expected_off, bool seek_on_retry,
+                                  bool is_pf, int *err_out)
+{
+    for (unsigned attempt = 0; attempt <= FLAC_IO_TRANSIENT_RETRIES; ++attempt) {
+        if (is_pf ? flac_pf_aborted(b) : cancelled(b)) {
+            if (err_out) *err_out = 0;
+            return -2;
+        }
+        if (attempt > 0 && seek_on_retry) {
+            errno = 0;
+            if (lseek(b->file_fd, (off_t)expected_off, SEEK_SET) != (off_t)expected_off) {
+                int lerr = errno;
+                if (flac_is_transient_io_err(lerr) && attempt < FLAC_IO_TRANSIENT_RETRIES) {
+                    rt_thread_mdelay(15);
+                    continue;
+                }
+                if (err_out) *err_out = lerr ? lerr : EIO;
+                return -1;
+            }
+        }
+        errno = 0;
+        ssize_t n = read(b->file_fd, buf, req);
+        if (n >= 0) return n;
+        int saved = errno;
+        if (!flac_is_transient_io_err(saved) || attempt == FLAC_IO_TRANSIENT_RETRIES) {
+            if (err_out) *err_out = saved ? saved : EIO;
+            return -1;
+        }
+        rt_thread_mdelay(15);
+    }
+    if (err_out) *err_out = EIO;
+    return -1;
+}
+
+static off_t flac_io_lseek_retry(music_decoder_t *b, off_t target, int whence, int *err_out)
+{
+    for (unsigned attempt = 0; attempt <= FLAC_IO_TRANSIENT_RETRIES; ++attempt) {
+        if (cancelled(b)) {
+            if (err_out) *err_out = 0;
+            return (off_t)-1;
+        }
+        errno = 0;
+        off_t pos = lseek(b->file_fd, target, whence);
+        if (pos >= 0) return pos;
+        int saved = errno;
+        if (!flac_is_transient_io_err(saved) || attempt == FLAC_IO_TRANSIENT_RETRIES) {
+            if (err_out) *err_out = saved ? saved : EIO;
+            return (off_t)-1;
+        }
+        rt_thread_mdelay(15);
+    }
+    if (err_out) *err_out = EIO;
+    return (off_t)-1;
+}
+
 static void pf_thread_entry(void *param)
 {
     music_decoder_t *b = param;
@@ -229,8 +303,9 @@ static void pf_thread_entry(void *param)
             size_t contig = cap - tail;
             size_t req = space < contig ? space : contig;
             if (req > FLAC_IO_READ_CHUNK) req = FLAC_IO_READ_CHUNK;
-            ssize_t n = read(b->file_fd, b->io_buf + tail, req);
-            int saved_errno = errno;
+            int saved_errno = 0;
+            ssize_t n = flac_io_read_retry(b, b->io_buf + tail, req, w, true, true, &saved_errno);
+            if (n == -2) continue;
             level = rt_hw_interrupt_disable();
             bool abort_commit = b->pf_stop || b->pf_want_pause;
             if (!abort_commit) {
@@ -444,9 +519,11 @@ static FLAC__StreamDecoderReadStatus flac_read(const FLAC__StreamDecoder *decode
         return FLAC__STREAM_DECODER_READ_STATUS_CONTINUE;
     }
     if (!b->io_buf) {
-        count = read(b->file_fd, buffer, *bytes);
+        int saved_errno = 0;
+        count = flac_io_read_retry(b, buffer, *bytes, 0, false, false, &saved_errno);
+        if (count == -2) return FLAC__STREAM_DECODER_READ_STATUS_ABORT;
         if (count < 0) {
-            fail(b, MUSIC_BACKEND_IO, errno);
+            fail(b, MUSIC_BACKEND_IO, saved_errno);
             return FLAC__STREAM_DECODER_READ_STATUS_ABORT;
         }
         *bytes = (size_t)count;
@@ -476,9 +553,11 @@ static FLAC__StreamDecoderReadStatus flac_read(const FLAC__StreamDecoder *decode
         b->io_offset += (uint64_t)b->io_len;
         b->io_pos = b->io_len = 0;
         size_t req = b->io_cap > FLAC_IO_READ_CHUNK ? FLAC_IO_READ_CHUNK : b->io_cap;
-        count = read(b->file_fd, b->io_buf, req);
+        int saved_errno = 0;
+        count = flac_io_read_retry(b, b->io_buf, req, b->io_offset, true, false, &saved_errno);
+        if (count == -2) return FLAC__STREAM_DECODER_READ_STATUS_ABORT;
         if (count < 0) {
-            fail(b, MUSIC_BACKEND_IO, errno);
+            fail(b, MUSIC_BACKEND_IO, saved_errno);
             return FLAC__STREAM_DECODER_READ_STATUS_ABORT;
         }
         if (count == 0) {
@@ -548,9 +627,12 @@ static FLAC__StreamDecoderSeekStatus flac_file_seek(const FLAC__StreamDecoder *d
         b->file_eof = false;
         return FLAC__STREAM_DECODER_SEEK_STATUS_OK;
     }
-    if (lseek(b->file_fd, target, SEEK_SET) != target) {
-        fail(b, MUSIC_BACKEND_IO, errno);
-        return FLAC__STREAM_DECODER_SEEK_STATUS_ERROR;
+    {
+        int seek_err = 0;
+        if (flac_io_lseek_retry(b, target, SEEK_SET, &seek_err) != target) {
+            if (!cancelled(b)) fail(b, MUSIC_BACKEND_IO, seek_err);
+            return FLAC__STREAM_DECODER_SEEK_STATUS_ERROR;
+        }
     }
     b->io_offset = offset;
     b->io_pos = b->io_len = 0;
@@ -868,15 +950,22 @@ int music_decoder_open(music_decoder_t *b, const char *path)
     memcpy(b->filename, path, length + 1);
     b->file_fd = open(b->filename, O_RDONLY | O_BINARY);
     if (b->file_fd < 0) return fail(b, MUSIC_BACKEND_IO, errno);
-    count = read(b->file_fd, signature, sizeof(signature));
-    if (count < 0) return fail(b, MUSIC_BACKEND_IO, errno);
+    {
+        int io_err = 0;
+        count = flac_io_read_retry(b, signature, sizeof(signature), 0, true, false, &io_err);
+        if (count == -2) return fail(b, MUSIC_BACKEND_CANCELLED, 0);
+        if (count < 0) return fail(b, MUSIC_BACKEND_IO, io_err);
+    }
     if (count < 4) return fail(b, MUSIC_BACKEND_UNSUPPORTED, 0);
     if (memcmp(signature, "fLaC", 4) != 0)
         return fail(b, MUSIC_BACKEND_UNSUPPORTED, 0);
     b->snapshot.format = MUSIC_BACKEND_FORMAT_FLAC;
-    file_bytes = lseek(b->file_fd, 0, SEEK_END);
-    if (file_bytes < 0 || lseek(b->file_fd, 0, SEEK_SET) != 0)
-        return fail(b, MUSIC_BACKEND_IO, errno);
+    {
+        int seek_err = 0;
+        file_bytes = flac_io_lseek_retry(b, 0, SEEK_END, &seek_err);
+        if (file_bytes < 0 || flac_io_lseek_retry(b, 0, SEEK_SET, &seek_err) != 0)
+            return fail(b, cancelled(b) ? MUSIC_BACKEND_CANCELLED : MUSIC_BACKEND_IO, seek_err);
+    }
     b->file_bytes = (uint64_t)file_bytes;
     b->io_buf = epd_app_alloc(FLAC_IO_BUF_BYTES, EPD_APP_PSRAM);
     b->io_cap = b->io_buf ? FLAC_IO_BUF_BYTES : 0u;

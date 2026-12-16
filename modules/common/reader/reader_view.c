@@ -8407,7 +8407,7 @@ static void ui_link_clicked(lv_event_t *event)
         view_widget_t **at = &ui.widgets;
         while (*at && *at != widget) at = &(*at)->next;
         if (*at) *at = widget->next;
-        epd_app_free(widget);
+        lv_free(widget);
         return;
     }
     if (reader_view_touch_input(event)) reader_view_touch_event(&widget->touch, event);
@@ -8459,12 +8459,15 @@ bool epd_reader_bind(lv_obj_t *body)
     for (unsigned i = 0; i < frame->page.count; ++i) {
         const view_run_t *run = &frame->page.runs[i];
         if (!run->link) continue;
-        view_widget_t *widget = view_allocate(sizeof(*widget), EPD_APP_PSRAM);
+        /* Keep link widget user-data in lv_psram alongside widget->object so
+         * background reader prefetch credit reservations on app_imag cannot
+         * fail a 48-byte UI bind allocation on the main thread. */
+        view_widget_t *widget = lv_malloc(sizeof(*widget));
         if (!widget) goto bind_failed;
         memset(widget, 0, sizeof(*widget)); widget->link = run->link;
         widget->note = !run->image && (run->style & BOOK_STYLE_NOTEREF) != 0;
         widget->object = lv_obj_create(ui.root);
-        if (!widget->object) { epd_app_free(widget); goto bind_failed; }
+        if (!widget->object) { lv_free(widget); goto bind_failed; }
         lv_obj_remove_style_all(widget->object);
         lv_obj_set_pos(widget->object, run->x, run->y);
         lv_obj_set_size(widget->object, run->width, run->height);

@@ -83,6 +83,23 @@ extern bool epd_compute_arm_idle_notify(void (*cb)(void));
 #define TOUCH_STANDBY_QUIET_MS 60u
 #define TOUCH_STANDBY_BUSY_BACKOFF_MS 500u
 #define TOUCH_STANDBY_MIN_DELAY_MS 200u
+#ifdef EPD_FOREGROUND_STANDBY
+static bool standby_backed_off;
+static uint32_t standby_backoff_since;
+
+static bool standby_backoff_active(uint32_t *remaining_out)
+{
+    if (!standby_backed_off) return false;
+    uint32_t elapsed = lv_tick_elaps(standby_backoff_since);
+    if (elapsed >= TOUCH_STANDBY_BUSY_BACKOFF_MS)
+    {
+        standby_backed_off = false;
+        return false;
+    }
+    if (remaining_out) *remaining_out = TOUCH_STANDBY_BUSY_BACKOFF_MS - elapsed;
+    return true;
+}
+#endif
 static epd_power_policy_t policy;
 static lv_obj_t *wallpaper;
 static uint32_t wallpaper_submission;
@@ -980,7 +997,13 @@ uint32_t epd_power_next_delay(uint32_t delay)
         if (bsp_touch_disabled() && !ui_shell_locked())
         {
             uint32_t idle = lv_tick_elaps(last_activity);
+            uint32_t quiet = lv_tick_elaps(standby_quiet_since);
+            uint32_t backoff = 0u;
             if (idle < FOREGROUND_STANDBY_IDLE_MS) wait_ms = FOREGROUND_STANDBY_IDLE_MS - idle;
+            if (quiet < TOUCH_STANDBY_QUIET_MS && TOUCH_STANDBY_QUIET_MS - quiet > wait_ms)
+                wait_ms = TOUCH_STANDBY_QUIET_MS - quiet;
+            if (standby_backoff_active(&backoff) && backoff > wait_ms)
+                wait_ms = backoff;
             if (!wait_ms && (!app_service_workers_idle() || !epd_compute_idle()))
                 wait_ms = TOUCH_STANDBY_BUSY_BACKOFF_MS;
         }
@@ -988,10 +1011,13 @@ uint32_t epd_power_next_delay(uint32_t delay)
         {
             uint32_t idle = lv_tick_elaps(last_activity);
             uint32_t quiet = lv_tick_elaps(standby_quiet_since);
+            uint32_t backoff = 0u;
             uint32_t idle_limit = epd_refresh_fast_ui_active() ? FAST_UI_STANDBY_IDLE_MS : TOUCH_STANDBY_IDLE_MS;
             if (idle < idle_limit) wait_ms = idle_limit - idle;
             if (quiet < TOUCH_STANDBY_QUIET_MS && TOUCH_STANDBY_QUIET_MS - quiet > wait_ms)
                 wait_ms = TOUCH_STANDBY_QUIET_MS - quiet;
+            if (standby_backoff_active(&backoff) && backoff > wait_ms)
+                wait_ms = backoff;
             if (!wait_ms && (!app_service_workers_idle() || !epd_compute_idle()))
                 wait_ms = TOUCH_STANDBY_BUSY_BACKOFF_MS;
         }
@@ -1011,6 +1037,8 @@ static bool foreground_standby_allowed(uint32_t delay)
         storage_changing() || storage_release_requested() || app_modules_retiring() ||
         ui_shell_locked() || ui_control_center_visible() || ui_navigation_busy() ||
         lv_tick_elaps(last_activity) < FOREGROUND_STANDBY_IDLE_MS ||
+        lv_tick_elaps(standby_quiet_since) < TOUCH_STANDBY_QUIET_MS ||
+        standby_backoff_active(NULL) ||
         !btpan_is_standby_idle()) return false;
 
     frontlight_snapshot_t light;
@@ -1039,6 +1067,7 @@ static bool touch_standby_allowed(uint32_t delay)
         ui_control_center_visible() || ui_navigation_busy() ||
         lv_tick_elaps(last_activity) < (epd_refresh_fast_ui_active() ? FAST_UI_STANDBY_IDLE_MS : TOUCH_STANDBY_IDLE_MS) ||
         lv_tick_elaps(standby_quiet_since) < TOUCH_STANDBY_QUIET_MS ||
+        standby_backoff_active(NULL) ||
         !btpan_is_standby_idle() || !app_service_workers_idle() || !epd_compute_idle())
         return false;
 #if defined(RT_USING_WIFI) && defined(RT_WLAN_DEVICE_STA_NAME)
@@ -1068,6 +1097,7 @@ static bool standby_imminent(uint32_t delay)
     if (state != POWER_ACTIVE || shutdown_state != SHUTDOWN_IDLE ||
         epd_audio_is_active() || storage_changing() || storage_release_requested() ||
         app_modules_retiring() || ui_control_center_visible() || ui_navigation_busy() ||
+        standby_backoff_active(NULL) ||
         !btpan_is_standby_idle() || !app_service_workers_idle() || !epd_compute_idle())
         return false;
     bool fg_mode = bsp_touch_disabled() && !ui_shell_locked() &&
@@ -1137,10 +1167,10 @@ void epd_power_wait(uint32_t delay)
 
     if (foreground_standby_allowed(delay))
     {
-        ui_run_active(false);
         bool standby = board_pm_set_foreground_standby(true);
         if (standby)
         {
+            ui_run_active(false);
             uint32_t started = lv_tick_get();
             uint32_t non_aon = board_pm_non_aon_snapshot();
             for (;;)
@@ -1170,10 +1200,16 @@ void epd_power_wait(uint32_t delay)
                     !app_service_workers_idle() || !epd_compute_idle()) break;
             }
             (void)board_pm_set_foreground_standby(false);
+            ui_run_active(true);
+            standby_quiet_since = lv_tick_get();
+            return;
         }
-        ui_run_active(true);
-        standby_quiet_since = lv_tick_get();
-        return;
+#ifdef EPD_FOREGROUND_STANDBY
+        standby_backed_off = true;
+        standby_backoff_since = lv_tick_get();
+        standby_quiet_since = standby_backoff_since;
+        if (delay > TOUCH_STANDBY_BUSY_BACKOFF_MS) delay = TOUCH_STANDBY_BUSY_BACKOFF_MS;
+#endif
     }
 
 #ifdef EPD_FOREGROUND_STANDBY
@@ -1190,10 +1226,10 @@ void epd_power_wait(uint32_t delay)
         if (poll_err == RT_EOK)
         {
             bool touch_woke = false;
-            ui_run_active(false);
             bool deep_on = board_pm_set_touch_poll_standby(true);
             if (deep_on)
             {
+                ui_run_active(false);
                 uint32_t started = lv_tick_get();
                 uint32_t non_aon = board_pm_non_aon_snapshot();
                 for (;;)
@@ -1231,16 +1267,23 @@ void epd_power_wait(uint32_t delay)
                         break;
                 }
                 (void)board_pm_set_touch_poll_standby(false);
+                ui_run_active(true);
             }
             else if (bsp_touch_ft5446_poll_contact())
             {
                 touch_woke = true;
             }
-            ui_run_active(true);
             (void)bsp_touch_ft5446_set_poll_standby(false, touch_woke);
             standby_quiet_since = lv_tick_get();
-            if (touch_woke) last_activity = standby_quiet_since;
-            return;
+            if (touch_woke)
+            {
+                last_activity = standby_quiet_since;
+                return;
+            }
+            if (deep_on) return;
+            standby_backed_off = true;
+            standby_backoff_since = standby_quiet_since;
+            if (delay > TOUCH_STANDBY_BUSY_BACKOFF_MS) delay = TOUCH_STANDBY_BUSY_BACKOFF_MS;
         }
     }
 
