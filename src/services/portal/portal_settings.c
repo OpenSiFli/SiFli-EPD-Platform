@@ -5,6 +5,7 @@
 #include "portal_protocol.h"
 #include "portal_package.h"
 #include "epd_memory.h"
+#include "epd_resource_runtime.h"
 #include "ui_settings.h"
 #include "platform/epd_locale.h"
 #include "platform/epd_sound.h"
@@ -17,6 +18,7 @@
 #include "wallpaper.h"
 #include "usb_card_reader.h"
 #include "system_reset.h"
+#include "oobe_store.h"
 #include "wlan_service.h"
 #include "bt_pan.h"
 #include "network.h"
@@ -78,6 +80,10 @@ static char *clone(const char *text)
 {
     if (!text) return NULL;
     size_t n = strlen(text) + 1;
+    size_t peak = epd_app_allocation_peak(n);
+    if (peak == SIZE_MAX ||
+        epd_resource_context_reserve(EPD_MEMORY_REGION_HCPU_PSRAM, peak) != EPD_RESOURCE_OK)
+        return NULL;
     char *out = epd_app_alloc(n, EPD_APP_PSRAM);
     if (out) memcpy(out, text, n);
     return out;
@@ -114,6 +120,7 @@ rt_err_t portal_settings_submit(const char *body, uint32_t *ticket)
 { return submit(body,ticket,NULL,0); }
 rt_err_t portal_settings_install(const char *path, unsigned volume, uint32_t *ticket)
 {
+    if (oobe_blocks_apps()) return -RT_EBUSY;
     if (!path || strlen(path)>=PORTAL_PACKAGE_PATH_MAX || volume>=STORAGE_COUNT) return -RT_EINVAL;
     char request[512]; portal_json_t j; portal_json_init(&j,request,sizeof(request));
     portal_json_raw(&j,"{\"id\":\"app_install\",\"value\":{\"path\":"); portal_json_string(&j,path);
@@ -263,6 +270,7 @@ static char *make_snapshot(void)
     group(&j,"display","显示与亮度",false);
     frontlight_controls(&j,&light);
     generic(&j,"scale",UI_SETTING_UI_SCALE); generic(&j,"refresh",UI_SETTING_FULL_REFRESH);
+    generic(&j,"side_key_up",UI_SETTING_SIDE_KEY_UP); generic(&j,"side_key_down",UI_SETTING_SIDE_KEY_DOWN);
     group(&j,"lock","锁屏与墙纸",false); generic(&j,"lock_timeout",UI_SETTING_TIMEOUT); generic(&j,"sleep_timeout",UI_SETTING_SYSTEM_SLEEP);
     begin(&j,"lockscreen","锁屏","select"); portal_json_raw(&j,","); field(&j,"value",epd_lock_selected());
     portal_json_raw(&j,",\"options\":[{\"value\":\"\",\"label\":\"默认锁屏\"}");
@@ -298,7 +306,9 @@ static char *make_snapshot(void)
         if (!app || !app->version) continue;
         if (app_count++) portal_json_raw(&j,","); portal_json_raw(&j,"{"); field(&j,"id",app->id);
         portal_json_raw(&j,","); field(&j,"name",app->name);
-        portal_json_raw(&j,",\"volume\":"); portal_json_number(&j,app->volume); portal_json_raw(&j,"}");
+        portal_json_raw(&j,",\"volume\":"); portal_json_number(&j,app->volume);
+        if (app_catalog_is_system_app(app->id)) portal_json_raw(&j,",\"system\":true");
+        portal_json_raw(&j,"}");
     }
     portal_json_raw(&j,"]}");
     group(&j,"time","日期与时间",false); system_time_settings_t clock; system_time_get_settings(&clock);
@@ -337,9 +347,17 @@ static bool integer(const cJSON *item, int *out)
     }
     return false;
 }
+static bool oobe_setting_allowed(const char *id)
+{
+    static const char *const allowed[]={"ipv4","language","name","time_auto","hour24","timezone","datetime","side_key_up","side_key_down"};
+    if (!strncmp(id,"wlan",4)) return true;
+    for (unsigned i=0;i<sizeof(allowed)/sizeof(*allowed);++i) if (!strcmp(id,allowed[i])) return true;
+    return false;
+}
 static bool apply(const char *id, const cJSON *value, char *extra, size_t capacity)
 {
     if (system_reset_busy() || storage_changing()) return false;
+    if (oobe_blocks_apps() && !oobe_setting_allowed(id)) return false;
     int n=0; bool numeric=integer(value,&n); const char *string=cJSON_IsString(value)?value->valuestring:NULL;
     if (!strcmp(id,"wlan_scan")) { bridge->waiting=WAIT_WLAN; return wlan_service_scan()==RT_EOK; }
     if (!strcmp(id,"wlan_connect"))
@@ -403,7 +421,7 @@ static bool apply(const char *id, const cJSON *value, char *extra, size_t capaci
     {
         cJSON *app=cJSON_GetObjectItemCaseSensitive(value,"id"),*volume=cJSON_GetObjectItemCaseSensitive(value,"volume");
         int target;
-        if (!cJSON_IsString(app) || !integer(volume,&target) || target<0 || target>=STORAGE_COUNT) return false;
+        if (!cJSON_IsString(app) || app_catalog_is_system_app(app->valuestring) || !integer(volume,&target) || target<0 || target>=STORAGE_COUNT) return false;
         bridge->waiting=WAIT_INSTALL;
         return app_installer_start_uninstall(app->valuestring,(storage_volume_t)target,&bridge->install_ticket);
     }
@@ -417,8 +435,10 @@ static bool apply(const char *id, const cJSON *value, char *extra, size_t capaci
         return (!strcmp(id,"bt_connect")?btpan_connect(address):!strcmp(id,"bt_disconnect")?btpan_disconnect(address):btpan_unpair(address))==RT_EOK;
     }
     static const struct { const char *id; ui_setting_id_t key; } generic_keys[]={
-        {"scale",UI_SETTING_UI_SCALE},{"refresh",UI_SETTING_FULL_REFRESH},{"lock_timeout",UI_SETTING_TIMEOUT},
-        {"sleep_timeout",UI_SETTING_SYSTEM_SLEEP},{"bluetooth",UI_SETTING_BLUETOOTH},{"touch",UI_SETTING_TOUCH}};
+        {"scale",UI_SETTING_UI_SCALE},{"refresh",UI_SETTING_FULL_REFRESH},
+        {"side_key_up",UI_SETTING_SIDE_KEY_UP},{"side_key_down",UI_SETTING_SIDE_KEY_DOWN},
+        {"lock_timeout",UI_SETTING_TIMEOUT},{"sleep_timeout",UI_SETTING_SYSTEM_SLEEP},
+        {"bluetooth",UI_SETTING_BLUETOOTH},{"touch",UI_SETTING_TOUCH}};
     for (unsigned i=0;i<sizeof(generic_keys)/sizeof(*generic_keys);++i)
         if (!strcmp(id,generic_keys[i].id)) return numeric && n>=0 && ui_settings_set(generic_keys[i].key,(unsigned)n);
     if (!strcmp(id,"frontlight")) return numeric && n>=0 && n<=100 && frontlight_commit((uint8_t)n);
@@ -459,7 +479,7 @@ static bool apply(const char *id, const cJSON *value, char *extra, size_t capaci
         if (system_reset_prepare(kind,&bridge->reset_target)!=RT_EOK) return false;
         bridge->reset_prepared=true; bridge->reset_token=++serial; bridge->reset_expiry=rt_tick_get()+rt_tick_from_millisecond(60000);
         snprintf(extra,capacity,",\"confirmation\":%u,\"message\":\"%s\"",bridge->reset_token,
-            kind==SYSTEM_RESET_FACTORY?"将清除系统设置、全部已安装应用及应用数据，包括当前 TF 卡中的应用数据。":kind==SYSTEM_RESET_CARD?"将删除当前 TF 卡中的全部文件。":"将清除已保存的 WLAN 和蓝牙连接。当前连接将断开。");
+            kind==SYSTEM_RESET_FACTORY?"将清除全部用户数据、系统设置、第三方应用及所有系统应用数据（含当前 TF 卡中的受管应用与数据），并恢复至初始设置。":kind==SYSTEM_RESET_CARD?"将删除当前 TF 卡中的全部文件。":"将清除已保存的 WLAN 和蓝牙连接。当前连接将断开。");
         return true;
     }
     if (!strcmp(id,"reset_confirm"))

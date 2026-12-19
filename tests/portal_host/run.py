@@ -78,6 +78,81 @@ def main():
         subprocess.run(cmd, cwd=build, env=env, check=True, timeout=60)
         subprocess.run([str(exe)], cwd=build, env=env, check=True, timeout=15)
 
+        # Second binary: portal_service_config.c under strict 64 KiB live_credit.
+        (build / "rtthread.h").write_text(
+            "#pragma once\n"
+            "#include <stdbool.h>\n"
+            "#include <stdint.h>\n"
+            "#include <stddef.h>\n"
+            "#define RT_EOK 0\n"
+            "#define RT_EINVAL 10\n"
+            "#define RT_IPC_FLAG_PRIO 1\n"
+            "#define RT_WAITING_FOREVER (-1)\n"
+            "#define RT_NULL NULL\n"
+            "typedef int rt_err_t;\n"
+            "typedef int rt_base_t;\n"
+            "typedef uint32_t rt_uint32_t;\n"
+            "typedef uint8_t rt_uint8_t;\n"
+            "typedef int *rt_thread_t;\n"
+            "struct rt_mutex { bool held; };\n"
+            "typedef struct rt_mutex *rt_mutex_t;\n"
+            "rt_thread_t rt_thread_self(void);\n"
+            "rt_err_t rt_mutex_init(rt_mutex_t m, const char *name, uint8_t flag);\n"
+            "rt_err_t rt_mutex_take(rt_mutex_t m, int32_t timeout);\n"
+            "rt_err_t rt_mutex_release(rt_mutex_t m);\n"
+            "rt_err_t rt_thread_mdelay(int32_t ms);\n",
+            encoding="utf-8",
+        )
+        (build / "rthw.h").write_text(
+            "#pragma once\n"
+            "#include \"rtthread.h\"\n"
+            "rt_base_t rt_hw_interrupt_disable(void);\n"
+            "void rt_hw_interrupt_enable(rt_base_t level);\n",
+            encoding="utf-8",
+        )
+        (build / "epd_resource_runtime.h").write_text(
+            "#pragma once\n"
+            "#include <stddef.h>\n"
+            "#include <stdint.h>\n"
+            "typedef enum { EPD_MEMORY_REGION_HCPU_PSRAM = 0, EPD_MEMORY_REGION_SRAM = 1 } epd_memory_region_t;\n"
+            "#define EPD_RESOURCE_OK 0\n"
+            "#define EPD_RESOURCE_NO_CAPACITY (-2)\n"
+            "size_t epd_app_allocation_peak(size_t payload);\n"
+            "int epd_resource_context_reserve(epd_memory_region_t region, size_t physical_bytes);\n",
+            encoding="utf-8",
+        )
+        svc_exe = build / ("portal_svc_host.exe" if os.name == "nt" else "portal_svc_host")
+        svc_includes = [
+            build,
+            ROOT / "src",
+            ROOT / "src/platform",
+            ROOT / "src/services/portal",
+            ROOT / "src/services/ai",
+            ROOT / "src/services/speech",
+        ]
+        svc_sources = [
+            HERE / "service_config_test.c",
+            ROOT / "src/services/portal/portal_service_config.c",
+            ROOT / "src/services/portal/portal_protocol.c",
+            ROOT / "src/services/ai/ai_json.c",
+            ROOT / "src/services/ai/private/ai_cjson.c",
+        ]
+        if Path(cc).stem.lower() == "cl":
+            svc_cmd = [
+                cc, "/nologo", "/std:c11", "/utf-8", "/W3", "/Od", "/RTC1",
+                "/D_CRT_SECURE_NO_WARNINGS",
+                *(f"/I{p}" for p in svc_includes), *map(str, svc_sources), f"/Fe:{svc_exe}",
+            ]
+        else:
+            svc_cmd = [
+                cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                *(f"-I{p}" for p in svc_includes), *map(str, svc_sources), "-lm", "-o", str(svc_exe),
+            ]
+        subprocess.run(svc_cmd, cwd=build, env=env, check=True, timeout=60)
+        subprocess.run([str(svc_exe)], cwd=build, env=env, check=True, timeout=15)
+
 
 if __name__ == "__main__":
     main()

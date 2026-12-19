@@ -276,10 +276,16 @@ bool portal_package_start(const char *path, storage_volume_t volume, uint32_t *t
         app_package_status_t status = app_sap_metadata(path, &entry);
         if (status != APP_PACKAGE_OK)
         {
-            reason = status == APP_PACKAGE_WRONG_TARGET ? "wrong_target" :
-                     status == APP_PACKAGE_INCOMPATIBLE ? "incompatible_abi" :
-                     status == APP_PACKAGE_INTEGRITY_ERROR ? "verify_failed" : "bad_package";
-            error = app_package_error(status);
+            app_job_message_t msg =
+                status == APP_PACKAGE_WRONG_TARGET ? APP_JOB_MESSAGE_WRONG_TARGET :
+                status == APP_PACKAGE_INCOMPATIBLE ? APP_JOB_MESSAGE_INCOMPATIBLE :
+                status == APP_PACKAGE_MISSING_IMPORT ? APP_JOB_MESSAGE_MISSING_IMPORT :
+                status == APP_PACKAGE_INTEGRITY_ERROR ? APP_JOB_MESSAGE_VERIFY_FAILED :
+                status == APP_PACKAGE_NO_MEMORY ? APP_JOB_MESSAGE_NO_MEMORY :
+                (status == APP_PACKAGE_MISSING || status == APP_PACKAGE_IO_ERROR) ? APP_JOB_MESSAGE_READ_FAILED :
+                APP_JOB_MESSAGE_BAD_PACKAGE;
+            reason = app_installer_reason_code(msg);
+            error = app_installer_message(msg);
         }
         else
         {

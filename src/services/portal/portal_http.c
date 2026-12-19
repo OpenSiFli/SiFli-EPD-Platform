@@ -13,6 +13,7 @@
 #include "epd_activity_work.h"
 #include "storage_file.h"
 #include "system_reset_guard.h"
+#include "oobe_store.h"
 #include "system_info.h"
 #include "device_identity.h"
 #include "boards/battery/battery.h"
@@ -23,6 +24,7 @@
 #include "platform/app_installer.h"
 #include "platform/epd_pkg_service.h"
 #include "platform/app_memory_usage.h"
+#include "platform/epd_locale.h"
 #include "apps/ui_home_model.h"
 #include <dfs_posix.h>
 #include <cJSON.h>
@@ -252,7 +254,9 @@ static void auth_status(connection_t *c)
     portal_json_raw(&json,state.configured?"{\"configured\":true":"{\"configured\":false");
     portal_json_raw(&json,state.setup_open?",\"setup_open\":true":",\"setup_open\":false");
     portal_json_raw(&json,logged_in?",\"authenticated\":true,\"username\":":",\"authenticated\":false,\"username\":");
-    portal_json_string(&json,logged_in?session.username:""); portal_json_raw(&json,"}");
+    portal_json_string(&json,logged_in?session.username:"");
+    portal_json_raw(&json,",\"locale\":"); portal_json_string(&json,epd_locale_get());
+    portal_json_raw(&json,"}");
     reply(c,200,c->response,NULL); memset(&session,0,sizeof(session));
 }
 static void login(connection_t *c,bool setup)
@@ -312,6 +316,7 @@ static void info(connection_t *c)
     battery_snapshot_t battery; battery_get_snapshot(&battery);
     portal_json_t j; portal_json_init(&j,c->response,sizeof(c->response));
     portal_json_raw(&j,"{"); string_field(&j,"name",name); portal_json_raw(&j,","); string_field(&j,"model",data.model);
+    portal_json_raw(&j,","); string_field(&j,"locale",epd_locale_get());
     portal_json_raw(&j,","); string_field(&j,"target",system_info_target());
     portal_json_raw(&j,","); string_field(&j,"build_id",system_info_build_id());
     portal_json_raw(&j,",\"abi\":2,\"boot_session\":\"");
@@ -562,6 +567,7 @@ static void app_entry_json(portal_json_t *j, const epd_app_entry_t *entry, stora
     portal_json_raw(j, ","); string_field(j, "build_id", entry->build_id);
     portal_json_raw(j, entry->background ? ",\"background\":true" : ",\"background\":false");
     portal_json_raw(j, entry->has_settings ? ",\"settings\":true" : ",\"settings\":false");
+    portal_json_raw(j, app_catalog_is_system_app(entry->id) ? ",\"system\":true" : ",\"system\":false");
     portal_json_raw(j, entry->lockscreen ? ",\"lockscreen\":true}" : ",\"lockscreen\":false}");
 }
 static void apps_list(connection_t *c)
@@ -854,13 +860,13 @@ static void font_action(connection_t *c,bool remove)
     uint32_t ticket=0; rt_err_t error=remove?reading_font_delete(id,&ticket):reading_font_select(id,&ticket);
     if (error!=RT_EOK) font_failure(c,error); else font_accepted(c,ticket);
 }
-static void service_config_read(connection_t *c, bool speech)
+static void service_config_read(connection_t *c, portal_service_kind_t kind)
 {
     char *text = NULL;
-    int status = portal_service_config_read(speech, &text);
+    int status = portal_service_config_read(kind, &text);
     reply(c, status, text, NULL); epd_app_free(text);
 }
-static void service_config_submit(connection_t *c, bool speech)
+static void service_config_submit(connection_t *c, portal_service_kind_t kind)
 {
     char result[384] = "{}";
     int status = 400;
@@ -877,7 +883,7 @@ static void service_config_submit(connection_t *c, bool speech)
     }
     c->response[n] = 0;
     if (cancelled(c) || !system_reset_write_allowed()) { status = 503; goto done; }
-    status = portal_service_config_submit(speech,c->response,n,result,sizeof(result));
+    status = portal_service_config_submit(kind,c->response,n,result,sizeof(result));
 done:
     /* Body bytes may also have arrived with the HTTP header. */
     portal_service_config_wipe(c->response,sizeof(c->response));
@@ -885,11 +891,11 @@ done:
     portal_service_config_wipe(c->header,sizeof(c->header));
     reply(c,status,result,NULL);
 }
-static void service_config_poll(connection_t *c, bool speech)
+static void service_config_poll(connection_t *c, portal_service_kind_t kind)
 {
     unsigned ticket;
     if (!unsigned_query(c,"ticket",1,UINT32_MAX,&ticket)) { failure(c,400); return; }
-    int status = portal_service_config_poll(speech,ticket,c->response,sizeof(c->response));
+    int status = portal_service_config_poll(kind,ticket,c->response,sizeof(c->response));
     reply(c,status,c->response,NULL);
 }
 extern void home_layout_invalidate(void);
@@ -925,6 +931,7 @@ static void layout_backup(connection_t *c)
 
 static void layout_restore(connection_t *c)
 {
+    if (oobe_blocks_apps()) { failure(c, 409); return; }
     const size_t expected = sizeof(layout_record_hdr_t) + sizeof(ui_home_layout_t);
     if (!c->request.has_length || c->request.length < sizeof(layout_record_hdr_t) ||
         c->request.length > IO_SIZE || c->request.length > 16384u)
@@ -1037,12 +1044,14 @@ static void handle(connection_t *c)
         reply(c,200,"{\"authenticated\":false}","Set-Cookie: epd_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n"); return;
     }
     c->auth_checked=true;
-    if (get && ROUTE("/api/ai/config")) { service_config_read(c,false); return; }
-    if (post && ROUTE("/api/ai/config")) { service_config_submit(c,false); return; }
-    if (get && ROUTE("/api/ai/config/job")) { service_config_poll(c,false); return; }
-    if (get && ROUTE("/api/speech/config")) { service_config_read(c,true); return; }
-    if (post && ROUTE("/api/speech/config")) { service_config_submit(c,true); return; }
-    if (get && ROUTE("/api/speech/config/job")) { service_config_poll(c,true); return; }
+    if (get && ROUTE("/api/ai/config")) { service_config_read(c,PORTAL_SERVICE_AI); return; }
+    if (post && ROUTE("/api/ai/config")) { service_config_submit(c,PORTAL_SERVICE_AI); return; }
+    if (get && ROUTE("/api/ai/config/job")) { service_config_poll(c,PORTAL_SERVICE_AI); return; }
+    if (get && ROUTE("/api/speech/config")) { service_config_read(c,PORTAL_SERVICE_SPEECH); return; }
+    if (post && ROUTE("/api/speech/config")) { service_config_submit(c,PORTAL_SERVICE_SPEECH); return; }
+    if (get && ROUTE("/api/speech/config/job")) { service_config_poll(c,PORTAL_SERVICE_SPEECH); return; }
+    if (get && ROUTE("/api/weather/config")) { service_config_read(c,PORTAL_SERVICE_WEATHER); return; }
+    if (post && ROUTE("/api/weather/config")) { service_config_submit(c,PORTAL_SERVICE_WEATHER); return; }
     if (get && ROUTE("/api/fonts/status")) { font_snapshot(c,false); return; }
     if (get && ROUTE("/api/fonts/catalog")) { font_snapshot(c,true); return; }
     if (put && ROUTE("/api/font")) { font_upload(c); return; }

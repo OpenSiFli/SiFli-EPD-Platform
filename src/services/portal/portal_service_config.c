@@ -2,13 +2,69 @@
 #include "portal_service_config.h"
 #include "portal_protocol.h"
 #include "epd_memory.h"
+#include "epd_resource_runtime.h"
 #include "ai_settings.h"
 #include "ai_json.h"
 #include "speech_settings.h"
+#include "services/weather_config.h"
 #include "services/cloud/epd_eval.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+static size_t ai_alloc_peak(size_t size)
+{
+    /* ai_alloc() prefixes sizeof(ai_allocation_t) (16 B) before payload. */
+    size_t payload = size > SIZE_MAX - 32u ? SIZE_MAX : size + 32u;
+    return epd_app_allocation_peak(payload);
+}
+
+static size_t add_peak(size_t a, size_t b)
+{
+    return a == SIZE_MAX || b == SIZE_MAX || a > SIZE_MAX - b ? SIZE_MAX : a + b;
+}
+
+static bool reserve_psram(size_t bytes)
+{
+    if (bytes == SIZE_MAX) return false;
+    return epd_resource_context_reserve(EPD_MEMORY_REGION_HCPU_PSRAM, bytes) == EPD_RESOURCE_OK;
+}
+
+static epd_ai_error_t ai_snapshot_retry(ai_settings_snapshot_t *out)
+{
+    epd_ai_error_t err = EPD_AI_BUSY;
+    for (unsigned attempt = 0; attempt < 20u; ++attempt)
+    {
+        err = ai_settings_snapshot(out);
+        if (err != EPD_AI_BUSY) break;
+        rt_thread_mdelay(5);
+    }
+    return err;
+}
+
+static epd_ai_error_t ai_profile_get_retry(const char *id, ai_profile_t *out, bool *has_secret)
+{
+    epd_ai_error_t err = EPD_AI_BUSY;
+    for (unsigned attempt = 0; attempt < 20u; ++attempt)
+    {
+        err = ai_settings_profile_get(id, out, has_secret);
+        if (err != EPD_AI_BUSY) break;
+        rt_thread_mdelay(5);
+    }
+    return err;
+}
+
+static epd_speech_error_t speech_snapshot_retry(speech_settings_snapshot_t *out)
+{
+    epd_speech_error_t err = EPD_SPEECH_BUSY;
+    for (unsigned attempt = 0; attempt < 20u; ++attempt)
+    {
+        err = speech_settings_snapshot(out);
+        if (err != EPD_SPEECH_BUSY) break;
+        rt_thread_mdelay(5);
+    }
+    return err;
+}
 
 void portal_service_config_wipe(void *data, size_t length)
 {
@@ -66,16 +122,33 @@ static void ai_profile_json(portal_json_t *j, const ai_profile_t *p, bool has_se
 }
 static int ai_read(char **output)
 {
-    /* Includes worst-case JSON escaping for every bounded profile and grant. */
-    const size_t capacity = 192u * 1024u;
-    ai_settings_snapshot_t *s = ai_alloc(sizeof(*s));
-    ai_profile_t *p = ai_alloc(sizeof(*p));
-    char *text = epd_app_alloc(capacity, EPD_APP_PSRAM);
     int status = 503;
-    if (!s || !p || !text) goto done;
-    if (ai_settings_snapshot(s) != EPD_AI_OK || s->stopping) goto done;
+    ai_settings_snapshot_t *s = NULL;
+    ai_profile_t *p = NULL;
+    char *text = NULL;
+    size_t snap_peak = add_peak(ai_alloc_peak(sizeof(*s)), ai_alloc_peak(sizeof(ai_config_t)));
+    if (!reserve_psram(snap_peak)) goto done;
+    s = ai_alloc(sizeof(*s));
+    if (!s) goto done;
+    if (ai_snapshot_retry(s) != EPD_AI_OK || s->stopping) goto done;
     uint32_t generation = s->generation;
     bool initialized = s->initialized;
+    size_t profile_count = s->profile_count;
+    size_t grant_count = s->grant_count;
+    /* Tight worst-case JSON bound (incl. 6x string escaping per profile/grant). */
+    size_t capacity = 4096u + profile_count * 20480u + grant_count * 512u;
+    if (capacity > 192u * 1024u) capacity = 192u * 1024u;
+    size_t render_peak = add_peak(epd_app_allocation_peak(capacity),
+                                  add_peak(profile_count ? ai_alloc_peak(sizeof(*p)) : 0u,
+                                           ai_alloc_peak(sizeof(ai_config_t))));
+    if (!reserve_psram(render_peak)) goto done;
+    if (profile_count)
+    {
+        p = ai_alloc(sizeof(*p));
+        if (!p) goto done;
+    }
+    text = epd_app_alloc(capacity, EPD_APP_PSRAM);
+    if (!text) goto done;
     portal_json_t j; portal_json_init(&j, text, capacity);
     bool managed = epd_eval_is_active();
     portal_json_raw(&j, "{"); bool_field(&j, "initialized", initialized);
@@ -83,15 +156,15 @@ static int ai_read(char **output)
     portal_json_raw(&j, ","); bool_field(&j, "managed", managed);
     portal_json_raw(&j, ","); string_field(&j, "default_id", s->default_id);
     portal_json_raw(&j, ",\"profiles\":[");
-    for (size_t i = 0; i < s->profile_count; ++i)
+    for (size_t i = 0; i < profile_count; ++i)
     {
         bool has_secret = false;
-        if (ai_settings_profile_get(s->profiles[i].id, p, &has_secret) != EPD_AI_OK) goto done;
+        if (ai_profile_get_retry(s->profiles[i].id, p, &has_secret) != EPD_AI_OK) goto done;
         if (i) portal_json_raw(&j, ",");
         ai_profile_json(&j, p, has_secret);
     }
     portal_json_raw(&j, "],\"grants\":[");
-    for (size_t i = 0; i < s->grant_count; ++i)
+    for (size_t i = 0; i < grant_count; ++i)
     {
         portal_json_raw(&j, i ? ",{" : "{"); string_field(&j, "app", s->grants[i].app);
         portal_json_raw(&j, ","); string_field(&j, "profile", s->grants[i].profile);
@@ -100,7 +173,7 @@ static int ai_read(char **output)
     portal_json_raw(&j, "]}");
     if (j.failed) goto done;
     /* Profiles are copied separately; retry rather than mix two revisions. */
-    if (ai_settings_snapshot(s) != EPD_AI_OK || s->generation != generation ||
+    if (ai_snapshot_retry(s) != EPD_AI_OK || s->generation != generation ||
         s->initialized != initialized || s->stopping) goto done;
     *output = text; text = NULL; status = 200;
 done:
@@ -110,8 +183,9 @@ done:
 static int speech_read(char **output)
 {
     speech_settings_snapshot_t s;
-    if (speech_settings_snapshot(&s) != EPD_SPEECH_OK || s.stopping) return 503;
+    if (speech_snapshot_retry(&s) != EPD_SPEECH_OK || s.stopping) return 503;
     const size_t capacity = 8192;
+    if (!reserve_psram(epd_app_allocation_peak(capacity))) return 503;
     char *text = epd_app_alloc(capacity, EPD_APP_PSRAM);
     if (!text) return 503;
     portal_json_t j; portal_json_init(&j, text, capacity);
@@ -144,6 +218,7 @@ static int speech_read(char **output)
         {
             portal_json_raw(&j, i ? ",{" : "{"); string_field(&j, "id", voices[i].id);
             portal_json_raw(&j, ","); string_field(&j, "name", voices[i].name_zh);
+            portal_json_raw(&j, ","); string_field(&j, "name_en", voices[i].name_en ? voices[i].name_en : voices[i].name_zh);
             portal_json_raw(&j, "}");
         }
         portal_json_raw(&j, "]}");
@@ -152,11 +227,38 @@ static int speech_read(char **output)
     if (j.failed) { epd_app_free(text); return 503; }
     *output = text; return 200;
 }
-int portal_service_config_read(bool speech, char **output)
+static int weather_read(char **output)
+{
+    weather_config_snapshot_t s;
+    weather_config_snapshot(&s);
+    const size_t capacity = 1024;
+    if (!reserve_psram(epd_app_allocation_peak(capacity))) return 503;
+    char *text = epd_app_alloc(capacity, EPD_APP_PSRAM);
+    if (!text) return 503;
+    portal_json_t j;
+    portal_json_init(&j, text, capacity);
+    portal_json_raw(&j, "{"); bool_field(&j, "initialized", s.initialized);
+    portal_json_raw(&j, ","); bool_field(&j, "busy", false);
+    portal_json_raw(&j, ","); bool_field(&j, "managed", s.managed);
+    portal_json_raw(&j, ","); bool_field(&j, "configured", s.configured);
+    portal_json_raw(&j, ","); string_field(&j, "api_host", s.api_host);
+    portal_json_raw(&j, ","); bool_field(&j, "has_key", s.has_key);
+    portal_json_raw(&j, "}");
+    if (j.failed) { epd_app_free(text); return 503; }
+    *output = text;
+    return 200;
+}
+int portal_service_config_read(portal_service_kind_t kind, char **output)
 {
     if (!output) return 400;
     *output = NULL;
-    return speech ? speech_read(output) : ai_read(output);
+    switch (kind)
+    {
+    case PORTAL_SERVICE_AI: return ai_read(output);
+    case PORTAL_SERVICE_SPEECH: return speech_read(output);
+    case PORTAL_SERVICE_WEATHER: return weather_read(output);
+    default: return 404;
+    }
 }
 
 static const ai_cjson *field(const ai_cjson *object, const char *name)
@@ -209,7 +311,7 @@ static bool parse_profile(const ai_cjson *root, ai_settings_job_t *job)
     const ai_cjson *models = field(v, "models"), *headers = field(v, "headers");
     if (!ai_cjson_IsArray(models) || !ai_cjson_IsArray(headers)) return false;
     int count = ai_cjson_GetArraySize(models);
-    if (count < 1 || count > EPD_AI_MAX_MODELS) return false;
+    if (count < 1 || count > (int)EPD_AI_MAX_MODELS) return false;
     p->public.model_count = (uint8_t)count;
     for (int i = 0; i < count; ++i)
     {
@@ -221,7 +323,7 @@ static bool parse_profile(const ai_cjson *root, ai_settings_job_t *job)
         out->token_field = (epd_ai_token_field_t)number;
     }
     count = ai_cjson_GetArraySize(headers);
-    if (count > AI_EXTRA_HEADERS) return false;
+    if (count < 0 || count > (int)AI_EXTRA_HEADERS) return false;
     p->header_count = (uint8_t)count;
     for (int i = 0; i < count; ++i)
     {
@@ -443,15 +545,115 @@ static int handle_eval_submit(bool speech, const ai_cjson *root, char *output, s
     return managed_forbidden(output, capacity);
 }
 
-int portal_service_config_submit(bool speech, const char *text, size_t length, char *output, size_t capacity)
+static int weather_json_error(int status, const char *code, const char *message,
+                              char *output, size_t capacity)
 {
+    portal_json_t j;
+    portal_json_init(&j, output, capacity);
+    portal_json_raw(&j, "{"); string_field(&j, "error", code);
+    portal_json_raw(&j, ","); string_field(&j, "message", message);
+    portal_json_raw(&j, "}");
+    if (j.failed) { if (capacity) *output = 0; return 500; }
+    return status;
+}
+
+static int weather_submit(const char *text, size_t length, char *output, size_t capacity)
+{
+    static const char invalid_msg[] = "请填写有效的和风天气 API Host 与 API Key。";
+    static const char save_msg[] = "天气配置保存失败，请重试。";
+    if (!text || !length || length > PORTAL_SERVICE_CONFIG_MAX_BYTES)
+        return weather_json_error(400, "invalid", invalid_msg, output, capacity);
+    if (!reserve_psram(add_peak(epd_app_allocation_peak(length), 16384u)))
+        return weather_json_error(503, "save_failed", save_msg, output, capacity);
+    if (!ai_json_begin())
+        return weather_json_error(503, "save_failed", save_msg, output, capacity);
+
+    epd_ai_error_t parse_error = EPD_AI_OK;
+    ai_cjson *root = ai_json_parse(text, length, &parse_error);
+    enum { WX_OP_NONE = 0, WX_OP_SAVE, WX_OP_REMOVE } op = WX_OP_NONE;
+    bool valid = false;
+    char api_host[WEATHER_CONFIG_HOST_MAX + 16u] = {0};
+    char api_key[WEATHER_CONFIG_KEY_MAX] = {0};
+    bool keep_key = false;
+
+    if (ai_cjson_IsObject(root))
+    {
+        char operation[16] = {0};
+        if (read_string(root, "operation", operation, sizeof(operation), true))
+        {
+            if (!strcmp(operation, "save"))
+            {
+                op = WX_OP_SAVE;
+                valid = read_string(root, "api_host", api_host, sizeof(api_host), true) &&
+                        read_string(root, "api_key", api_key, sizeof(api_key), false);
+                if (valid)
+                {
+                    const ai_cjson *kk = field(root, "keep_key");
+                    if (kk)
+                    {
+                        if (!ai_cjson_IsBool(kk)) valid = false;
+                        else keep_key = ai_cjson_IsTrue(kk);
+                    }
+                    if (keep_key && api_key[0] != '\0') valid = false;
+                }
+            }
+            else if (!strcmp(operation, "remove"))
+            {
+                op = WX_OP_REMOVE;
+                valid = true;
+            }
+        }
+    }
+    wipe_json(root);
+    ai_cjson_Delete(root);
+    ai_json_end();
+
+    int status;
+    if (parse_error == EPD_AI_NO_MEMORY)
+        status = weather_json_error(503, "save_failed", save_msg, output, capacity);
+    else if (op == WX_OP_NONE)
+        status = weather_json_error(400, "invalid", invalid_msg, output, capacity);
+    else if (epd_eval_is_weather_managed())
+        status = managed_forbidden(output, capacity);
+    else if (!valid)
+        status = weather_json_error(400, "invalid", invalid_msg, output, capacity);
+    else
+    {
+        rt_err_t err = (op == WX_OP_SAVE)
+                           ? weather_config_save(api_host, api_key, keep_key)
+                           : weather_config_remove();
+        if (err == RT_EOK)
+        {
+            int n = snprintf(output, capacity, "{\"state\":\"done\"}");
+            status = n >= 0 && (size_t)n < capacity ? 200 : 500;
+        }
+        else if (err == WEATHER_CONFIG_ERR_MANAGED)
+            status = managed_forbidden(output, capacity);
+        else if (err == -RT_EINVAL)
+            status = weather_json_error(400, "invalid", invalid_msg, output, capacity);
+        else
+            status = weather_json_error(503, "save_failed", save_msg, output, capacity);
+    }
+    portal_service_config_wipe(api_key, sizeof(api_key));
+    portal_service_config_wipe(api_host, sizeof(api_host));
+    return status;
+}
+
+int portal_service_config_submit(portal_service_kind_t kind, const char *text, size_t length, char *output, size_t capacity)
+{
+    if (kind == PORTAL_SERVICE_WEATHER)
+        return weather_submit(text, length, output, capacity);
+    if (kind != PORTAL_SERVICE_AI && kind != PORTAL_SERVICE_SPEECH)
+        return 404;
+    bool speech = (kind == PORTAL_SERVICE_SPEECH);
     int invalid = speech ? EPD_SPEECH_INVALID : EPD_AI_INVALID;
     int unavailable = speech ? EPD_SPEECH_NO_MEMORY : EPD_AI_NO_MEMORY;
     if (!text || !length || length > PORTAL_SERVICE_CONFIG_MAX_BYTES)
         return error_response(speech,invalid,false,output,capacity);
     if (epd_eval_is_active())
     {
-        if (!ai_json_begin()) return error_response(speech, unavailable, false, output, capacity);
+        if (!reserve_psram(add_peak(epd_app_allocation_peak(length), 16384u)) || !ai_json_begin())
+            return error_response(speech, unavailable, false, output, capacity);
         epd_ai_error_t parse_error = EPD_AI_OK;
         ai_cjson *root = ai_json_parse(text, length, &parse_error);
         int status = ai_cjson_IsObject(root)
@@ -464,6 +666,10 @@ int portal_service_config_submit(bool speech, const char *text, size_t length, c
         return status;
     }
     size_t bytes = speech ? sizeof(speech_settings_job_t) : sizeof(ai_settings_job_t);
+    size_t parse_peak = add_peak(ai_alloc_peak(bytes),
+                                 add_peak(epd_app_allocation_peak(length),
+                                          length > 2048u ? 64u * 1024u : 32u * 1024u));
+    if (!reserve_psram(parse_peak)) return error_response(speech,unavailable,false,output,capacity);
     void *job = ai_calloc(1,bytes);
     if (!job) return error_response(speech,unavailable,false,output,capacity);
     int error; bool valid = false;
@@ -480,8 +686,11 @@ int portal_service_config_submit(bool speech, const char *text, size_t length, c
     int n = snprintf(output,capacity,"{\"ticket\":%lu}",(unsigned long)ticket);
     return n >= 0 && (size_t)n < capacity ? 202 : 500;
 }
-int portal_service_config_poll(bool speech, uint32_t ticket, char *output, size_t capacity)
+int portal_service_config_poll(portal_service_kind_t kind, uint32_t ticket, char *output, size_t capacity)
 {
+    if (kind != PORTAL_SERVICE_AI && kind != PORTAL_SERVICE_SPEECH)
+        return 404;
+    bool speech = (kind == PORTAL_SERVICE_SPEECH);
     int error;
     if (speech)
     {

@@ -446,6 +446,8 @@
       "covers": [
         "src/services/portal/portal_protocol.c",
         "src/services/portal/portal_files.c",
+        "src/services/portal/portal_service_config.c",
+        "src/services/portal/portal_settings.c",
         "tests/portal_host/"
       ]
     },
@@ -651,6 +653,8 @@
       "covers": [
         "src/services/portal/portal_protocol.c",
         "src/services/portal/portal_files.c",
+        "src/services/portal/portal_service_config.c",
+        "src/services/portal/portal_settings.c",
         "tests/portal_host/"
       ]
     },
