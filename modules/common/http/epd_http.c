@@ -111,28 +111,191 @@ void epd_http_response_clear(epd_http_response_t *response)
 
 bool epd_http_perform(const epd_http_request_t *request, epd_http_response_t *response)
 {
+    return epd_http_session_perform(NULL, request, response);
+}
+
+#define SESSION_IDLE_MS 15000u
+
+struct epd_http_session
+{
+    MbedTLSSession *tls;
+    epd_activity_work_t *memory_work;
+    char host[128];
+    unsigned network_generation;
+    network_source_t route_source;
+    uint32_t route_address;
+    rt_tick_t last_used;
+};
+
+static void session_close_tls(epd_http_session_t *session)
+{
+    if (!session || !session->tls) return;
+    if (session->memory_work)
+    {
+        epd_activity_guard_t guard;
+        if (epd_activity_work_enter(session->memory_work, &guard))
+        {
+            mbedtls_client_close(session->tls);
+            epd_activity_work_leave(&guard);
+        }
+        else
+        {
+            mbedtls_client_close(session->tls);
+        }
+    }
+    else
+    {
+        mbedtls_client_close(session->tls);
+    }
+    session->tls = NULL;
+    session->host[0] = '\0';
+}
+
+epd_http_session_t *epd_http_session_create(void)
+{
+    epd_http_session_t *session = epd_app_alloc(sizeof(*session), EPD_APP_PSRAM);
+    if (session) memset(session, 0, sizeof(*session));
+    return session;
+}
+
+void epd_http_session_destroy(epd_http_session_t *session)
+{
+    if (!session) return;
+    session_close_tls(session);
+    if (session->memory_work)
+    {
+        epd_activity_work_close(session->memory_work);
+        session->memory_work = NULL;
+    }
+    epd_app_free(session);
+}
+
+bool epd_http_session_perform(epd_http_session_t *session,
+                              const epd_http_request_t *request,
+                              epd_http_response_t *response)
+{
     http_reader_t reader = {0};
     char *body = NULL;
     size_t used = 0;
-    bool gzip = false, complete;
+    bool gzip = false, complete = false;
+    bool own_work = false;
+    epd_activity_work_t *work = NULL;
+#if defined(RT_USING_MEMHEAP_OWNER) && defined(RT_USING_THREAD_MEM_CONTEXT)
+    epd_memory_owner_t caller_owner = rt_thread_mem_context_get(RT_NULL);
+#endif
     if (!response) return false;
     memset(response, 0, sizeof(*response));
     reader.response = response;
     reader.request = request;
 #if defined(RT_USING_MEMHEAP_OWNER) && defined(RT_USING_THREAD_MEM_CONTEXT)
-    reader.callback_owner = rt_thread_mem_context_get(RT_NULL);
+    reader.callback_owner = caller_owner;
 #endif
     if (!request) return fail(&reader, "request-invalid", -RT_EINVAL);
     if (request->cancelled && request->cancelled(request->user))
         return fail(&reader, "cancelled", -RT_EINTR);
-    reader.memory_work = epd_activity_work_open(256u * 1024u, 4096u);
-    if (!reader.memory_work) return fail(&reader, "memory-admission", -RT_ENOMEM);
+
+    if (session)
+    {
+        if (!session->memory_work)
+            session->memory_work = epd_activity_work_open(256u * 1024u, 4096u);
+        work = session->memory_work;
+    }
+    else
+    {
+        work = epd_activity_work_open(256u * 1024u, 4096u);
+        own_work = true;
+    }
+    if (!work) return fail(&reader, "memory-admission", -RT_ENOMEM);
+
     epd_activity_guard_t memory_guard;
-    if (!epd_activity_work_enter(reader.memory_work, &memory_guard)) {
-        epd_activity_work_close(reader.memory_work);
+    if (!epd_activity_work_enter(work, &memory_guard))
+    {
+        if (own_work) epd_activity_work_close(work);
         return fail(&reader, "memory-stopped", -RT_ENOMEM);
     }
-    complete = epd_http_core_perform(&reader, &body, &used, &gzip);
+
+    for (unsigned attempt = 0; attempt < 2; ++attempt)
+    {
+        memset(&reader, 0, sizeof(reader));
+        memset(response, 0, sizeof(*response));
+        body = NULL;
+        used = 0;
+        gzip = false;
+        reader.response = response;
+        reader.request = request;
+        reader.memory_work = work;
+#if defined(RT_USING_MEMHEAP_OWNER) && defined(RT_USING_THREAD_MEM_CONTEXT)
+        reader.callback_owner = caller_owner;
+#endif
+        bool attempted_reuse = false;
+        if (session && request->host)
+        {
+            reader.keep_alive = true;
+            if (session->tls && attempt == 0)
+            {
+                network_snapshot_t net;
+                network_snapshot(&net);
+                rt_tick_t idle = rt_tick_get() - session->last_used;
+                bool same_host = !strcmp(session->host, request->host);
+                bool same_route = net.ready &&
+                                  net.generation == session->network_generation &&
+                                  net.source == session->route_source &&
+                                  net.address == session->route_address;
+                if (same_host && same_route &&
+                    idle < rt_tick_from_millisecond(SESSION_IDLE_MS))
+                {
+                    reader.tls = session->tls;
+                    session->tls = NULL;
+                    reader.reused_tls = true;
+                    attempted_reuse = true;
+                }
+                else
+                {
+                    mbedtls_client_close(session->tls);
+                    session->tls = NULL;
+                    session->host[0] = '\0';
+                }
+            }
+        }
+
+        complete = epd_http_core_perform(&reader, &body, &used, &gzip);
+        if (complete)
+        {
+            if (session && reader.tls && request->host && strlen(request->host) < sizeof(session->host))
+            {
+                session->tls = reader.tls;
+                reader.tls = NULL;
+                strcpy(session->host, request->host);
+                session->network_generation = reader.route.generation;
+                session->route_source = reader.route.source;
+                session->route_address = reader.route.address;
+                session->last_used = rt_tick_get();
+            }
+            else if (reader.tls)
+            {
+                mbedtls_client_close(reader.tls);
+                reader.tls = NULL;
+            }
+            break;
+        }
+
+        epd_app_free(body);
+        body = NULL;
+        used = 0;
+        if (reader.tls)
+        {
+            mbedtls_client_close(reader.tls);
+            reader.tls = NULL;
+        }
+        /* If a reused keep-alive connection was closed by the peer before
+         * sending any status line, retry transparently once on a fresh TLS
+         * handshake unless the caller cancelled. */
+        if (attempted_reuse && response->status == 0 &&
+            !(request->cancelled && request->cancelled(request->user)))
+            continue;
+        break;
+    }
+
     if (complete)
     {
         body[used] = '\0';
@@ -144,7 +307,7 @@ bool epd_http_perform(const epd_http_request_t *request, epd_http_response_t *re
     {
         epd_app_free(body);
         epd_activity_work_leave(&memory_guard);
-        epd_activity_work_close(reader.memory_work);
+        if (own_work) epd_activity_work_close(work);
         if (!response->detail) response->detail = -RT_ERROR;
         return false;
     }
@@ -153,6 +316,6 @@ bool epd_http_perform(const epd_http_request_t *request, epd_http_response_t *re
     response->stage = "complete";
     response->detail = 0;
     epd_activity_work_leave(&memory_guard);
-    epd_activity_work_close(reader.memory_work);
+    if (own_work) epd_activity_work_close(work);
     return true;
 }

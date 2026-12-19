@@ -635,7 +635,9 @@ static bool request_headers(http_reader_t *reader, char *buffer, size_t *used)
         snprintf(length, sizeof(length), ":%u", (unsigned)reader->port);
         if (!append_text(reader, buffer, used, length)) return false;
     }
-    if (!append_text(reader, buffer, used, "\r\nConnection: close\r\n")) return false;
+    if (!append_text(reader, buffer, used,
+                     reader->keep_alive ? "\r\nConnection: keep-alive\r\n" : "\r\nConnection: close\r\n"))
+        return false;
     if (reader->stream && !append_text(reader, buffer, used, "Accept-Encoding: identity\r\n")) return false;
     for (size_t i = 0; i < request->header_count; ++i)
     {
@@ -728,10 +730,30 @@ static int header_line(http_reader_t *reader, char *line, size_t *total)
     return n;
 }
 
+static bool token_list_has(const char *value, const char *needle)
+{
+    size_t needle_len = strlen(needle);
+    const char *p = value;
+    while (*p)
+    {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        const char *start = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t') ++p;
+        if ((size_t)(p - start) == needle_len)
+        {
+            size_t i = 0;
+            while (i < needle_len && lower((unsigned char)start[i]) == (unsigned)needle[i]) ++i;
+            if (i == needle_len) return true;
+        }
+    }
+    return false;
+}
+
 static bool receive_body(http_reader_t *reader, char *line, char **body, size_t *used, bool *gzip)
 {
     size_t total = 0, capacity = 0, length = 0;
     bool has_length = false, chunked = false, has_encoding = false;
+    bool http10 = false, conn_close = false, conn_keep = false;
     int status = 0;
     for (unsigned interim = 0;; ++interim)
     {
@@ -742,11 +764,14 @@ static bool receive_body(http_reader_t *reader, char *line, char **body, size_t 
             line[9] < '1' || line[9] > '5' || !digit((unsigned char)line[10]) ||
             !digit((unsigned char)line[11]) || (n > 12 && line[12] != ' '))
             return fail(reader, "status-read", -RT_EINVAL);
+        http10 = !strncmp(line, "HTTP/1.0 ", 9);
         status = (line[9] - '0') * 100 + (line[10] - '0') * 10 + line[11] - '0';
         reader->response->status = status;
         if (reader->stream_response) reader->stream_response->status = status;
         if (status == 101 || interim >= 8) return fail(reader, "http-status", -RT_EINVAL);
         has_length = chunked = has_encoding = *gzip = false;
+        conn_close = http10;
+        conn_keep = false;
         for (;;)
         {
             char *value;
@@ -779,12 +804,18 @@ static bool receive_body(http_reader_t *reader, char *line, char **body, size_t 
                 *gzip = equal(value, "gzip");
                 has_encoding = true;
             }
+            else if (equal(line, "connection"))
+            {
+                if (token_list_has(value, "close")) conn_close = true;
+                if (token_list_has(value, "keep-alive")) conn_keep = true;
+            }
             if (status >= 200 && !header_callback(reader, line, value)) return false;
         }
         if ((chunked && has_length) || ((status < 200 || status == 204) && (chunked || has_length)))
             return fail(reader, "headers-framing", -RT_EINVAL);
         if (status >= 200) break;
     }
+    if (conn_close || (http10 && !conn_keep)) reader->peer_close = true;
     reader->error_status = status >= 300;
     if (reader->stream && reader->error_status) reader->limit = EPD_HTTP_STREAM_ERROR_BODY_LIMIT;
     if (status == 204 || status == 304)
@@ -842,6 +873,7 @@ static bool receive_body(http_reader_t *reader, char *line, char **body, size_t 
     }
     else
     {
+        reader->peer_close = true;
         for (;;)
         {
             if (diagnostic_limit(reader, *used)) return true;
@@ -925,53 +957,57 @@ bool epd_http_core_perform(http_reader_t *reader, char **body, size_t *used, boo
 #endif
     reader->buffer = epd_app_alloc(IO_SLICE, EPD_APP_PSRAM);
     if (!reader->buffer) { fail(reader, "receive-alloc", -RT_ENOMEM); goto finish; }
-    reader->tls = epd_app_alloc(sizeof(*reader->tls), EPD_APP_PSRAM);
-    if (!reader->tls) { fail(reader, "tls-session-alloc", -RT_ENOMEM); goto finish; }
-    memset(reader->tls, 0, sizeof(*reader->tls));
-    reader->response->stage = "tls-init";
-#if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
-    connection_mark(&diag, 0, "tls-init");
-#endif
-    reader->response->detail = mbedtls_client_init(reader->tls, "epd-http", 8);
-#if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
-    diag.last_ret = reader->response->detail;
-#endif
-    if (reader->response->detail || expired(reader)) goto finish;
+    if (!reader->reused_tls || !reader->tls)
     {
-        size_t length = strlen(request->host) + 1;
-        reader->tls->host = epd_app_alloc(length, EPD_APP_PSRAM);
-        if (reader->tls->host) memcpy(reader->tls->host, request->host, length);
-    }
-    if (!reader->tls->host) { fail(reader, "tls-host-alloc", -RT_ENOMEM); goto finish; }
-    reader->response->stage = "tls-context";
+        reader->reused_tls = false;
+        reader->tls = epd_app_alloc(sizeof(*reader->tls), EPD_APP_PSRAM);
+        if (!reader->tls) { fail(reader, "tls-session-alloc", -RT_ENOMEM); goto finish; }
+        memset(reader->tls, 0, sizeof(*reader->tls));
+        reader->response->stage = "tls-init";
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
-    connection_mark(&diag, 1, "tls-context");
+        connection_mark(&diag, 0, "tls-init");
 #endif
-    reader->response->detail = mbedtls_client_context(reader->tls);
+        reader->response->detail = mbedtls_client_init(reader->tls, "epd-http", 8);
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
-    diag.last_ret = reader->response->detail;
+        diag.last_ret = reader->response->detail;
 #endif
-    if (reader->response->detail || expired(reader)) goto finish;
+        if (reader->response->detail || expired(reader)) goto finish;
+        {
+            size_t length = strlen(request->host) + 1;
+            reader->tls->host = epd_app_alloc(length, EPD_APP_PSRAM);
+            if (reader->tls->host) memcpy(reader->tls->host, request->host, length);
+        }
+        if (!reader->tls->host) { fail(reader, "tls-host-alloc", -RT_ENOMEM); goto finish; }
+        reader->response->stage = "tls-context";
+#if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
+        connection_mark(&diag, 1, "tls-context");
+#endif
+        reader->response->detail = mbedtls_client_context(reader->tls);
+#if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
+        diag.last_ret = reader->response->detail;
+#endif
+        if (reader->response->detail || expired(reader)) goto finish;
 #if defined(MBEDTLS_ECP_C) && defined(MBEDTLS_ECP_DP_CURVE25519_ENABLED) && defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
-    {
-        static const mbedtls_ecp_group_id fast_curves[] = {
-            MBEDTLS_ECP_DP_CURVE25519,
-            MBEDTLS_ECP_DP_SECP256R1,
+        {
+            static const mbedtls_ecp_group_id fast_curves[] = {
+                MBEDTLS_ECP_DP_CURVE25519,
+                MBEDTLS_ECP_DP_SECP256R1,
 #ifdef MBEDTLS_ECP_DP_SECP384R1_ENABLED
-            MBEDTLS_ECP_DP_SECP384R1,
+                MBEDTLS_ECP_DP_SECP384R1,
 #endif
-            MBEDTLS_ECP_DP_NONE,
-        };
+                MBEDTLS_ECP_DP_NONE,
+            };
 #if defined(BUILD_DLMODULE)
-        reader->tls->conf.curve_list = fast_curves;
+            reader->tls->conf.curve_list = fast_curves;
 #else
-        mbedtls_ssl_conf_curves(&reader->tls->conf, fast_curves);
+            mbedtls_ssl_conf_curves(&reader->tls->conf, fast_curves);
 #endif
+        }
+#endif
+        if (reader->tls->conf.authmode != MBEDTLS_SSL_VERIFY_REQUIRED)
+        { fail(reader, "tls-authmode", -RT_ERROR); goto finish; }
+        if (!tls_connect(reader CONNECTION_PASS)) goto finish;
     }
-#endif
-    if (reader->tls->conf.authmode != MBEDTLS_SSL_VERIFY_REQUIRED)
-    { fail(reader, "tls-authmode", -RT_ERROR); goto finish; }
-    if (!tls_connect(reader CONNECTION_PASS)) goto finish;
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
     connection_mark(&diag, 5, NULL);
 #endif
@@ -999,9 +1035,13 @@ finish:
     epd_app_free(reader->buffer);
     reader->buffer = NULL;
     /* SDK tls_free is rt_free; MEMHEAP_AS_HEAP finds the owning PSRAM heap.
-     * Release record buffers here before the legacy wrapper allocates gzip. */
-    if (reader->tls) mbedtls_client_close(reader->tls);
-    reader->tls = NULL;
+     * Release record buffers here unless caller requested keep-alive reuse. */
+    if (reader->tls && !(reader->keep_alive && complete && !reader->peer_close &&
+                         reader->http_complete && !expired(reader)))
+    {
+        mbedtls_client_close(reader->tls);
+        reader->tls = NULL;
+    }
 #if defined(EPD_WLAN_SERVICE_H)
     if (low_latency) wlan_service_low_latency_release();
 #endif

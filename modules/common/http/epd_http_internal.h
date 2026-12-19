@@ -32,6 +32,7 @@ typedef struct
     uint16_t port;
     unsigned char *buffer;
     bool valid_data, stopped, http_complete, error_status;
+    bool keep_alive, reused_tls, peer_close;
 } http_reader_t;
 
 bool epd_http_core_fail(http_reader_t *reader, const char *stage, int detail);

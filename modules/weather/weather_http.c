@@ -64,8 +64,9 @@ static void report_failure(const char *request, const char *stage, int status, i
     }
 }
 
-char *weather_http_get(const weather_config_t *config, const char *path, int *status,
-                       char *detail, size_t detail_capacity, weather_failure_t *failure)
+char *weather_http_get_session(epd_http_session_t *session, const weather_config_t *config,
+                               const char *path, int *status, char *detail,
+                               size_t detail_capacity, weather_failure_t *failure)
 {
     epd_http_response_t response = {0};
     response_headers_t response_headers = {0};
@@ -97,7 +98,7 @@ char *weather_http_get(const weather_config_t *config, const char *path, int *st
         .on_header = on_header,
         .user = &response_headers,
     };
-    bool complete = epd_http_perform(&request, &response);
+    bool complete = epd_http_session_perform(session, &request, &response);
     *status = response.status;
     if (response_headers.retry_after[0] || response.status == 429)
         failure->retry_after = weather_retry_after(response_headers.retry_after, response_headers.date,
@@ -147,4 +148,10 @@ char *weather_http_get(const weather_config_t *config, const char *path, int *st
         failure->error != WEATHER_ERROR_RATE_LIMIT)
         failure->error = failure->retry_after ? WEATHER_ERROR_RATE_LIMIT : WEATHER_ERROR_CANCELLED;
     return body;
+}
+
+char *weather_http_get(const weather_config_t *config, const char *path, int *status,
+                       char *detail, size_t detail_capacity, weather_failure_t *failure)
+{
+    return weather_http_get_session(NULL, config, path, status, detail, detail_capacity, failure);
 }

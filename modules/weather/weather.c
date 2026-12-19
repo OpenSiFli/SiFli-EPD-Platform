@@ -30,6 +30,7 @@ typedef struct
 {
     weather_job_t job;
     uint32_t ticket;
+    rt_tick_t enqueued_tick;
     char city_id[WEATHER_CITY_ID_MAX];
 } weather_request_t;
 
@@ -52,8 +53,12 @@ static weather_config_t retry_owner;
 static char user_api_host[128], user_api_key[128];
 static bool legacy_creds_in_config_bin;
 static rt_tick_t last_period;
+static rt_tick_t last_refresh_ok_tick;
+static bool last_refresh_ok_valid;
 static bool retry_initialized, retry_dirty;
 static bool refresh_complete, refresh_config_missing;
+static epd_http_session_t *active_http_session;
+static bool defer_retry_save;
 static weather_search_state_t search_state;
 static char search_pending_query[WEATHER_SEARCH_QUERY_MAX];
 static uint32_t search_pending_seq, search_handled_seq;
@@ -144,6 +149,7 @@ static bool store_save_safe(const weather_config_t *cfg, const weather_info_t *s
 
 static bool save_retries(void)
 {
+    if (defer_retry_save) return true;
     bool saved = weather_store_retry_save(&retry_owner, retries, last_period);
     if (!saved && !retry_dirty) LOG_W("retry state save failed; runtime cooldown retained");
     retry_dirty = !saved;
@@ -244,8 +250,8 @@ static cJSON *get_json(const weather_config_t *cfg, const char *path)
         return NULL;
     }
     int http_status;
-    char *json = weather_http_get(cfg, path, &http_status, server_detail, sizeof(server_detail),
-                                  &request_failure);
+    char *json = weather_http_get_session(active_http_session, cfg, path, &http_status, server_detail,
+                                          sizeof(server_detail), &request_failure);
     if (!json) return NULL;
     cJSON *root = cJSON_ParseWithOpts(json, NULL, 1);
     epd_app_free(json);
@@ -806,6 +812,13 @@ static bool run_request(const weather_request_t *request)
         {
             completed.code = WEATHER_RESULT_CONFIG_REQUIRED;
         }
+        else if (last_refresh_ok_valid && refresh_complete && snapshot.valid &&
+                 (rt_int32_t)(last_refresh_ok_tick - request->enqueued_tick) >= 0)
+        {
+            /* An in-flight background refresh already finished after this click. */
+            ok = true;
+            completed.code = WEATHER_RESULT_SYNC_OK;
+        }
         else
         {
             schedule_refresh(true);
@@ -1234,6 +1247,10 @@ static void weather_module_cleanup(void)
     shared_rev_initialized = false;
     last_shared_rev = 0;
     legacy_creds_in_config_bin = false;
+    last_refresh_ok_valid = false;
+    last_refresh_ok_tick = 0;
+    defer_retry_save = false;
+    active_http_session = NULL;
     wipe_secret(user_api_key, sizeof(user_api_key));
     wipe_secret(config.api_key, sizeof(config.api_key));
 }
@@ -1431,6 +1448,7 @@ rt_err_t weather_request_job(weather_job_t job, const char *city_id, uint32_t *t
     if (++next_ticket == 0) ++next_ticket;
     request.job = job;
     request.ticket = next_ticket;
+    request.enqueued_tick = rt_tick_get();
     if (city_id) rt_snprintf(request.city_id, sizeof(request.city_id), "%s", city_id);
     result.job = job;
     result.ticket = request.ticket;
@@ -1654,6 +1672,11 @@ static void publish(const weather_config_t *cfg, weather_info_t *data)
     epd_service_ui_request(service, 0);
 }
 
+static unsigned long ticks_to_ms(rt_tick_t ticks)
+{
+    return (unsigned long)((uint64_t)ticks * 1000u / RT_TICK_PER_SECOND);
+}
+
 static bool refresh(const weather_config_t *cfg_in)
 {
     weather_config_t active = *cfg_in;
@@ -1661,6 +1684,9 @@ static bool refresh(const weather_config_t *cfg_in)
     const weather_config_t *cfg = &active;
     weather_info_t fresh;
     bool updated = false;
+    bool city_updated = false;
+    rt_tick_t t_start = rt_tick_get();
+    unsigned long ms_locate = 0, ms_part[WEATHER_PART_COUNT] = {0};
     refresh_complete = false;
     refresh_config_missing = false;
     if (!weather_config_valid(&active))
@@ -1670,16 +1696,23 @@ static bool refresh(const weather_config_t *cfg_in)
     }
     if (!wait_network())
         return false;
+    /* Keep one HTTP/1.1 keep-alive TLS session across locate + now + 7d + air
+     * to avoid paying CA parse + DNS + TCP + TLS handshake four times in a row. */
+    active_http_session = epd_http_session_create();
+    defer_retry_save = true;
+    weather_get_info(&fresh);
+    fresh.state = WEATHER_STATE_REFRESHING;
+    publish(&active, &fresh);
+    rt_tick_t t_loc = rt_tick_get();
     if (!active.manual_city && !weather_city_id_valid(active.city_id))
     {
         if (try_auto_locate(&active, true))
         {
-            weather_get_info(&fresh);
             if (strcmp(fresh.city_id, active.city_id)) empty_info(&fresh, &active);
             rt_snprintf(fresh.city, sizeof(fresh.city), "%s", active.city);
             rt_snprintf(fresh.region, sizeof(fresh.region), "%s", active.region);
-            publish(&active, &fresh);
-            (void)store_save_safe(&active, &fresh);
+            fresh.state = WEATHER_STATE_REFRESHING;
+            city_updated = true;
         }
     }
     else if (weather_city_id_valid(active.city_id))
@@ -1696,24 +1729,32 @@ static bool refresh(const weather_config_t *cfg_in)
                 rt_mutex_take(lock, RT_WAITING_FOREVER);
                 city_locale_stale = false;
                 rt_mutex_release(lock);
-                weather_get_info(&fresh);
                 if (strcmp(fresh.city_id, active.city_id)) empty_info(&fresh, &active);
                 rt_snprintf(fresh.city, sizeof(fresh.city), "%s", active.city);
                 rt_snprintf(fresh.region, sizeof(fresh.region), "%s", active.region);
-                publish(&active, &fresh);
-                (void)store_save_safe(&active, &fresh);
+                fresh.state = WEATHER_STATE_REFRESHING;
+                city_updated = true;
             }
         }
     }
-    weather_get_info(&fresh);
+    ms_locate = ticks_to_ms(rt_tick_get() - t_loc);
     if (strcmp(fresh.city_id, cfg->city_id)) empty_info(&fresh, cfg);
     if (!weather_config_valid(cfg) || !weather_city_id_valid(cfg->city_id))
+    {
+        defer_retry_save = false;
+        fresh.state = fresh.valid ? WEATHER_STATE_CACHED : WEATHER_STATE_FAILED;
+        publish(cfg, &fresh);
+        (void)save_retries();
+        if (city_updated) (void)store_save_safe(cfg, &fresh);
+        epd_http_session_destroy(active_http_session);
+        active_http_session = NULL;
         return false;
+    }
     fresh.state = WEATHER_STATE_REFRESHING;
-    publish(cfg, &fresh);
     for (unsigned i = 0; i < WEATHER_PART_COUNT && !weather_cancelled(); ++i)
     {
         if (!weather_retry_due(&retries[i], rt_tick_get())) continue;
+        rt_tick_t t_part = rt_tick_get();
         weather_info_t candidate = fresh;
         char path[128];
         bool parsed;
@@ -1726,14 +1767,12 @@ static bool refresh(const weather_config_t *cfg_in)
             parsed = i == WEATHER_NOW ? parse_now(root, &candidate) : parse_daily(root, &candidate);
             cJSON_Delete(root);
         }
+        ms_part[i] = ticks_to_ms(rt_tick_get() - t_part);
         if (weather_cancelled())
         {
             if (request_failure.error == WEATHER_ERROR_RATE_LIMIT ||
                 request_failure.error == WEATHER_ERROR_REJECTED || request_failure.retry_after)
-            {
                 weather_retry_finish(&retries[i], rt_tick_get(), request_failure);
-                save_retries();
-            }
             break;
         }
         if (parsed)
@@ -1748,14 +1787,17 @@ static bool refresh(const weather_config_t *cfg_in)
             request_failure.error = WEATHER_ERROR_TRANSIENT;
         fresh.parts[i].error = request_failure.error;
         weather_retry_finish(&retries[i], rt_tick_get(), request_failure);
-        save_retries();
         if (!parsed)
             LOG_W("part=%u error=%u attempts=%u blocked=%d", i, (unsigned)request_failure.error,
                   retries[i].attempts, retries[i].blocked);
-        /* Each validated part becomes visible before the next request. */
-        publish(cfg, &fresh);
-        if (parsed && !store_save_safe(cfg, &fresh)) LOG_W("weather cache save failed");
+        /* Publish WEATHER_NOW immediately so live temp/condition/icon appear at once;
+         * defer remaining parts to the final publish to avoid intermediate EPD stalls. */
+        if (i == WEATHER_NOW && parsed)
+            publish(cfg, &fresh);
     }
+    epd_http_session_destroy(active_http_session);
+    active_http_session = NULL;
+    defer_retry_save = false;
     refresh_complete = true;
     for (unsigned i = 0; i < WEATHER_PART_COUNT; ++i)
         if (!fresh.parts[i].valid || fresh.parts[i].error != WEATHER_ERROR_NONE || retries[i].pending)
@@ -1763,11 +1805,21 @@ static bool refresh(const weather_config_t *cfg_in)
     fresh.state = updated ? WEATHER_STATE_UPDATED : fresh.valid ? WEATHER_STATE_CACHED : WEATHER_STATE_FAILED;
     rt_snprintf(fresh.status, sizeof(fresh.status), "%s",
                 refresh_complete ? "updated" : updated ? "partial" : "sync_failed");
+    if (updated && refresh_complete)
+    {
+        last_refresh_ok_tick = rt_tick_get();
+        last_refresh_ok_valid = true;
+    }
     publish(cfg, &fresh);
-    if (updated)
+    unsigned long ui_ms = ticks_to_ms(rt_tick_get() - t_start);
+    (void)save_retries();
+    if (updated || city_updated)
     {
         if (!store_save_safe(cfg, &fresh)) LOG_W("weather cache save failed");
-        if (!weather_history_record(cfg, false)) LOG_W("city history save failed");
+        if (updated && !weather_history_record(cfg, false)) LOG_W("city history save failed");
     }
+    LOG_I("refresh ok=%u complete=%u ui=%lu ms total=%lu ms (locate=%lu now=%lu daily=%lu air=%lu)",
+          (unsigned)updated, (unsigned)refresh_complete, ui_ms, ticks_to_ms(rt_tick_get() - t_start),
+          ms_locate, ms_part[0], ms_part[1], ms_part[2]);
     return updated;
 }

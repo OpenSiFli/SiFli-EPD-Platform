@@ -74,6 +74,16 @@ typedef struct
 bool epd_http_perform(const epd_http_request_t *request, epd_http_response_t *response);
 void epd_http_response_clear(epd_http_response_t *response);
 
+/* Optional reusable HTTP/1.1 keep-alive TLS session for burst requests to the
+ * same host (single worker thread; destroy as soon as the burst finishes so
+ * TLS record buffers are not held idle in PSRAM). */
+typedef struct epd_http_session epd_http_session_t;
+epd_http_session_t *epd_http_session_create(void);
+void epd_http_session_destroy(epd_http_session_t *session);
+bool epd_http_session_perform(epd_http_session_t *session,
+                              const epd_http_request_t *request,
+                              epd_http_response_t *response);
+
 #ifdef __cplusplus
 }
 #endif
