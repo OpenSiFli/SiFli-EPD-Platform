@@ -3,7 +3,7 @@
 #define BOOKS_READER_GESTURE_H
 #include "../common/reader/reader_view_touch.h"
 
-/* tap_zone: 0=right-hand ergonomic, 1=left-hand mirror, 2=swipe-only */
+/* tap_zone: 0=right-hand tap, 1=left-hand tap, 2=swipe turn (mutually exclusive with tap turn) */
 static inline reader_touch_action_t books_gesture_update_ex(reader_view_touch_t *touch,
     reader_touch_phase_t phase, int32_t x, int32_t y,
     int32_t width, int32_t height, uint8_t tap_zone, bool touch_enabled)
@@ -22,8 +22,8 @@ static inline reader_touch_action_t books_gesture_update_ex(reader_view_touch_t 
     int32_t ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
     if (ax > READER_TOUCH_SLOP || ay > READER_TOUCH_SLOP) touch->moved = true;
 
-    /* Horizontal swipe page turn (suppressed when touch-lock is active) */
-    if (touch_enabled && ax >= READER_TOUCH_SWIPE && ax > 2 * ay)
+    /* Horizontal swipe page turn: active ONLY in Swipe mode (mutually exclusive with tap modes) */
+    if (touch_enabled && tap_zone == 2u && ax >= READER_TOUCH_SWIPE && ax > 2 * ay)
     {
         touch->active = false;
         return dx < 0 ? READER_TOUCH_NEXT : READER_TOUCH_PREVIOUS;

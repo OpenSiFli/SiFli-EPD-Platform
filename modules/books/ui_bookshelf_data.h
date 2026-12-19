@@ -79,8 +79,7 @@ void ui_bookshelf_cache_path(unsigned index, char *out, size_t size, const char 
 bool ui_bookshelf_storage_ready(void);
 void ui_bookshelf_sort_rebuild(uint8_t sort_mode);
 unsigned ui_bookshelf_visual_index(unsigned visual_pos);
-bool ui_bookshelf_publish_book(unsigned index, bool publish_cover);
-bool ui_bookshelf_publish_book_forced(unsigned index, bool publish_cover);
+bool ui_bookshelf_publish_book(unsigned index);
 void ui_bookshelf_update_title(unsigned index, const char *title);
 bool ui_bookshelf_reset_progress(unsigned index);
 bool ui_bookshelf_delete_book(unsigned index);

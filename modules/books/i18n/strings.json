@@ -178,7 +178,7 @@
     },
     "books_reader_touch": {
       "zh_cn": "触摸翻页",
-      "en_us": "Swipe to turn"
+      "en_us": "Touch turn"
     },
     "books_reader_on": {
       "zh_cn": "开启",
@@ -456,10 +456,6 @@
       "zh_cn": "大小",
       "en_us": "Size"
     },
-    "books_action_cover": {
-      "zh_cn": "设为休眠封面",
-      "en_us": "Set sleep cover"
-    },
     "books_action_reset": {
       "zh_cn": "重置阅读进度",
       "en_us": "Reset progress"
@@ -475,10 +471,6 @@
     "books_action_cancel": {
       "zh_cn": "取消",
       "en_us": "Cancel"
-    },
-    "books_cover_published": {
-      "zh_cn": "已设为休眠封面",
-      "en_us": "Set as sleep cover"
     },
     "books_progress_reset": {
       "zh_cn": "已重置阅读进度",
@@ -509,8 +501,8 @@
       "en_us": "Warm"
     },
     "books_reader_tap_zone": {
-      "zh_cn": "点按翻页",
-      "en_us": "Tap zones"
+      "zh_cn": "翻页方式",
+      "en_us": "Page turn"
     },
     "books_reader_tap_right": {
       "zh_cn": "右手单手",
@@ -521,8 +513,8 @@
       "en_us": "Left-hand"
     },
     "books_reader_tap_swipe": {
-      "zh_cn": "仅滑动",
-      "en_us": "Swipe only"
+      "zh_cn": "滑动翻页",
+      "en_us": "Swipe"
     },
     "books_reader_key_swap": {
       "zh_cn": "实体键反转",

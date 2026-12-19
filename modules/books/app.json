@@ -10,7 +10,6 @@
     "en_us": "Books"
   },
   "background": false,
-  "sleep_cover": true,
   "widgets": [
     {
       "id": "now_reading",

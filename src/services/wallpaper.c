@@ -187,7 +187,7 @@ static bool cover_file_path(const char *id, char *out, size_t cap)
 
 static bool cover_auto_activates(const char *id)
 {
-    /* All apps (including "books") now publish sleep covers only on explicit user action. */
+    /* Apps publish sleep covers only on explicit user action. */
     return id && id[0];
 }
 

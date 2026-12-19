@@ -81,6 +81,24 @@ static void render(void)
 
     char active_source[32] = "";
     wallpaper_get_cover_source(active_source, sizeof(active_source));
+    if (active_source[0])
+    {
+        bool matched = false;
+        for (unsigned i = 0; i < app_catalog_count(); ++i)
+        {
+            const epd_app_entry_t *entry = app_catalog_get(i);
+            if (entry && entry->sleep_cover && !strcmp(entry->id, active_source))
+            {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+        {
+            (void)wallpaper_clear_app_cover(active_source);
+            active_source[0] = '\0';
+        }
+    }
 
     bool enabled = status.ready && !status.busy;
     ui_settings_list_row_t rows[10 + WALLPAPER_COVER_MAX_APPS];

@@ -572,7 +572,7 @@ static void bookshelf_sheet_open(unsigned book_index)
 
     int sw = WIDTH - epd_ui_px(48);
     int pad = epd_ui_px(24), row_h = epd_ui_touch(66), gap = epd_ui_px(10);
-    int sh = epd_ui_px(110) + 4 * row_h + 3 * gap + pad;
+    int sh = epd_ui_px(110) + 3 * row_h + 2 * gap + pad;
     lv_obj_t *sheet = panel_create(mask, (WIDTH - sw) / 2, HEIGHT - sh - epd_ui_px(36), sw, sh);
     lv_obj_set_style_bg_color(sheet, lv_color_white(), 0);
     lv_obj_set_style_bg_opa(sheet, LV_OPA_COVER, 0);
@@ -592,15 +592,14 @@ static void bookshelf_sheet_open(unsigned book_index)
     lv_obj_set_style_text_color(hdr, lv_color_black(), 0);
 
     bool pinned = books_prefs_is_pinned(book->file.path);
-    const char *labels[4] = {
+    const char *labels[3] = {
         pinned ? epd_get_str(books_action_unpin) : epd_get_str(books_action_pin),
-        epd_get_str(books_action_cover),
         epd_get_str(books_action_reset),
         epd_get_str(books_action_delete)
     };
-    const int actions[4] = {BOOKSHELF_MENU_PIN, BOOKSHELF_MENU_COVER, BOOKSHELF_MENU_RESET, BOOKSHELF_MENU_DELETE};
+    const int actions[3] = {BOOKSHELF_MENU_PIN, BOOKSHELF_MENU_RESET, BOOKSHELF_MENU_DELETE};
     int ry = epd_ui_px(100);
-    for (unsigned i = 0; i < 4; ++i)
+    for (unsigned i = 0; i < 3; ++i)
     {
         lv_obj_t *b = epd_app_button(sheet, pad, ry, sw - 2 * pad, row_h, labels[i],
                                      bookshelf_sheet_btn_cb, (void *)(intptr_t)actions[i]);
@@ -683,14 +682,6 @@ bool bookshelf_action(int *request, bool *opened)
             }
             return true;
         }
-        if (target == BOOKSHELF_MENU_COVER)
-        {
-            unsigned idx = current->bookshelf_menu_book;
-            bookshelf_sheet_close();
-            if (ui_bookshelf_publish_book_forced(idx, true))
-                epd_app_toast(epd_get_str(books_cover_published), 1800);
-            return true;
-        }
         if (target == BOOKSHELF_MENU_RESET)
         {
             unsigned idx = current->bookshelf_menu_book;
@@ -736,7 +727,7 @@ bool bookshelf_action(int *request, bool *opened)
             if (!ui_bookshelf_book(index)) return true;
             bookshelf_sheet_close();
             ui_bookshelf_metadata_cancel();
-            ui_bookshelf_publish_book(index, false);
+            ui_bookshelf_publish_book(index);
             /* ui_reader_open replaces the previous session even when opening fails. */
             reader_session = false;
             if (!ui_reader_open(index))

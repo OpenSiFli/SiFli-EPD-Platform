@@ -1308,13 +1308,12 @@ void settings_resume(void)
         if (cover_id[0])
         {
             app_catalog_refresh();
-            cover_label = cover_id;
             for (unsigned i = 0; i < app_catalog_count(); ++i)
             {
                 const epd_app_entry_t *e = app_catalog_get(i);
-                if (e && !strcmp(e->id, cover_id))
+                if (e && e->sleep_cover && !strcmp(e->id, cover_id))
                 {
-                    if (e->name[0]) cover_label = e->name;
+                    cover_label = e->name[0] ? e->name : cover_id;
                     break;
                 }
             }

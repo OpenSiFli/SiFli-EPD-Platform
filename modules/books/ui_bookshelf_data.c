@@ -348,7 +348,7 @@ static bool metadata_process(void)
             bool is_recent_book = recent_book_index() == (int)metadata.index;
             if (is_widget_book || is_recent_book) {
                 epd_app_set_recent_reading(book->file.name, book->position.progress);
-                ui_bookshelf_publish_book(metadata.index, false);
+                ui_bookshelf_publish_book(metadata.index);
             }
         }
 #else
@@ -1290,7 +1290,7 @@ static bool process_scan(void)
     if (recent)
     {
         epd_app_set_recent_reading(recent->file.name, recent->position.progress);
-        ui_bookshelf_publish_book(recent_idx, false);
+        ui_bookshelf_publish_book(recent_idx);
     }
     ++shelf_generation;
     return true;
@@ -1536,21 +1536,19 @@ void ui_bookshelf_update_title(unsigned index, const char *title)
     book->title_resolved = true;
 }
 
-static bool publish_book_impl(unsigned index, bool publish_cover, bool force)
+bool ui_bookshelf_publish_book(unsigned index)
 {
     const ui_bookshelf_book_t *book = ui_bookshelf_book(index);
     if (!book || !book->file.name[0]) return false;
 #ifdef BUILD_DLMODULE
-    if (!force && epd_audio_is_active())
+    if (epd_audio_is_active())
     {
-        /* Defer /flash widget canvas and sleep-cover writes while audio plays
+        /* Defer /flash widget canvas writes while audio plays
          * so SPI NOR XIP erases never stall audio DMA. */
         widget_publish_pending = true;
         widget_publish_index = index;
         return false;
     }
-#else
-    (void)force;
 #endif
 
     bool epub = book_is_epub(book);
@@ -1667,59 +1665,8 @@ static bool publish_book_impl(unsigned index, bool publish_cover, bool force)
           !strcmp(prev.secondary, snap.secondary) && !strcmp(prev.badge, snap.badge)))
         (void)epd_widget_publish("books", "now_reading", &snap);
 
-    if (publish_cover)
-    {
-        if (cover_img)
-        {
-            uint16_t cw = cover_img->header.w;
-            uint16_t ch = cover_img->header.h;
-            uint16_t cstride = cover_img->header.stride ? cover_img->header.stride : cw;
-            if (cstride == cw)
-                epd_app_publish_cover_l8("books", cover_img->data, cw, ch);
-            else
-            {
-                uint8_t *packed = epd_app_alloc((size_t)cw * (size_t)ch, EPD_APP_PSRAM);
-                if (packed)
-                {
-                    for (uint16_t y = 0; y < ch; ++y)
-                        memcpy(packed + (size_t)y * cw, cover_img->data + (size_t)y * cstride, cw);
-                    epd_app_publish_cover_l8("books", packed, cw, ch);
-                    epd_app_free(packed);
-                }
-            }
-        }
-        else if (!(epub && same_book && has_thumb))
-        {
-            /* Plain TXT or coverless book: synthesize Bloom Editorial Typography Sleep Cover Poster */
-            char body_line[96];
-            char footer_line[96];
-            snprintf(body_line, sizeof(body_line), "%s · %lu KB",
-                     document_format_name(book->file.format),
-                     (unsigned long)((book->file.size + 1023u) / 1024u));
-            if (book->position.current_page && book->position.total_pages)
-                snprintf(footer_line, sizeof(footer_line), "%u%% · %u / %u",
-                         (unsigned)snap.progress, (unsigned)book->position.current_page,
-                         (unsigned)book->position.total_pages);
-            else if (snap.progress > 0)
-                snprintf(footer_line, sizeof(footer_line), "%u%%", (unsigned)snap.progress);
-            else
-                snprintf(footer_line, sizeof(footer_line), "%s", epd_get_str(books_unread));
-            epd_app_publish_cover_poster("books", epd_get_str(books_eyebrow_reading),
-                                         display_title, body_line, footer_line);
-        }
-    }
     if (cached_cover.memory) epd_app_free(cached_cover.memory);
     return true;
-}
-
-bool ui_bookshelf_publish_book(unsigned index, bool publish_cover)
-{
-    return publish_book_impl(index, publish_cover, false);
-}
-
-bool ui_bookshelf_publish_book_forced(unsigned index, bool publish_cover)
-{
-    return publish_book_impl(index, publish_cover, true);
 }
 
 bool ui_bookshelf_reset_progress(unsigned index)
@@ -1778,7 +1725,7 @@ void ui_bookshelf_save_soon(void)
     {
         unsigned idx = widget_publish_index;
         widget_publish_pending = false;
-        ui_bookshelf_publish_book(idx, false);
+        ui_bookshelf_publish_book(idx);
     }
 #endif
 }
