@@ -104,7 +104,6 @@ typedef struct
     lv_obj_t *move_banner;
     lv_obj_t *clock_time_lbl;
     lv_obj_t *clock_date_lbl;
-    lv_obj_t *clock_bat_lbl;
     lv_obj_t *media_play_icon;
     lv_obj_t *media_title_lbl;
     lv_obj_t *media_artist_lbl;
@@ -275,10 +274,9 @@ static void home_detach_subtree_refs(home_state_t *home, lv_obj_t *root)
     if (home->press_target && home_obj_in_subtree(home->press_target, root))
         home_press_clear(home, false);
     if (home_obj_in_subtree(home->clock_time_lbl, root) ||
-        home_obj_in_subtree(home->clock_date_lbl, root) ||
-        home_obj_in_subtree(home->clock_bat_lbl, root))
+        home_obj_in_subtree(home->clock_date_lbl, root))
     {
-        home->clock_time_lbl = home->clock_date_lbl = home->clock_bat_lbl = NULL;
+        home->clock_time_lbl = home->clock_date_lbl = NULL;
     }
     if (home_obj_in_subtree(home->media_play_icon, root) ||
         home_obj_in_subtree(home->media_title_lbl, root) ||
@@ -441,7 +439,7 @@ static void home_clear_layers(home_state_t *home)
     home_drag_cancel_ex(home, false);
     home_release_canvases(home);
     home_invalidate_page_cache(home);
-    home->clock_time_lbl = home->clock_date_lbl = home->clock_bat_lbl = NULL;
+    home->clock_time_lbl = home->clock_date_lbl = NULL;
     home->media_play_icon = home->media_title_lbl = home->media_artist_lbl = NULL;
     if (current) current->popup_previous_focus = NULL;
     if (home->grid_layer) lv_obj_clean(home->grid_layer);
@@ -764,15 +762,32 @@ static void home_launch_widget(const ui_home_item_t *it)
     home_launch_app(it->app_id);
 }
 
+static const lv_font_t *home_fit_font(const char *text, int32_t max_w, int32_t max_h,
+                                      const epd_font_role_t *roles, unsigned count)
+{
+    const lv_font_t *chosen = epd_app_font_role(roles[count - 1u]);
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const lv_font_t *f = epd_app_font_role(roles[i]);
+        if (!f) continue;
+        lv_point_t sz;
+        lv_text_get_size(&sz, text ? text : "", f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if ((max_w <= 0 || sz.x <= max_w) && (max_h <= 0 || f->line_height <= max_h))
+            return f;
+        chosen = f;
+    }
+    return chosen;
+}
+
 static void home_update_clock_widget(home_state_t *home)
 {
     if (!home || !home->clock_time_lbl) return;
     if (!lv_obj_is_valid(home->clock_time_lbl))
     {
-        home->clock_time_lbl = home->clock_date_lbl = home->clock_bat_lbl = NULL;
+        home->clock_time_lbl = home->clock_date_lbl = NULL;
         return;
     }
-    char tbuf[32], dbuf[64], bbuf[16];
+    char tbuf[32], dbuf[64];
     const char *clock_str = status.clock_text[0] ? status.clock_text : NULL;
     if (!clock_str)
     {
@@ -780,30 +795,6 @@ static void home_update_clock_widget(home_state_t *home)
         system_time_format(system_time_get_utc(), locale, false, tbuf, sizeof(tbuf));
         clock_str = tbuf;
     }
-    lv_obj_t *card = lv_obj_get_parent(home->clock_time_lbl);
-    if (card)
-    {
-        int32_t card_w = lv_obj_get_width(card);
-        int32_t lbl_w = lv_obj_get_width(home->clock_time_lbl);
-        bool has_ampm = strchr(clock_str, ' ') != NULL;
-        const lv_font_t *tf = (card_w > epd_ui_px(340) || (!has_ampm && card_w >= epd_ui_px(300)))
-                              ? epd_app_font_role(EPD_FONT_HEADLINE)
-                              : epd_app_font_role(EPD_FONT_TITLE);
-        lv_point_t sz;
-        lv_text_get_size(&sz, clock_str, tf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-        if (lbl_w > 0 && sz.x > lbl_w)
-        {
-            tf = epd_app_font_role(EPD_FONT_SUBTITLE);
-            lv_text_get_size(&sz, clock_str, tf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-            if (sz.x > lbl_w) tf = epd_app_font_role(EPD_FONT_BODY);
-        }
-        if (lv_obj_get_style_text_font(home->clock_time_lbl, 0) != tf)
-        {
-            lv_obj_set_style_text_font(home->clock_time_lbl, tf, 0);
-            lv_obj_set_height(home->clock_time_lbl, tf->line_height);
-        }
-    }
-    text_update(home->clock_time_lbl, clock_str);
 
     struct tm cal;
     if (system_time_get_local(&cal) && cal.tm_wday >= 0 && cal.tm_wday < 7)
@@ -818,19 +809,60 @@ static void home_update_clock_widget(home_state_t *home)
                                    (unsigned)cal.tm_mday, LV_EXT_STR_GET(wds[cal.tm_wday]));
     }
     else snprintf(dbuf, sizeof(dbuf), "----");
+
+    lv_obj_t *card = lv_obj_get_parent(home->clock_time_lbl);
+    int32_t card_h = card ? lv_obj_get_height(card) : 0;
+    int32_t date_y = card_h;
+
     if (home->clock_date_lbl && lv_obj_is_valid(home->clock_date_lbl))
+    {
+        static const epd_font_role_t date_roles[] = {
+            EPD_FONT_SUBTITLE, EPD_FONT_BODY, EPD_FONT_SMALL
+        };
+        int32_t dw = lv_obj_get_width(home->clock_date_lbl);
+        const lv_font_t *df = home_fit_font(dbuf, dw, 0, date_roles,
+                                            (unsigned)(sizeof(date_roles) / sizeof(date_roles[0])));
+        if (lv_obj_get_style_text_font(home->clock_date_lbl, 0) != df)
+        {
+            lv_obj_set_style_text_font(home->clock_date_lbl, df, 0);
+            lv_obj_set_height(home->clock_date_lbl, df->line_height);
+        }
+        if (card_h > 0)
+        {
+            date_y = card_h - epd_ui_px(18) - df->line_height;
+            lv_obj_set_y(home->clock_date_lbl, date_y);
+        }
         text_update(home->clock_date_lbl, dbuf);
+    }
     else
+    {
         home->clock_date_lbl = NULL;
-    if (home->clock_bat_lbl && lv_obj_is_valid(home->clock_bat_lbl))
-    {
-        snprintf(bbuf, sizeof(bbuf), "%d%%", status.battery_percent);
-        text_update(home->clock_bat_lbl, bbuf);
     }
-    else
+
+    if (card)
     {
-        home->clock_bat_lbl = NULL;
+        static const epd_font_role_t time_roles[] = {
+            EPD_FONT_TEMPERATURE, EPD_FONT_HEADLINE, EPD_FONT_TITLE,
+            EPD_FONT_SUBTITLE, EPD_FONT_BODY
+        };
+        int32_t lbl_w = lv_obj_get_width(home->clock_time_lbl);
+        int32_t top_pad = epd_ui_px(14);
+        int32_t band_h = date_y > top_pad ? date_y - top_pad : 0;
+        const lv_font_t *tf = home_fit_font(clock_str, lbl_w, band_h > 0 ? band_h + epd_ui_px(4) : 0,
+                                            time_roles, (unsigned)(sizeof(time_roles) / sizeof(time_roles[0])));
+        if (lv_obj_get_style_text_font(home->clock_time_lbl, 0) != tf)
+        {
+            lv_obj_set_style_text_font(home->clock_time_lbl, tf, 0);
+            lv_obj_set_height(home->clock_time_lbl, tf->line_height);
+        }
+        if (band_h > 0)
+        {
+            int32_t ty = top_pad + LV_MAX(0, (band_h - tf->line_height) / 2);
+            lv_obj_set_y(home->clock_time_lbl, ty);
+        }
     }
+    text_update(home->clock_time_lbl, clock_str);
+
     if (card) lv_obj_update_layout(card);
     home->clock_dirty = false;
 }
@@ -1676,8 +1708,9 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
                                     int x, int y, int w, int h)
 {
     const ui_home_item_t *it = &home->layout.items[item_idx];
-    const lv_font_t *head_f = epd_app_font_role(EPD_FONT_HEADLINE);
+    const lv_font_t *temp_f = epd_app_font_role(EPD_FONT_TEMPERATURE);
     const lv_font_t *title_f = epd_app_font_role(EPD_FONT_TITLE);
+    const lv_font_t *sub_f = epd_app_font_role(EPD_FONT_SUBTITLE);
     const lv_font_t *body_f = epd_app_font_role(EPD_FONT_BODY);
     const lv_font_t *small_f = epd_app_font_role(EPD_FONT_SMALL);
     const lv_font_t *cap_f = epd_app_font_role(EPD_FONT_CAPTION);
@@ -1700,21 +1733,12 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
     /* Built-in System Clock & Date Widget (zero .so, live time) */
     if (!strcmp(it->app_id, "system") && !strcmp(it->widget_id, "clock"))
     {
-        lv_obj_t *bat = home_create_box(card, w - pad - epd_ui_px(64), epd_ui_px(16), epd_ui_px(64), epd_ui_px(32));
-        bloom_style_card_white(bat, BLOOM_RADIUS_PILL);
-        lv_obj_set_style_border_width(bat, 2, 0);
-        lv_obj_set_style_border_color(bat, BLOOM_COLOR_INK_SUB, 0);
-        lv_obj_remove_flag(bat, LV_OBJ_FLAG_CLICKABLE);
-        home->clock_bat_lbl = centered_label(bat, "", 0, 0, epd_ui_px(60), cap_f);
-        lv_obj_set_style_text_color(home->clock_bat_lbl, BLOOM_COLOR_INK_SUB, 0);
-        lv_obj_center(home->clock_bat_lbl);
-
-        const lv_font_t *tf = (w >= epd_ui_px(300)) ? head_f : title_f;
-        home->clock_time_lbl = label_create(card, "", pad, epd_ui_px(24), w - 2 * pad - epd_ui_px(68), tf);
+        home->clock_time_lbl = label_create(card, "", pad, epd_ui_px(18), w - 2 * pad, temp_f);
         lv_obj_set_style_text_color(home->clock_time_lbl, BLOOM_COLOR_INK, 0);
         lv_obj_remove_flag(home->clock_time_lbl, LV_OBJ_FLAG_CLICKABLE);
 
-        home->clock_date_lbl = label_create(card, "", pad, card_h - epd_ui_px(16) - small_f->line_height, w - 2 * pad, small_f);
+        home->clock_date_lbl = label_create(card, "", pad, card_h - epd_ui_px(18) - sub_f->line_height,
+                                            w - 2 * pad, sub_f);
         lv_obj_set_style_text_color(home->clock_date_lbl, BLOOM_COLOR_INK_PRESS, 0);
         lv_obj_remove_flag(home->clock_date_lbl, LV_OBJ_FLAG_CLICKABLE);
 
@@ -2002,14 +2026,34 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
     }
 
     /* Metric / Actions / Canvas Default Template (Weather 2x1, etc.) */
-    int emb_s = epd_ui_px(44);
-    lv_obj_t *emb = home_create_box(card, w - pad - emb_s, epd_ui_px(16), emb_s, emb_s);
+    bool is_weather = !strcmp(it->app_id, "weather");
+    int emb_s = is_weather ? LV_MIN(epd_ui_px(80), LV_MAX(epd_ui_px(48), card_h - epd_ui_px(64))) : epd_ui_px(44);
+    int emb_y = is_weather ? epd_ui_px(18) : epd_ui_px(16);
+    lv_obj_t *emb = home_create_box(card, w - pad - emb_s, emb_y, emb_s, emb_s);
     lv_obj_set_style_bg_opa(emb, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(emb, LV_OBJ_FLAG_CLICKABLE);
-    if (!strcmp(it->app_id, "weather"))
+    if (is_weather)
     {
         lv_obj_t *wi = icon_create(emb, &ui_icon_weather_sun_cloudy, 0, 0);
         lv_obj_remove_flag(wi, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(wi, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        if (has_snap && snap.item_tags[0][0])
+        {
+            unsigned code = 0;
+            bool ok_code = true;
+            for (const char *p = snap.item_tags[0]; *p; ++p)
+            {
+                if (*p < '0' || *p > '9' || code > 999u) { ok_code = false; break; }
+                code = code * 10u + (unsigned)(*p - '0');
+            }
+            if (ok_code && code >= 100u && code <= 999u)
+            {
+                char rel[32], full[128];
+                snprintf(rel, sizeof(rel), "res/w%u_160.ezip", code);
+                if (storage_app_path(full, sizeof(full), "weather", STORAGE_APP_CODE, rel))
+                    epd_app_image_set(wi, full, &ui_icon_weather_sun_cloudy);
+            }
+        }
         lv_obj_set_size(wi, emb_s, emb_s);
         lv_image_set_inner_align(wi, LV_IMAGE_ALIGN_CONTAIN);
         lv_obj_center(wi);
@@ -2030,16 +2074,40 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
                          (!strcmp(it->app_id, "weather") ? epd_get_str(home_widget_weather_empty) :
                           epd_get_str(home_widget_tap_open)));
 
-    lv_obj_t *eb = label_create(card, m_eyebrow, pad, epd_ui_px(16), w - 2 * pad - emb_s - epd_ui_px(6), small_f);
+    int eb_y = is_weather ? epd_ui_px(14) : epd_ui_px(16);
+    const lv_font_t *eb_f = small_f;
+    const lv_font_t *sv_f = small_f;
+    if (is_weather)
+    {
+        static const epd_font_role_t wx_sub_roles[] = {EPD_FONT_BODY, EPD_FONT_SMALL};
+        eb_f = home_fit_font(m_eyebrow, w - 2 * pad - emb_s - epd_ui_px(6), 0, wx_sub_roles, 2);
+        sv_f = home_fit_font(m_sub, w - 2 * pad, 0, wx_sub_roles, 2);
+    }
+    int sv_y = card_h - (is_weather ? epd_ui_px(14) : epd_ui_px(16)) - sv_f->line_height;
+
+    lv_obj_t *eb = label_create(card, m_eyebrow, pad, eb_y, w - 2 * pad - emb_s - epd_ui_px(6), eb_f);
     lv_obj_set_style_text_color(eb, BLOOM_COLOR_INK_PRESS, 0);
     lv_obj_remove_flag(eb, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *pv = label_create(card, m_primary, pad, epd_ui_px(16) + small_f->line_height + epd_ui_px(4),
-                                w - 2 * pad - emb_s, title_f);
+    int pv_w = w - 2 * pad - emb_s - (is_weather ? epd_ui_px(4) : 0);
+    const lv_font_t *pv_f = title_f;
+    int pv_y = eb_y + eb_f->line_height + epd_ui_px(4);
+    if (is_weather)
+    {
+        static const epd_font_role_t wx_temp_roles[] = {
+            EPD_FONT_HEADLINE, EPD_FONT_TITLE, EPD_FONT_SUBTITLE
+        };
+        int band_top = eb_y + eb_f->line_height;
+        int band_h = sv_y - band_top;
+        pv_f = home_fit_font(m_primary, pv_w, band_h > 0 ? band_h + epd_ui_px(4) : 0,
+                             wx_temp_roles, (unsigned)(sizeof(wx_temp_roles) / sizeof(wx_temp_roles[0])));
+        pv_y = band_top + (band_h - pv_f->line_height) / 2;
+    }
+    lv_obj_t *pv = label_create(card, m_primary, pad, pv_y, pv_w, pv_f);
     lv_obj_set_style_text_color(pv, BLOOM_COLOR_INK, 0);
     lv_obj_remove_flag(pv, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *sv = label_create(card, m_sub, pad, card_h - epd_ui_px(16) - small_f->line_height, w - 2 * pad, small_f);
+    lv_obj_t *sv = label_create(card, m_sub, pad, sv_y, w - 2 * pad, sv_f);
     lv_obj_set_style_text_color(sv, BLOOM_COLOR_INK_SUB, 0);
     lv_obj_remove_flag(sv, LV_OBJ_FLAG_CLICKABLE);
     #undef snap
@@ -2073,7 +2141,7 @@ static void home_rebuild_grid_for_drag(home_state_t *home)
     if (!home || !current || !current->screen || !home->grid_layer) return;
     home_release_canvases(home);
     home_invalidate_page_cache(home);
-    home->clock_time_lbl = home->clock_date_lbl = home->clock_bat_lbl = NULL;
+    home->clock_time_lbl = home->clock_date_lbl = NULL;
     home->media_play_icon = home->media_title_lbl = home->media_artist_lbl = NULL;
     home->drag_highlight = NULL;
     lv_obj_clean(home->grid_layer);

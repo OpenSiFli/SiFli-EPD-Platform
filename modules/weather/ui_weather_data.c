@@ -122,6 +122,8 @@ bool ui_weather_process(void)
         snprintf(snap.badge, sizeof(snap.badge), "%d°/%d°", data.low, data.high);
     else if (data.aqi >= 0)
         snprintf(snap.badge, sizeof(snap.badge), "AQI %d", data.aqi);
+    if (data.parts[WEATHER_NOW].valid && view.code >= 100 && view.code <= 999)
+        snprintf(snap.item_tags[0], sizeof(snap.item_tags[0]), "%d", view.code);
     if (epd_widget_publish("weather", "current", &snap))
         widget_cleared = false;
     return true;
