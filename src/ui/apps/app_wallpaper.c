@@ -32,9 +32,21 @@ typedef struct
     unsigned cover_count;
 } wallpaper_page_t;
 
+static void render(void);
+
 static wallpaper_page_t *page(void)
 {
     return current && current->id == UI_PAGE_WALLPAPER ? current->feature : NULL;
+}
+
+void wallpaper_page_process(void)
+{
+    wallpaper_page_t *view = page();
+    if (!view || !current->foreground || current->popup || !lv_refreshing_done()) return;
+    int32_t bottom = LV_MIN(ui_shell_content_bottom(), lv_obj_get_height(current->screen));
+    if (!view->valid || view->locale != epd_locale_revision() || view->scale != epd_ui_scale_revision() ||
+        view->bottom != bottom)
+        render();
 }
 
 void wallpaper_page_restore_focus(void)

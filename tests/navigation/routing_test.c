@@ -22,6 +22,7 @@ static bool gestures_enabled;
 static int pending_page;
 static bool board_power_pending(void){return shutting_down;}
 static bool system_reset_blocks_apps(void){return resetting;}
+static bool oobe_blocks_apps(void){return false;}
 static bool storage_changing(void){return handoff;}
 static bool storage_release_requested(void){return release_requested;}
 static bool ui_shell_locked(void){return locked;}

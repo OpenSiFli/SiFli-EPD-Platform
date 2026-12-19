@@ -2,6 +2,7 @@
 #include "ui_internal.h"
 #include "bloom_style.h"
 #include "platform/epd_app.h"
+#include "platform/epd_locale.h"
 #include "platform/epd_keyboard.h"
 #include "platform/app_installer.h"
 #include "app_service.h"
@@ -914,7 +915,11 @@ static void files_open_rename_sheet(files_view_t *view)
     lv_obj_set_style_shadow_width(ta, 0, LV_STATE_FOCUSED);
     view->rename_input = ta;
 
-    epd_keyboard_config_t cfg = {.mode = EPD_KEYBOARD_TEXT, .chinese = true, .voice = true};
+    epd_keyboard_config_t cfg = {
+        .mode = EPD_KEYBOARD_TEXT,
+        .chinese = strcmp(epd_locale_get(), "en_us") != 0,
+        .voice = true
+    };
     lv_obj_t *kb = epd_keyboard_create(bg, ta, &cfg);
     if (kb)
     {
@@ -969,14 +974,9 @@ static void files_open_details_sheet(files_view_t *view)
     }
 
     char mtime_str[48] = "--";
-    if (has_stat && st.st_mtime > 0)
-    {
-        struct tm tm_val;
-        if (system_time_local_from_utc((int64_t)st.st_mtime, &tm_val))
-            snprintf(mtime_str, sizeof(mtime_str), "%04d-%02d-%02d %02d:%02d",
-                     tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
-                     tm_val.tm_hour, tm_val.tm_min);
-    }
+    if (has_stat && st.st_mtime > 0 &&
+        !system_time_format((int64_t)st.st_mtime, epd_locale_get(), true, mtime_str, sizeof(mtime_str)))
+        snprintf(mtime_str, sizeof(mtime_str), "--");
 
     int32_t sw = lv_obj_get_width(current->screen);
     int32_t sh = lv_obj_get_height(current->screen);
@@ -1115,6 +1115,10 @@ void files_retranslate(void)
 {
     files_view_t *view = current->feature;
     if (!view) return;
+    if (view->action_sheet &&
+        (current->locale_revision != epd_locale_revision() ||
+         current->scale_revision != epd_ui_scale_revision()))
+        files_sheet_close(view);
     if (view->choosing && !app_catalog_refresh()) current->locale_retry = true;
     files_render();
     if (current->popup && view->error_popup_serial == current->popup_serial)

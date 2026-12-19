@@ -16,7 +16,7 @@
 #define SETTINGS_VERSION 4u
 #define HEADER_SIZE 16u
 #define REQUIRED_FIELDS 15u
-#define FIELD_COUNT 16u
+#define FIELD_COUNT 18u
 #define PAYLOAD_SIZE (FIELD_COUNT * 4u)
 #define PAYLOAD_MAX_SIZE PAYLOAD_SIZE
 
@@ -154,7 +154,9 @@ static const setting_field_t fields[FIELD_COUNT] = {
     {UI_SETTING_SYSTEM_SLEEP,16, 6, {1, 5, 15, 30, 60, 0}},
     {UI_SETTING_NAVIGATION,  17, 2, {0, 1}},
     {UI_SETTING_READER_APPEARANCE, 18, UI_READER_APPEARANCE_COUNT,
-        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}}
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}},
+    {UI_SETTING_SIDE_KEY_UP,   20, UI_SIDE_KEY_ACTION_COUNT, {0, 1, 2, 3, 4, 5, 6, 7, 8}},
+    {UI_SETTING_SIDE_KEY_DOWN, 21, UI_SIDE_KEY_ACTION_COUNT, {0, 1, 2, 3, 4, 5, 6, 7, 8}}
 };
 
 static uint32_t get_u32(const uint8_t *p)
@@ -202,18 +204,39 @@ static bool decode_payload(const uint8_t *payload, unsigned size, uint8_t *value
 {
     default_values(values);
     bool seen[FIELD_COUNT] = {false};
+    bool legacy_side_keys_seen = false;
+    unsigned legacy_side_keys = 0;
     for (unsigned i = 0; i < size / 4u; ++i)
     {
         unsigned tag = get_u16(payload + i * 4);
+        unsigned val = get_u16(payload + i * 4 + 2);
+        if (tag == 19u)
+        {
+            if (legacy_side_keys_seen || val >= UI_SIDE_KEYS_COUNT) return false;
+            legacy_side_keys_seen = true;
+            legacy_side_keys = val;
+            continue;
+        }
         unsigned j;
         for (j = 0; j < FIELD_COUNT; ++j)
             if (fields[j].tag == tag) break;
-        if (j == FIELD_COUNT || seen[j] ||
-            !decode_value(&fields[j], get_u16(payload + i * 4 + 2), values)) return false;
+        if (j == FIELD_COUNT || seen[j] || !decode_value(&fields[j], val, values)) return false;
         seen[j] = true;
     }
     for (unsigned i = 0; i < REQUIRED_FIELDS; ++i)
         if (!seen[i]) return false;
+    if (legacy_side_keys_seen && !seen[FIELD_COUNT - 2u] && !seen[FIELD_COUNT - 1u])
+    {
+        static const uint8_t legacy_map[UI_SIDE_KEYS_COUNT][2] = {
+            [UI_SIDE_KEYS_VOLUME]       = {UI_SIDE_KEY_VOLUME_UP,     UI_SIDE_KEY_VOLUME_DOWN},
+            [UI_SIDE_KEYS_FRONTLIGHT]   = {UI_SIDE_KEY_FRONTLIGHT_UP, UI_SIDE_KEY_FRONTLIGHT_DOWN},
+            [UI_SIDE_KEYS_MEDIA]        = {UI_SIDE_KEY_MEDIA_PREV,    UI_SIDE_KEY_MEDIA_NEXT},
+            [UI_SIDE_KEYS_BACK_REFRESH] = {UI_SIDE_KEY_BACK,          UI_SIDE_KEY_FULL_REFRESH},
+            [UI_SIDE_KEYS_OFF]          = {UI_SIDE_KEY_OFF,           UI_SIDE_KEY_OFF}
+        };
+        values[UI_SETTING_SIDE_KEY_UP] = legacy_map[legacy_side_keys][0];
+        values[UI_SETTING_SIDE_KEY_DOWN] = legacy_map[legacy_side_keys][1];
+    }
     return true;
 }
 
@@ -260,7 +283,7 @@ static ui_settings_load_result_t read_record(uint8_t *values)
             else
             {
                 unsigned size = get_u32(header + 8);
-                bool valid_size = size == PAYLOAD_SIZE;
+                bool valid_size = size >= REQUIRED_FIELDS * 4u && size <= PAYLOAD_SIZE && (size % 4u) == 0u;
                 if (valid_size && st.st_size == HEADER_SIZE + size)
                 {
                     if (!read_exact(fd, payload, size)) result = UI_SETTINGS_LOAD_IO_ERROR;

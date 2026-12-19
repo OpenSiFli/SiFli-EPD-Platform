@@ -601,7 +601,11 @@ void reading_fonts_process(void)
     int32_t bottom = LV_MIN(ui_shell_content_bottom(), lv_obj_get_height(current->screen));
     if (view->locale != locale || view->scale != scale || view->bottom != bottom ||
         view->width != lv_obj_get_width(current->screen)) view->dirty = true;
-    if (!view->dirty) { reading_fonts_restore_focus(); return; }
+    if (!view->dirty)
+    {
+        if (!lv_group_get_focused(current->group)) reading_fonts_restore_focus();
+        return;
+    }
     layout(view);
     if (!ui_settings_list_refresh_fonts(view->list, ui_font_settings_body(), ui_font_settings_value())) return;
     unsigned count = view->mode == FONT_LIST ? render_list(view) : view->mode == FONT_PREVIEW ? render_preview(view) :
@@ -635,6 +639,7 @@ void reading_fonts_create(lv_obj_t *screen)
     strcpy(view->browser.path, STORAGE_SD_ROOT);
     view->title = label_create(screen, "", SETTINGS_TITLE_X, SETTINGS_TITLE_Y, 1, ui_font_settings_title());
     lv_label_set_long_mode(view->title, LV_LABEL_LONG_DOT);
+    current->page_title = view->title;
     view->body = lv_obj_create(screen);
     epd_obj_init(view->body);
     view->sample_box = lv_obj_create(screen);

@@ -364,6 +364,7 @@ static void refresh(ui_portal_accounts_t *view)
     if (view->mode == V_DELETE && view->last_delete != (incoming.count == 1)) {
         view->last_delete = incoming.count == 1; view->dirty = true;
     }
+    wipe(&incoming, sizeof(incoming));
 }
 
 void ui_portal_accounts_process(ui_portal_accounts_t *view, bool layout)
@@ -425,6 +426,19 @@ void ui_portal_accounts_open(ui_portal_accounts_t *view)
 
 bool ui_portal_accounts_visible(const ui_portal_accounts_t *view)
 { return view && view->visible; }
+
+void ui_portal_accounts_pause(ui_portal_accounts_t *view)
+{
+    if (!view) return;
+    if (view->owns_setup) {
+        portal_auth_bootstrap_close();
+        view->owns_setup = false;
+        if (view->visible && !view->editor) ui_settings_list_set_rows(view->list, NULL, 0);
+    }
+    wipe(view->snapshot.setup_code, sizeof(view->snapshot.setup_code));
+    view->snapshot.setup_open = false;
+    view->dirty = true;
+}
 
 void ui_portal_accounts_destroy(ui_portal_accounts_t *view)
 {

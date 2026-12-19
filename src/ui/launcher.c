@@ -15,6 +15,7 @@
 #include "ui_shell.h"
 #include "ui_popup_style.h"
 #include "system_reset_guard.h"
+#include "oobe_store.h"
 #include "boards/board_service.h"
 #include "portal.h"
 #include "reading_font.h"
@@ -79,6 +80,8 @@ lv_ext_str_id_t page_title_id(ui_page_id_t page)
     case UI_PAGE_UI_SCALE: return LV_EXT_STR_ID(settings_config_scale);
     case UI_PAGE_RESET_SETTINGS: return LV_EXT_STR_ID(settings_reset);
     case UI_PAGE_FIRMWARE_UPDATE: return LV_EXT_STR_ID(settings_update);
+    case UI_PAGE_USER_GUIDE: return LV_EXT_STR_ID(settings_manual);
+    case UI_PAGE_OOBE: return LV_EXT_STR_ID(oobe_lang_sub);
     default: return LV_EXT_STR_ID(platform_title_home);
     }
 }
@@ -176,6 +179,22 @@ lv_obj_t *label_create(lv_obj_t *parent, const char *text, int x, int y,
     return label;
 }
 
+static void text_binding_delete(lv_event_t *event)
+{
+    page_context_t *ctx = lv_event_get_user_data(event);
+    if (!ctx || ctx != current) return;
+    lv_obj_t *label = lv_event_get_target_obj(event);
+    for (unsigned i = 0; i < ctx->text_binding_count; ++i)
+    {
+        if (ctx->text_bindings[i].label != label) continue;
+        memmove(&ctx->text_bindings[i], &ctx->text_bindings[i + 1],
+                (ctx->text_binding_count - i - 1) * sizeof(ctx->text_bindings[0]));
+        --ctx->text_binding_count;
+        if (ctx->popup && i < ctx->popup_binding_start) --ctx->popup_binding_start;
+        break;
+    }
+}
+
 lv_obj_t *text_bind(lv_obj_t *label, lv_ext_str_id_t id)
 {
     if (!label) return NULL;
@@ -189,6 +208,11 @@ lv_obj_t *text_bind(lv_obj_t *label, lv_ext_str_id_t id)
         }
     }
     if (current->text_binding_count >= TEXT_BINDING_CAPACITY)
+    {
+        current->locale_retry = true;
+        return NULL;
+    }
+    if (!lv_obj_add_event_cb(label, text_binding_delete, LV_EVENT_DELETE, current))
     {
         current->locale_retry = true;
         return NULL;
@@ -257,6 +281,23 @@ static void clicked(lv_event_t *event)
     pending_page = target;
 }
 
+static void focus_item_delete(lv_event_t *event)
+{
+    page_context_t *ctx = lv_event_get_user_data(event);
+    if (!ctx || ctx != current) return;
+    lv_obj_t *item = lv_event_get_target_obj(event);
+    if (ctx->popup_previous_focus == item) ctx->popup_previous_focus = NULL;
+    for (unsigned i = 0; i < ctx->focus_count; ++i)
+    {
+        if (ctx->focus_items[i] != item) continue;
+        memmove(&ctx->focus_items[i], &ctx->focus_items[i + 1],
+                (ctx->focus_count - i - 1) * sizeof(ctx->focus_items[0]));
+        ctx->focus_items[--ctx->focus_count] = NULL;
+        if (ctx->popup && i < ctx->popup_focus_start) --ctx->popup_focus_start;
+        break;
+    }
+}
+
 lv_obj_t *button_create(lv_obj_t *parent, int x, int y, int width, int height,
                                const char *text, int target)
 {
@@ -270,6 +311,7 @@ lv_obj_t *button_create(lv_obj_t *parent, int x, int y, int width, int height,
     lv_obj_set_style_outline_width(button, 3, LV_STATE_FOCUS_KEY);
     lv_obj_set_style_outline_pad(button, -4, LV_STATE_FOCUS_KEY);
     lv_obj_add_event_cb(button, clicked, LV_EVENT_CLICKED, (void *)(intptr_t)target);
+    lv_obj_add_event_cb(button, focus_item_delete, LV_EVENT_DELETE, current);
     lv_group_add_obj(current->group, button);
     LV_ASSERT(current->focus_count < FOCUS_CAPACITY);
     current->focus_items[current->focus_count++] = button;
@@ -588,9 +630,18 @@ void page_retranslate(void)
     case UI_PAGE_APP_UNINSTALL:
     case UI_PAGE_APP_SETTINGS: app_list_retranslate(); break;
     case UI_PAGE_MEMORY: memory_page_resume(); break;
+    case UI_PAGE_TIME_EDIT: settings_time_edit_process(); break;
+    case UI_PAGE_FIRMWARE_UPDATE: ui_firmware_update_retranslate(); break;
+    case UI_PAGE_AI_SETTINGS:
+    case UI_PAGE_AI_SELECT: ui_ai_settings_process(); break;
+    case UI_PAGE_SPEECH_SETTINGS: ui_speech_settings_process(); break;
+    case UI_PAGE_WALLPAPER: wallpaper_page_process(); break;
+    case UI_PAGE_READING_FONTS: reading_fonts_process(); break;
     case UI_PAGE_UI_SCALE: scale_page_process(); break;
     case UI_PAGE_PORTAL:
     case UI_PAGE_PORTAL_WEB: portal_page_resume(); break;
+    case UI_PAGE_USER_GUIDE: ui_user_guide_retranslate(); break;
+    case UI_PAGE_OOBE: ui_oobe_retranslate(); break;
     default: break;
     }
     if (!current->locale_retry)
@@ -606,10 +657,11 @@ static void page_create(void)
     lv_obj_set_style_bg_color(screen, lv_color_white(), 0);
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     lv_obj_set_style_text_font(screen, ui_font_body(), 0);
-    if (id != UI_PAGE_LOCK) epd_app_header(screen);
+    if (id != UI_PAGE_LOCK && id != UI_PAGE_USER_GUIDE) epd_app_header(screen);
     else ui_shell_page_mode(screen, true);
     ui_page_operations(id)->create(screen);
-    if (id != UI_PAGE_HOME && id != UI_PAGE_LOCK)
+    if (id != UI_PAGE_HOME && id != UI_PAGE_LOCK &&
+        id != UI_PAGE_USER_GUIDE && id != UI_PAGE_OOBE)
         current->back_button = icon_button_create(screen, MARGIN,
                            BACK_BUTTON_Y,
                            &ui_icon_nav_back, NAV_BACK);
@@ -663,6 +715,9 @@ static void page_lifecycle(ui_page_id_t id, gui_app_msg_type_t message, void *me
     case GUI_APP_MSG_ONSTOP:
         if (ui_page_operations(id)->stop) ui_page_operations(id)->stop();
         context->foreground = false;
+        context->text_binding_count = 0;
+        context->focus_count = 0;
+        context->popup_previous_focus = NULL;
         /* Screen deletion releases the input group, dialogs and framework context. */
         current = previous == context ? NULL : previous;
         break;
@@ -702,6 +757,9 @@ ui_page_id_t launcher_current_page(void)
 void launcher_open(ui_page_id_t page)
 {
     if (system_reset_blocks_apps() && page != UI_PAGE_RESET_SETTINGS) return;
+    if (oobe_blocks_apps() && page != UI_PAGE_OOBE && page != UI_PAGE_LOCK &&
+        page != UI_PAGE_WIFI_SETTINGS && page != UI_PAGE_AI_SETTINGS &&
+        page != UI_PAGE_SPEECH_SETTINGS) return;
     if (!current) return;
     if (initialized && pending_page == NAV_IDLE && page >= UI_PAGE_HOME && page < UI_PAGE_COUNT)
         pending_page = page;
@@ -745,6 +803,17 @@ static void page_request(int target)
         return;
     }
     if (system_reset_blocks_apps() && target != UI_PAGE_RESET_SETTINGS) return;
+    if (oobe_blocks_apps())
+    {
+        if (target == NAV_BACK)
+        {
+            if (launcher_current_page() == UI_PAGE_OOBE || launcher_current_page() == UI_PAGE_HOME) return;
+        }
+        else if (target != UI_PAGE_OOBE && target != UI_PAGE_LOCK &&
+                 target != UI_PAGE_WIFI_SETTINGS && target != UI_PAGE_AI_SETTINGS &&
+                 target != UI_PAGE_SPEECH_SETTINGS)
+            return;
+    }
     bool navigated = target == NAV_BACK ? ui_navigation_back() :
                      ui_navigation_open((ui_page_id_t)target);
     if (!navigated && current && current->foreground)
@@ -776,6 +845,7 @@ void launcher_process(void)
         page_retranslate();
         settings_process();
         portal_page_process();
+        if (current && current->foreground && current->id == UI_PAGE_OOBE) ui_oobe_process();
     }
     if (pending_page == NAV_IDLE) return;
     int target = pending_page;
@@ -788,6 +858,7 @@ uint32_t launcher_next_delay(uint32_t delay)
 {
     if (!initialized || !current || !current->foreground || board_power_pending()) return delay;
     if (pending_page != NAV_IDLE) return 0u;
+    if (current->id == UI_PAGE_OOBE) delay = LV_MIN(delay, 1000u);
     return settings_next_delay(delay);
 }
 

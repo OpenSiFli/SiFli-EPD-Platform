@@ -3,6 +3,7 @@
 #include "platform/app_catalog.h"
 #include "platform/epd_refresh.h"
 #include "system_reset.h"
+#include "oobe_store.h"
 #include "ui_shell.h"
 
 #define DBG_TAG "ui.nav"
@@ -28,7 +29,7 @@ static const struct
     [UI_PAGE_LOCK] = {NULL, "lock", false},
     [UI_PAGE_DISPLAY_SETTINGS] = {"settings", "display", false},
     [UI_PAGE_NETWORK_SETTINGS] = {"settings", "network", false},
-    [UI_PAGE_WIFI_SETTINGS] = {"settings", "wifi", false},
+    [UI_PAGE_WIFI_SETTINGS] = {NULL, "wifi", false},
     [UI_PAGE_STORAGE] = {"settings", "storage", false},
     [UI_PAGE_APP_MANAGEMENT] = {"settings", "applications", false},
     [UI_PAGE_APP_INSTALL] = {"settings", "install", false},
@@ -55,10 +56,12 @@ static const struct
     [UI_PAGE_UI_SCALE] = {"settings", "ui_scale", false},
     [UI_PAGE_WALLPAPER] = {"settings", "wallpaper", false},
     [UI_PAGE_FILE_PICKER] = {NULL, "file_picker", false},
-    [UI_PAGE_AI_SETTINGS] = {"settings", "ai_settings", false},
+    [UI_PAGE_AI_SETTINGS] = {NULL, "ai_settings", false},
     [UI_PAGE_AI_SELECT] = {NULL, "ai_select", false},
-    [UI_PAGE_SPEECH_SETTINGS] = {"settings", "speech_settings", false},
-    [UI_PAGE_FIRMWARE_UPDATE] = {"settings", "update", false}
+    [UI_PAGE_SPEECH_SETTINGS] = {NULL, "speech_settings", false},
+    [UI_PAGE_FIRMWARE_UPDATE] = {"settings", "update", false},
+    [UI_PAGE_USER_GUIDE] = {"settings", "guide", false},
+    [UI_PAGE_OOBE] = {NULL, "oobe", false}
 };
 
 static void page_message(gui_app_msg_type_t message, void *parameter)
@@ -116,9 +119,22 @@ static bool page_present(ui_page_id_t page)
     return gui_app_is_page_present((char *)routes[page].page);
 }
 
+static bool oobe_page_allowed(ui_page_id_t page)
+{
+    if (page == UI_PAGE_OOBE || page == UI_PAGE_LOCK) return true;
+    if (page == UI_PAGE_WIFI_SETTINGS || page == UI_PAGE_AI_SETTINGS ||
+        page == UI_PAGE_SPEECH_SETTINGS)
+    {
+        ui_page_id_t cur = active_page();
+        return cur == UI_PAGE_OOBE || cur == page;
+    }
+    return false;
+}
+
 bool ui_navigation_open(ui_page_id_t page)
 {
     if (system_reset_blocks_apps() && page != UI_PAGE_RESET_SETTINGS) return false;
+    if (oobe_blocks_apps() && !oobe_page_allowed(page)) return false;
     if (page < UI_PAGE_HOME || page >= UI_PAGE_COUNT) return false;
     if (routes[page].root) return ui_navigation_run(routes[page].app);
     ui_navigation_cancel();
@@ -142,6 +158,7 @@ bool ui_navigation_back(void)
     if (ui_navigation_cancel()) return true;
     if (system_reset_blocks_apps()) return false;
     ui_page_id_t previous = active_page();
+    if (oobe_blocks_apps() && previous == UI_PAGE_OOBE) return false;
     if (previous == UI_PAGE_HOME || gui_app_goback() != RT_EOK) return false;
     gui_app_exec_now();
     return active_app() != NULL && active_page() != previous;

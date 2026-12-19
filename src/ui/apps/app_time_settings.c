@@ -28,8 +28,12 @@ static void time_edit_labels(time_edit_view_t *view)
     snprintf(text, sizeof(text), "%04d/%02u/%02u", view->value.date.year, view->value.date.month, view->value.date.day);
     lv_label_set_text(view->date_label, text);
     unsigned hour = view->value.minute / 60;
+    unsigned h12 = hour % 12 ? hour % 12 : 12;
     if (view->value.hour24) snprintf(text, sizeof(text), "%02u:%02u", hour, view->value.minute % 60);
-    else snprintf(text, sizeof(text), "%s %u:%02u", hour < 12 ? time_edit_text("上午", "AM") : time_edit_text("下午", "PM"), hour % 12 ? hour % 12 : 12, view->value.minute % 60);
+    else if (!strcmp(epd_locale_get(), "en_us"))
+        snprintf(text, sizeof(text), "%u:%02u %s", h12, view->value.minute % 60, hour < 12 ? "AM" : "PM");
+    else
+        snprintf(text, sizeof(text), "%s %u:%02u", hour < 12 ? "上午" : "下午", h12, view->value.minute % 60);
     lv_label_set_text(view->time_label, text);
 }
 static bool time_edit_active(void)
@@ -113,8 +117,8 @@ static void time_edit_layout(time_edit_view_t *view, int width, int top, int bot
     lv_obj_set_height(card, y + epd_ui_px(12));
     y += epd_ui_px(36);
     int button_width = (width - epd_ui_px(16)) / 2;
-    lv_obj_t *cancel = button_create_i18n(view->body, 0, y, button_width, epd_ui_touch(72), LV_EXT_STR_ID(platform_cancel), NAV_BACK);
-    view->save = button_create_i18n(view->body, button_width + epd_ui_px(16), y, button_width, epd_ui_touch(72), LV_EXT_STR_ID(settings_save), TIME_EDIT_SAVE);
+    lv_obj_t *cancel = button_create(view->body, 0, y, button_width, epd_ui_touch(72), epd_get_str(platform_cancel), NAV_BACK);
+    view->save = button_create(view->body, button_width + epd_ui_px(16), y, button_width, epd_ui_touch(72), epd_get_str(settings_save), TIME_EDIT_SAVE);
     lv_obj_set_style_radius(cancel, epd_ui_px(28), 0);
     lv_obj_set_style_border_width(cancel, 0, 0);
     lv_obj_set_style_border_width(view->save, 0, 0);

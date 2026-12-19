@@ -16,8 +16,8 @@ static const ui_page_ops_t pages[UI_PAGE_COUNT] = {
     [UI_PAGE_TEXT_SETTINGS] = {text_settings_create, settings_resume, NULL, settings_stop, settings_action},
     [UI_PAGE_LOCK] = {lock_create, lock_resume, lock_pause, lock_stop, NULL},
     [UI_PAGE_FILES] = {files_create, files_resume, files_pause, files_stop, files_action},
-    [UI_PAGE_PORTAL] = {portal_page_create, portal_page_resume, NULL, portal_page_stop, portal_page_action},
-    [UI_PAGE_PORTAL_WEB] = {portal_page_create, portal_page_resume, NULL, portal_page_stop, portal_page_action},
+    [UI_PAGE_PORTAL] = {portal_page_create, portal_page_resume, portal_page_pause, portal_page_stop, portal_page_action},
+    [UI_PAGE_PORTAL_WEB] = {portal_page_create, portal_page_resume, portal_page_pause, portal_page_stop, portal_page_action},
     [UI_PAGE_ABOUT] = {about_create, settings_resume, NULL, settings_stop, settings_action},
     [UI_PAGE_DISPLAY_SETTINGS] = {display_settings_create, settings_resume, NULL, settings_stop, settings_action},
     [UI_PAGE_LANGUAGE_SETTINGS] = {language_settings_create, language_settings_resume, NULL, NULL, settings_action},
@@ -52,7 +52,9 @@ static const ui_page_ops_t pages[UI_PAGE_COUNT] = {
     [UI_PAGE_AI_SELECT] = {ui_ai_settings_create, ui_ai_settings_resume, ui_ai_settings_pause, ui_ai_settings_stop, ui_ai_settings_action},
     [UI_PAGE_SPEECH_SETTINGS] = {ui_speech_settings_create, ui_speech_settings_resume, ui_speech_settings_pause, ui_speech_settings_stop, ui_speech_settings_action},
     [UI_PAGE_READING_FONTS] = {reading_fonts_create, reading_fonts_resume, reading_fonts_pause, reading_fonts_stop, reading_fonts_action},
-    [UI_PAGE_FIRMWARE_UPDATE] = {ui_firmware_update_create, ui_firmware_update_resume, ui_firmware_update_pause, ui_firmware_update_stop, ui_firmware_update_action}
+    [UI_PAGE_FIRMWARE_UPDATE] = {ui_firmware_update_create, ui_firmware_update_resume, ui_firmware_update_pause, ui_firmware_update_stop, ui_firmware_update_action},
+    [UI_PAGE_USER_GUIDE] = {ui_user_guide_create, ui_user_guide_resume, ui_user_guide_pause, ui_user_guide_stop, ui_user_guide_action},
+    [UI_PAGE_OOBE] = {ui_oobe_create, ui_oobe_resume, ui_oobe_pause, ui_oobe_stop, ui_oobe_action}
 };
 
 const ui_page_ops_t *ui_page_operations(ui_page_id_t page)

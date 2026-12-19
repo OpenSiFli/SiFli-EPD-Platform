@@ -18,6 +18,7 @@
 #include "network_time.h"
 #include "app_service.h"
 #include "system_reset.h"
+#include "oobe_store.h"
 #include "system_info.h"
 #include "device_identity.h"
 #include "wlan_service.h"
@@ -274,6 +275,8 @@ int main(void)
 
     epd_device_id_init();
     system_reset_init();
+    app_recovery_init();
+    oobe_init();
     if (!system_reset_blocks_apps()) app_installer_init();
     epd_crash_capture_post_boot();
     epd_eval_init();
@@ -307,7 +310,8 @@ int main(void)
         ui_navigation_run_page("settings", UI_PAGE_RESET_SETTINGS);
     }
     else if (app_recovery_active()) launcher_open(UI_PAGE_SETTINGS);
-    if (!system_reset_blocks_apps()) reminder_start();
+    else if (oobe_blocks_apps()) ui_navigation_open(UI_PAGE_OOBE);
+    if (!system_reset_blocks_apps() && !oobe_blocks_apps()) reminder_start();
     ret = epd_ui_schedule_start();
     if (ret != RT_EOK)
     {

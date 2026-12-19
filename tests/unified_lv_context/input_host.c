@@ -15,15 +15,23 @@ enum { UI_SETTING_TOUCH };
 enum { shell_touch_unlocked };
 static bool epd_keyboard_back(lv_obj_t *owner);
 static bool mock_locked, mock_sleeping, mock_wake_consume, mock_btn_pressed, mock_edge_valid;
+static bool mock_touch_enabled = true;
 static uint32_t mock_edge_tick;
-static unsigned lock_calls, power_menu_calls;
+static unsigned lock_calls, power_menu_calls, side_key_calls;
+static epd_app_key_t last_side_key;
 static bool ui_navigation_cancel(void) { return false; }
 static bool ui_shell_locked(void) { return mock_locked; }
 static void ui_shell_lock(void) { ++lock_calls; }
 static void ui_shell_power_menu(void) { ++power_menu_calls; }
+static void ui_shell_side_key(epd_app_key_t key) { ++side_key_calls; last_side_key = key; }
+static uint32_t ui_shell_next_delay(uint32_t delay) { return delay; }
 static void frontlight_wake(void) {}
-static bool ui_settings_enabled(int setting) { (void)setting; return true; }
-static bool ui_settings_set(int setting, int value) { (void)setting; (void)value; return true; }
+static bool ui_settings_enabled(int setting) { return setting == UI_SETTING_TOUCH ? mock_touch_enabled : true; }
+static bool ui_settings_set(int setting, int value)
+{
+    if (setting == UI_SETTING_TOUCH) mock_touch_enabled = value != 0;
+    return true;
+}
 static const char *epd_get_str(int id) { (void)id; return ""; }
 void epd_app_toast(const char *text, uint32_t duration_ms) { (void)text; (void)duration_ms; }
 static bool epd_power_sleeping(void) { return mock_sleeping; }
@@ -166,6 +174,26 @@ static void close_self(epd_app_key_t key, epd_app_key_event_t event, void *data)
 }
 static void noop(epd_app_key_t key, epd_app_key_event_t event, void *data)
 { (void)key; (void)event; (void)data; ++callbacks; }
+static unsigned press_only_hits, click_only_hits;
+static void books_press_only(epd_app_key_t key, epd_app_key_event_t event, void *data)
+{
+    (void)key; (void)data;
+    if (event == EPD_APP_KEY_PRESSED) ++press_only_hits;
+}
+static void books_press_unlisten(epd_app_key_t key, epd_app_key_event_t event, void *data)
+{
+    (void)key;
+    if (event == EPD_APP_KEY_PRESSED)
+    {
+        ++press_only_hits;
+        epd_app_input_unlisten(data);
+    }
+}
+static void gallery_click_only(epd_app_key_t key, epd_app_key_event_t event, void *data)
+{
+    (void)key; (void)data;
+    if (event == EPD_APP_KEY_CLICKED) ++click_only_hits;
+}
 static bool ops_key(uint32_t key) { CHECK(key == LV_KEY_ESC); ++callbacks; return false; }
 static const epd_input_ops_t plain_ops = {NULL, NULL, ops_key};
 static lv_group_t *test_group;
@@ -279,7 +307,7 @@ int main(void)
     owned_roots[2] = object;
     current = 2; CHECK(epd_app_input_listen(object, noop, NULL));
     current = 0; physical_post(BUTTONS_KEY2, true); physical_post(BUTTONS_KEY2, false);
-    closed[1] = true; epd_input_process(); CHECK(callbacks == 3 && !scopes);
+    closed[1] = true; epd_input_process(); CHECK(callbacks == 3 && !scopes && side_key_calls == 0);
     lv_obj_delete(object); check_balanced();
 
     /* 9. Captured owner preservation */
@@ -360,8 +388,141 @@ int main(void)
     lv_tick_inc(150);
     epd_input_process();
     CHECK(power_menu_calls == 2 && lock_calls == 1);
+    /* Complete the WAKE_RELEASE_MS settle window after release_observed before 14a. */
+    lv_tick_inc(150);
+    epd_input_process();
+
+    /* 14a. App listener handling PRESSED (books-style) strictly blocks system fallback on RELEASED/CLICKED. */
+    side_key_calls = 0; last_side_key = (epd_app_key_t)0;
+    press_only_hits = click_only_hits = 0;
+    mock_touch_enabled = true;
+    object = lv_obj_create(lv_screen_active());
+    owned_roots[2] = object;
+    current = 2; CHECK(epd_app_input_listen(object, books_press_only, NULL));
+    current = 0;
+    physical_post(BUTTONS_KEY2, true); epd_input_process();
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY2, false); epd_input_process();
+    physical_post(BUTTONS_KEY3, true); epd_input_process();
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY3, false); epd_input_process();
+    CHECK(press_only_hits == 2 && side_key_calls == 0);
+    /* Even if PRESSED handler unlistens itself mid-press, release MUST NOT trigger system fallback. */
+    current = 2; CHECK(epd_app_input_listen(object, books_press_unlisten, object));
+    current = 0;
+    physical_post(BUTTONS_KEY2, true); epd_input_process();
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY2, false); epd_input_process();
+    CHECK(press_only_hits == 3 && side_key_calls == 0);
+    lv_obj_delete(object); check_balanced();
+
+    /* 14b. App listener handling CLICKED (gallery/store-style) strictly blocks system fallback. */
+    object = lv_obj_create(lv_screen_active());
+    owned_roots[2] = object;
+    current = 2; CHECK(epd_app_input_listen(object, gallery_click_only, NULL));
+    current = 0;
+    physical_post(BUTTONS_KEY2, true); epd_input_process();
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY2, false); epd_input_process();
+    physical_post(BUTTONS_KEY3, true); epd_input_process();
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY3, false); epd_input_process();
+    CHECK(click_only_hits == 2 && side_key_calls == 0);
+    lv_obj_delete(object); check_balanced();
+
+    /* 14c. Active scope with callback==NULL AND active_scope()==NULL both invoke ui_shell_side_key on CLICKED. */
+    object = lv_obj_create(lv_screen_active());
+    CHECK(epd_app_input_group(object) != NULL);
+    physical_post(BUTTONS_KEY2, true); epd_input_process();
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY2, false); epd_input_process();
+    CHECK(side_key_calls == 1 && last_side_key == EPD_APP_KEY2);
+    physical_post(BUTTONS_KEY3, true); epd_input_process();
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY3, false); epd_input_process();
+    CHECK(side_key_calls == 2 && last_side_key == EPD_APP_KEY3);
+    /* Power-only mode must ignore KEY2/KEY3. */
+    physical_post(BUTTONS_KEY2, true);
+    physical_post(BUTTONS_KEY2, false);
+    epd_input_process_power_key();
+    CHECK(side_key_calls == 2);
+    lv_obj_delete(object); check_balanced();
+    /* Now active_scope() == NULL. */
+    physical_post(BUTTONS_KEY2, true); epd_input_process();
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY2, false); epd_input_process();
+    CHECK(side_key_calls == 3 && last_side_key == EPD_APP_KEY2);
+    physical_post(BUTTONS_KEY3, true); epd_input_process();
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY3, false); epd_input_process();
+    CHECK(side_key_calls == 4 && last_side_key == EPD_APP_KEY3);
+
+    /* 14d. Touch rescue (!TOUCH + KEY2 1.5s hold) sets long_sent and suppresses ui_shell_side_key. */
+    mock_touch_enabled = false;
+    mock_btn_pressed = true;
+    physical_post(BUTTONS_KEY2, true); epd_input_process();
+    CHECK(!mock_touch_enabled && side_key_calls == 4);
+    lv_tick_inc(1500);
+    epd_input_process();
+    CHECK(mock_touch_enabled && side_key_calls == 4);
+    mock_btn_pressed = false;
+    physical_post(BUTTONS_KEY2, false); epd_input_process();
+    CHECK(side_key_calls == 4);
+    /* Short press (<1.5s) while !TOUCH still dispatches system side key without unlocking touch. */
+    mock_touch_enabled = false;
+    physical_post(BUTTONS_KEY2, true); epd_input_process();
+    lv_tick_inc(200);
+    physical_post(BUTTONS_KEY2, false); epd_input_process();
+    CHECK(!mock_touch_enabled && side_key_calls == 5 && last_side_key == EPD_APP_KEY2);
+    mock_touch_enabled = true;
+
+    /* 14e. Mid-press scope unlisten, destroy, overlay push, or clear invalidates gesture with zero phantom fallback. */
+    /* Subcase 1: app listener unlistens mid-press */
+    object = lv_obj_create(lv_screen_active());
+    owned_roots[2] = object;
+    current = 2; CHECK(epd_app_input_listen(object, gallery_click_only, NULL));
+    current = 0;
+    physical_post(BUTTONS_KEY2, true); epd_input_process();
+    current = 2; epd_app_input_unlisten(object);
+    current = 0;
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY2, false); epd_input_process();
+    CHECK(click_only_hits == 2 && side_key_calls == 5);
+    lv_obj_delete(object); check_balanced();
+
+    /* Subcase 2: callback==NULL scope destroyed mid-press */
+    object = lv_obj_create(lv_screen_active());
+    CHECK(epd_app_input_group(object) != NULL);
+    physical_post(BUTTONS_KEY2, true); epd_input_process();
+    lv_obj_delete(object);
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY2, false); epd_input_process();
+    CHECK(side_key_calls == 5);
+    check_balanced();
+
+    /* Subcase 3: modal scope pushed on top and dismissed mid-press */
+    object = lv_obj_create(lv_screen_active());
+    CHECK(epd_app_input_group(object) != NULL);
+    physical_post(BUTTONS_KEY3, true); epd_input_process();
+    lv_obj_t *modal = lv_obj_create(lv_layer_top());
+    CHECK(epd_app_input_group(modal) != NULL);
+    lv_obj_delete(modal);
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY3, false); epd_input_process();
+    CHECK(side_key_calls == 5);
+    lv_obj_delete(object); check_balanced();
+
+    /* Subcase 4: epd_input_clear() mid-press */
+    object = lv_obj_create(lv_screen_active());
+    CHECK(epd_app_input_group(object) != NULL);
+    physical_post(BUTTONS_KEY2, true); epd_input_process();
+    epd_input_clear();
+    lv_tick_inc(80);
+    physical_post(BUTTONS_KEY2, false); epd_input_process();
+    CHECK(side_key_calls == 5);
+    lv_obj_delete(object); check_balanced();
 
     lv_display_delete(display); lv_deinit(); check_balanced();
-    printf("PASS input_context: ownership isolation, close, ancestors, self-unsubscribe, replacement, keyboard delete, failed enter, queued keys, power-key 3s hold\n");
+    printf("PASS input_context: ownership isolation, close, ancestors, self-unsubscribe, replacement, keyboard delete, failed enter, queued keys, power-key 3s hold, 3-tier side-key priority\n");
     return 0;
 }

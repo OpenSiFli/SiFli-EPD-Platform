@@ -26,6 +26,8 @@ typedef struct { bool available, locked, output_valid; unsigned output_percent; 
 typedef struct { char id[32], name[64], icon_file[64]; const void *icon; int volume; } epd_app_entry_t;
 typedef void *intent_t;
 static bool locked, idle = true, sound_ready = true, storage_busy, group_fail;
+static bool system_reset_blocks_apps(void) { return false; }
+static bool oobe_blocks_apps(void) { return false; }
 static unsigned scale = 100, scale_revision = 1, locale_revision = 1, catalog_revision = 1;
 static unsigned panels, labels, icons, font_creates, font_destroys, groups, full, interaction, writes;
 static unsigned notice_revision = 1, notice_count, sound_reads, sound_max = 16;

@@ -2,6 +2,12 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef EPD_CALENDAR_HOST
+#include "platform/epd_locale.h"
+static bool calendar_english(void) { return strcmp(epd_locale_get(), "en_us") == 0; }
+#else
+static bool calendar_english(void) { return false; }
+#endif
 #include "epd_calendar_table.inc"
 
 static bool leap(int y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); }
@@ -136,11 +142,13 @@ static const char *months[]={"正月","二月","三月","四月","五月","六�
 static const char *days[]={"初一","初二","初三","初四","初五","初六","初七","初八","初九","初十","十一","十二","十三","十四","十五","十六","十七","十八","十九","二十","廿一","廿二","廿三","廿四","廿五","廿六","廿七","廿八","廿九","三十"};
 const char *epd_date_label(epd_date_t d, bool festivals, bool lunar)
 {
+    bool en = calendar_english();
     epd_lunar_t l;bool ok=epd_date_to_lunar(d,&l);
     if(festivals) {
-        if(d.month==1&&d.day==1)return "元旦";
-        if(d.month==5&&d.day==1)return "劳动节";
-        if(d.month==10&&d.day==1)return "国庆节";
+        if(d.month==1&&d.day==1)return en ? "New Year" : "元旦";
+        if(d.month==5&&d.day==1)return en ? "Labor Day" : "劳动节";
+        if(d.month==10&&d.day==1)return en ? "National Day" : "国庆节";
+        if(en)return "";
         if(ok&&!l.leap) {
             if(l.date.month==1&&l.date.day==1)return "春节";
             if(l.date.month==1&&l.date.day==15)return "元宵";
@@ -153,12 +161,16 @@ const char *epd_date_label(epd_date_t d, bool festivals, bool lunar)
         }
         const char *term=epd_calendar_term(d); if(term)return term;
     }
+    if(en)return "";
     return lunar&&ok ? (l.date.day==1?months[l.date.month-1]:days[l.date.day-1]) : "";
 }
 bool epd_date_lunar_text(epd_date_t d,char *out,size_t size)
 {
     epd_lunar_t l;if(!out||!size)return false;out[0]=0;if(!epd_date_to_lunar(d,&l))return false;
-    int n=snprintf(out,size,"%s%s%s",l.leap?"闰":"",months[l.date.month-1],days[l.date.day-1]);return n>=0&&(size_t)n<size;
+    int n=calendar_english()
+        ? snprintf(out,size,"Lunar %s%u/%u",l.leap?"Leap ":"",(unsigned)l.date.month,(unsigned)l.date.day)
+        : snprintf(out,size,"%s%s%s",l.leap?"闰":"",months[l.date.month-1],days[l.date.day-1]);
+    return n>=0&&(size_t)n<size;
 }
 #ifndef EPD_CALENDAR_HOST
 #include <rtm.h>

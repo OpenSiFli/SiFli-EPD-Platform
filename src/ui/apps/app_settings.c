@@ -22,6 +22,8 @@
 #include "reading_font.h"
 #include "device_identity.h"
 #include "settings_wireless.h"
+#include "app_wallpaper.h"
+#include "reading_fonts.h"
 #include "frontlight.h"
 #include "usb_card_reader.h"
 #include "system_reset.h"
@@ -64,7 +66,7 @@
 #define ABOUT_VERSION_TAP (-7321)
 #define EVAL_ACTION_CONFIRM (-7322)
 
-enum { HERO_ROW_COUNT = 8 };
+enum { HERO_ROW_COUNT = 9 };
 
 typedef struct
 {
@@ -80,6 +82,7 @@ typedef struct
     lv_obj_t *hero_card, *hero_art, *hero_name, *hero_sub;
     lv_obj_t *group_cards[3];
     hero_row_t hero_rows[HERO_ROW_COUNT];
+    int32_t hero_card_w, hero_rx, hero_row_h;
     ui_setting_id_t option;
     int32_t bottom;
     uint32_t poll_tick;
@@ -251,17 +254,17 @@ static void hero_settings_create(settings_page_t *view)
     lv_obj_set_style_text_color(view->hero_sub, BLOOM_COLOR_INK_SUB, 0);
     lv_obj_remove_flag(view->hero_sub, LV_OBJ_FLAG_CLICKABLE);
 
-    /* Symmetrical 4-2-2 Rounded Card Groups */
-    static const unsigned group_counts[3] = {4, 2, 2};
+    /* Symmetrical 4-2-3 Rounded Card Groups */
+    static const unsigned group_counts[3] = {4, 2, 3};
     static const int targets[HERO_ROW_COUNT] = {
         UI_PAGE_NETWORK_SETTINGS, UI_PAGE_DISPLAY_SETTINGS, UI_PAGE_LOCK_OPTIONS, UI_PAGE_SOUND,
         AI_HUB_OPEN, UI_PAGE_APP_MANAGEMENT,
-        UI_PAGE_MORE_SETTINGS, UI_PAGE_FIRMWARE_UPDATE
+        UI_PAGE_MORE_SETTINGS, UI_PAGE_FIRMWARE_UPDATE, UI_PAGE_USER_GUIDE
     };
     const lv_image_dsc_t *icons[HERO_ROW_COUNT] = {
         &ui_icon_settings_wifi, &ui_icon_settings_display, &ui_icon_settings_lock, &ui_icon_settings_sound,
         &ui_icon_settings_voice, &ui_icon_settings_apps,
-        &ui_icon_settings_more, &ui_icon_settings_update
+        &ui_icon_settings_more, &ui_icon_settings_update, &ui_icon_file_book
     };
 
     unsigned idx = 0;
@@ -328,6 +331,58 @@ static void hero_settings_create(settings_page_t *view)
     }
 }
 
+static void hero_row_layout_text(hero_row_t *hr, int32_t card_w, int32_t rx, int32_t row_h,
+                                 const char *title, const char *val)
+{
+    if (!hr || !hr->title || !hr->value || card_w <= rx) return;
+    int32_t right_pad = epd_ui_px(44);
+    int32_t avail = LV_MAX(1, card_w - rx - right_pad);
+    const lv_font_t *tf = epd_app_font_role(EPD_FONT_SUBTITLE);
+    const lv_font_t *vf = epd_app_font_role(EPD_FONT_SMALL);
+    bool has_val = val && val[0];
+    int32_t title_w = avail, val_w = 0;
+
+    if (has_val)
+    {
+        int32_t gap = epd_ui_px(12);
+        lv_point_t tsz = {0}, vsz = {0};
+        lv_text_get_size(&tsz, title ? title : "", tf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        lv_text_get_size(&vsz, val, vf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (tsz.x + gap + vsz.x > avail)
+        {
+            tf = epd_app_font_role(EPD_FONT_BODY);
+            vf = epd_app_font_role(EPD_FONT_CAPTION);
+            lv_text_get_size(&tsz, title ? title : "", tf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            lv_text_get_size(&vsz, val, vf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            if (tsz.x + gap + vsz.x > avail)
+            {
+                tf = epd_app_font_role(EPD_FONT_SMALL);
+                lv_text_get_size(&tsz, title ? title : "", tf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            }
+        }
+        int32_t max_val = avail / 2;
+        val_w = LV_MIN(max_val, vsz.x + epd_ui_px(4));
+        if (tsz.x + gap + val_w <= avail)
+            title_w = avail - val_w - gap;
+        else
+        {
+            int32_t want_title = LV_MIN(avail - gap - epd_ui_px(48), tsz.x + epd_ui_px(4));
+            title_w = LV_MAX(avail / 2, want_title);
+            val_w = LV_MAX(1, avail - title_w - gap);
+        }
+    }
+    lv_obj_set_style_text_font(hr->title, tf, 0);
+    lv_obj_set_pos(hr->title, rx, (row_h - tf->line_height) / 2);
+    lv_obj_set_size(hr->title, title_w, tf->line_height);
+    object_visible(hr->value, has_val);
+    if (has_val)
+    {
+        lv_obj_set_style_text_font(hr->value, vf, 0);
+        lv_obj_set_pos(hr->value, card_w - val_w - right_pad, (row_h - vf->line_height) / 2);
+        lv_obj_set_size(hr->value, val_w, vf->line_height);
+    }
+}
+
 static void hero_settings_layout(settings_page_t *view)
 {
     if (!view || !view->hero_card) return;
@@ -338,14 +393,13 @@ static void hero_settings_layout(settings_page_t *view)
     int32_t group_gap = epd_ui_px(16);
 
     const lv_font_t *name_f = epd_app_font_role(EPD_FONT_TITLE);
-    const lv_font_t *body_f = epd_app_font_role(EPD_FONT_SUBTITLE);
     const lv_font_t *cap_f = epd_app_font_role(EPD_FONT_SMALL);
 
-    /* Adapt row height smoothly so Hero + 8 rows fit single-screen without clipping */
+    /* Adapt row height smoothly so Hero + 9 rows fit single-screen without clipping */
     int32_t hero_h = LV_MAX(epd_ui_px(128), name_f->line_height + cap_f->line_height + epd_ui_px(44));
     int32_t max_row_h = (avail_h - hero_h - 3 * group_gap - epd_ui_px(12)) / HERO_ROW_COUNT;
     int32_t row_h = LV_CLAMP(epd_ui_px(72), LV_MIN(epd_ui_px(88), max_row_h), epd_ui_px(96));
-    if (hero_h + 8 * row_h + 3 * group_gap > avail_h)
+    if (hero_h + HERO_ROW_COUNT * row_h + 3 * group_gap > avail_h)
         lv_obj_add_flag(view->body, LV_OBJ_FLAG_SCROLLABLE);
     else
         lv_obj_remove_flag(view->body, LV_OBJ_FLAG_SCROLLABLE);
@@ -371,14 +425,15 @@ static void hero_settings_layout(settings_page_t *view)
     lv_obj_set_pos(view->hero_sub, tx, ty + name_f->line_height + epd_ui_px(8));
     lv_obj_set_size(view->hero_sub, tw, cap_f->line_height);
 
-    /* 4-2-2 Card Groups */
-    static const unsigned group_counts[3] = {4, 2, 2};
+    /* 4-2-3 Card Groups */
+    static const unsigned group_counts[3] = {4, 2, 3};
     int32_t y = hero_h + group_gap;
     int32_t badge_s = LV_MIN(epd_ui_px(48), row_h - epd_ui_px(20));
     int32_t icon_s = LV_MIN(epd_ui_px(32), badge_s - epd_ui_px(12));
     int32_t rx = epd_ui_px(20) + badge_s + epd_ui_px(16);
-    int32_t val_w = epd_ui_px(196);
-    int32_t title_w = LV_MAX(1, card_w - rx - val_w - epd_ui_px(50));
+    view->hero_card_w = card_w;
+    view->hero_rx = rx;
+    view->hero_row_h = row_h;
 
     unsigned idx = 0;
     for (unsigned g = 0; g < 3; ++g)
@@ -402,13 +457,7 @@ static void hero_settings_layout(settings_page_t *view)
             lv_obj_set_size(hr->icon, icon_s, icon_s);
             lv_obj_center(hr->icon);
 
-            lv_obj_set_style_text_font(hr->title, body_f, 0);
-            lv_obj_set_pos(hr->title, rx, (row_h - body_f->line_height) / 2);
-            lv_obj_set_size(hr->title, title_w, body_f->line_height);
-
-            lv_obj_set_style_text_font(hr->value, cap_f, 0);
-            lv_obj_set_pos(hr->value, card_w - val_w - epd_ui_px(44), (row_h - cap_f->line_height) / 2);
-            lv_obj_set_size(hr->value, val_w, cap_f->line_height);
+            hero_row_layout_text(hr, card_w, rx, row_h, lv_label_get_text(hr->title), lv_label_get_text(hr->value));
 
             if (hr->divider)
             {
@@ -448,7 +497,7 @@ static void hero_settings_update(settings_page_t *view)
     network_snapshot_t net;
     network_snapshot(&net);
     const char *net_val = !net.ready ? epd_get_str(settings_no_network) :
-                          net.source == NETWORK_WIFI ? "WLAN" : "BT PAN";
+                          net.source == NETWORK_WIFI ? "WLAN" : epd_get_str(wireless_bluetooth);
 
     frontlight_snapshot_t fl;
     frontlight_get(&fl);
@@ -485,15 +534,18 @@ static void hero_settings_update(settings_page_t *view)
         epd_get_str(settings_ai_speech),
         epd_get_str(settings_apps_storage),
         epd_get_str(settings_general_time),
-        epd_get_str(settings_update)
+        epd_get_str(settings_update),
+        epd_get_str(settings_manual)
     };
     const char *vals[HERO_ROW_COUNT] = {
         net_val, fl_val, lock_val, snd_val,
         "", free_str,
-        lang_val, upd_val
+        lang_val, upd_val, ""
     };
     for (unsigned i = 0; i < HERO_ROW_COUNT; ++i)
     {
+        hero_row_layout_text(&view->hero_rows[i], view->hero_card_w, view->hero_rx, view->hero_row_h,
+                             titles[i], vals[i]);
         text_update(view->hero_rows[i].title, titles[i]);
         text_update(view->hero_rows[i].value, vals[i]);
     }
@@ -1142,7 +1194,7 @@ void settings_resume(void)
     {
     case UI_PAGE_DISPLAY_SETTINGS:
     {
-        char refresh[64], brightness[48], navigation[64];
+        char refresh[64], brightness[48], navigation[64], side_key_up[64], side_key_down[64];
         reading_font_info_t font;
         bool found = reading_font_get(READING_FONT_BUILTIN, &font);
         frontlight_snapshot_t light;
@@ -1158,7 +1210,9 @@ void settings_resume(void)
             {.key=UI_PAGE_UI_SCALE, .kind=UI_SETTINGS_ROW_LINK,
              .title=ui_settings_label(UI_SETTING_UI_SCALE), .value=ui_settings_value(UI_SETTING_UI_SCALE), .enabled=true},
             setting_item(UI_SETTING_FULL_REFRESH, refresh, sizeof(refresh)),
-            setting_item(UI_SETTING_NAVIGATION, navigation, sizeof(navigation))
+            setting_item(UI_SETTING_NAVIGATION, navigation, sizeof(navigation)),
+            setting_item(UI_SETTING_SIDE_KEY_UP, side_key_up, sizeof(side_key_up)),
+            setting_item(UI_SETTING_SIDE_KEY_DOWN, side_key_down, sizeof(side_key_down))
         };
         SHOW(rows); break;
     }
@@ -1193,9 +1247,11 @@ void settings_resume(void)
     {
         network_snapshot_t network;
         network_snapshot(&network);
+        char bt_pan[32];
+        snprintf(bt_pan, sizeof(bt_pan), "%s PAN", epd_get_str(wireless_bluetooth));
         ui_settings_list_row_t rows[] = {
             INFO(-2, epd_get_str(settings_active_network), !network.ready ? epd_get_str(settings_no_network) :
-                 network.source == NETWORK_WIFI ? "WLAN" : "Bluetooth PAN")
+                 network.source == NETWORK_WIFI ? "WLAN" : bt_pan)
         };
         SHOW(rows); break;
     }
@@ -1486,7 +1542,8 @@ bool settings_action(int *request)
         ui_setting_id_t id = target - SETTING_CHANGE_BASE;
         bool allowed = (page == UI_PAGE_TEXT_SETTINGS && (id == UI_SETTING_TOUCH || (id >= UI_SETTING_FONT && id <= UI_SETTING_ENCODING))) ||
                        (page == UI_PAGE_DISPLAY_SETTINGS && (id == UI_SETTING_FULL_REFRESH ||
-                         id == UI_SETTING_NAVIGATION)) ||
+                         id == UI_SETTING_NAVIGATION || id == UI_SETTING_SIDE_KEY_UP ||
+                         id == UI_SETTING_SIDE_KEY_DOWN)) ||
                        (page == UI_PAGE_LOCK_OPTIONS && (id == UI_SETTING_TIMEOUT || id == UI_SETTING_SYSTEM_SLEEP)) ||
                        (page == UI_PAGE_BLUETOOTH_SETTINGS && id == UI_SETTING_BLUETOOTH);
         if (!allowed) return true;
@@ -1513,6 +1570,10 @@ void settings_process(void)
     sound_page_process();
     scale_page_process();
     ui_firmware_update_process();
+    ui_ai_settings_process();
+    ui_speech_settings_process();
+    wallpaper_page_process();
+    reading_fonts_process();
     if (current->id == UI_PAGE_SETTINGS && settings_open_update_pending && !current->popup && pending_page == NAV_IDLE)
     {
         settings_open_update_pending = false;
@@ -1523,7 +1584,7 @@ void settings_process(void)
     if (!view || current->popup) return;
     if (view->hero_card)
     {
-        if (view->bottom != ui_shell_content_bottom()) settings_layout(view);
+        if (view->bottom != ui_shell_content_bottom()) { settings_layout(view); hero_settings_update(view); }
         if (lv_tick_elaps(view->poll_tick) >= 1500 && lv_refreshing_done())
         {
             hero_settings_update(view);

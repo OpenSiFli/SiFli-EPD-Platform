@@ -29,12 +29,9 @@ typedef struct {
     uint32_t sync_id;
     bool sync_done;
     epd_ai_error_t sync_error;
-    bool initializing, candidate_discarded, draft_ready, draft_dirty, draft_writing;
+    bool initializing, candidate_discarded;
     ai_config_t *candidate;
     uint32_t candidate_id, candidate_session;
-    ai_settings_draft_t draft, draft_io;
-    rt_tick_t draft_due;
-    epd_ai_error_t draft_error;
 } settings_state_t;
 
 static settings_state_t *state;
@@ -60,30 +57,6 @@ static void clear_candidate(settings_state_t *s)
     s->candidate = NULL; s->candidate_id = 0; s->candidate_discarded = false;
     state_unlock(s);
     if (candidate) { memset(candidate, 0, sizeof(*candidate)); ai_free(candidate); }
-}
-
-static void draft_clear_locked(settings_state_t *s)
-{
-    uint32_t revision = s->draft.revision == UINT32_MAX ? UINT32_MAX : s->draft.revision + 1;
-    memset(&s->draft, 0, sizeof(s->draft)); s->draft.revision = revision;
-    s->draft_dirty = true; s->draft_error = EPD_AI_OK; s->draft_due = rt_tick_get();
-}
-
-static void save_draft(settings_state_t *s)
-{
-    state_lock(s, true);
-    s->draft_io = s->draft; s->draft_writing = true;
-    state_unlock(s);
-    epd_ai_error_t error = ai_settings_draft_store(&s->draft_io);
-    state_lock(s, true);
-    if (s->draft_io.revision == s->draft.revision)
-    {
-        s->draft_error = error;
-        if (error == EPD_AI_OK) s->draft_dirty = false;
-    }
-    s->draft_writing = false;
-    memset(&s->draft_io, 0, sizeof(s->draft_io));
-    state_unlock(s);
 }
 
 static void cancel_tests_locked(settings_state_t *s, uint32_t id)
@@ -273,21 +246,6 @@ static epd_ai_error_t initialize(settings_state_t *s)
     return error;
 }
 
-static epd_ai_error_t load_draft(settings_state_t *s)
-{
-    state_lock(s, true);
-    bool needed = !s->draft_ready;
-    state_unlock(s);
-    if (!needed) return EPD_AI_OK;
-    epd_ai_error_t error = ai_settings_draft_load(&s->draft_io);
-    state_lock(s, true);
-    if (error == EPD_AI_OK) { s->draft = s->draft_io; s->draft_ready = true; }
-    memset(&s->draft_io, 0, sizeof(s->draft_io));
-    s->draft_error = error;
-    state_unlock(s);
-    return error;
-}
-
 static void settings_run(epd_service_t *service)
 {
     settings_state_t *s = state;
@@ -296,7 +254,6 @@ static void settings_run(epd_service_t *service)
     state_unlock(s);
     epd_service_sleep_acquire(service);
     initialize(s);
-    load_draft(s);
     state_lock(s, true); s->initializing = false; state_unlock(s);
     app_service_ui_signal(EPD_SERVICE_UI_AI);
     for (;;)
@@ -306,15 +263,6 @@ static void settings_run(epd_service_t *service)
         { s->stopping = true; cancel_tests_locked(s, 0); }
         if (s->candidate_discarded || (s->stopping && s->candidate))
         { state_unlock(s); clear_candidate(s); continue; }
-        if (!s->queued && s->draft_dirty && s->draft_error == EPD_AI_OK)
-        {
-            rt_int32_t delay = (rt_int32_t)(s->draft_due - rt_tick_get());
-            bool now = s->stopping || s->quiescing || delay <= 0;
-            state_unlock(s);
-            if (now) save_draft(s);
-            else epd_service_wait(service, delay);
-            continue;
-        }
         if (!s->queued)
         {
             bool stop = s->stopping;
@@ -376,11 +324,7 @@ static void settings_run(epd_service_t *service)
             else if (operation == AI_SETTINGS_TEST)
                 completion.error = run_test(s, &s->active.job, &completion);
             else if (completion.operation == AI_SETTINGS_RELOAD)
-            {
                 completion.error = initialize(s);
-                epd_ai_error_t draft_error = load_draft(s);
-                if (completion.error == EPD_AI_OK) completion.error = draft_error;
-            }
             else { attempted_mutation = mutates(operation); completion.error = change_config(&s->active.job); }
         }
         state_lock(s, true);
@@ -391,11 +335,6 @@ static void settings_run(epd_service_t *service)
         if (attempted_mutation &&
             (completion.error == EPD_AI_OK || completion.error == EPD_AI_STORAGE))
             s->save_failed = completion.error == EPD_AI_STORAGE;
-        if (operation == AI_SETTINGS_RELOAD && s->draft_dirty) s->draft_error = EPD_AI_OK;
-        if (completion.error == EPD_AI_OK && s->active.job.draft_revision &&
-            s->active.job.draft_revision == s->draft.revision &&
-            (operation == AI_SETTINGS_SAVE_PROFILE || operation == AI_SETTINGS_REMOVE))
-            draft_clear_locked(s);
         if (s->sync_id == completion.job_id)
         { s->sync_error = completion.error; s->sync_done = true; }
         memset(&s->active, 0, sizeof(s->active));
@@ -467,8 +406,6 @@ epd_ai_error_t ai_settings_snapshot(ai_settings_snapshot_t *out)
     out->stopping = s->stopping;
     out->active_job_id = s->active.id; out->completed_job_id = s->completed_id;
     out->queued = s->queued; out->last_result = s->last;
-    out->draft_ready = s->draft_ready; out->draft_available = s->draft.present != 0;
-    out->draft_error = s->draft_error;
     state_unlock(s);
     if (!out->initialized) return EPD_AI_OK;
     ai_config_t *copy = NULL;
@@ -569,59 +506,6 @@ void ai_settings_import_discard(uint32_t id)
     state_unlock(s);
 }
 
-epd_ai_error_t ai_settings_draft_set(const ai_settings_draft_t *draft, uint32_t *revision)
-{
-    if (!revision || !ai_settings_draft_valid(draft) || !draft->present) return EPD_AI_INVALID;
-    settings_state_t *s = state;
-    if (!s) return EPD_AI_BUSY;
-    state_lock(s, true);
-    /* revision is assigned by the service, not by a reopened page. */
-    size_t offset = offsetof(ai_settings_draft_t, present);
-    bool same = !memcmp((const char *)&s->draft + offset, (const char *)draft + offset, sizeof(*draft) - offset);
-    if (same && s->draft_error == EPD_AI_OK)
-    { *revision = s->draft.revision; state_unlock(s); return EPD_AI_OK; }
-    if (s->draft.revision == UINT32_MAX) { state_unlock(s); return EPD_AI_LIMIT; }
-    if (!s->draft_ready || !s->service || s->stopping || s->quiescing ||
-        !epd_service_sleep_acquire(s->service))
-    { state_unlock(s); return EPD_AI_BUSY; }
-    uint32_t next = s->draft.revision + 1;
-    s->draft = *draft; s->draft.revision = *revision = next;
-    s->draft_dirty = true; s->draft_error = EPD_AI_OK;
-    s->draft_due = rt_tick_get() + rt_tick_from_millisecond(500);
-    epd_service_wake(s->service);
-    state_unlock(s);
-    return EPD_AI_OK;
-}
-
-epd_ai_error_t ai_settings_draft_get(ai_settings_draft_t *draft)
-{
-    if (!draft) return EPD_AI_INVALID;
-    settings_state_t *s = state;
-    if (!s || !state_lock(s, false)) return EPD_AI_BUSY;
-    epd_ai_error_t error = !s->draft_ready ? (s->draft_error ? s->draft_error : EPD_AI_BUSY) :
-                          s->draft.present ? EPD_AI_OK : EPD_AI_NOT_FOUND;
-    if (error == EPD_AI_OK) *draft = s->draft;
-    state_unlock(s);
-    return error;
-}
-
-epd_ai_error_t ai_settings_draft_discard(uint32_t revision)
-{
-    settings_state_t *s = state;
-    if (!s) return EPD_AI_BUSY;
-    state_lock(s, true);
-    if (!s->draft_ready)
-    { epd_ai_error_t error = s->draft_error ? s->draft_error : EPD_AI_BUSY; state_unlock(s); return error; }
-    if (!s->draft.present) { state_unlock(s); return EPD_AI_OK; }
-    if (revision == UINT32_MAX) { state_unlock(s); return EPD_AI_LIMIT; }
-    if (!s->service || s->stopping || s->quiescing || !revision || revision != s->draft.revision ||
-        !epd_service_sleep_acquire(s->service))
-    { state_unlock(s); return EPD_AI_BUSY; }
-    draft_clear_locked(s); epd_service_wake(s->service);
-    state_unlock(s);
-    return EPD_AI_OK;
-}
-
 void ai_settings_cancel(uint32_t job_id)
 {
     settings_state_t *s = state;
@@ -637,13 +521,11 @@ bool ai_settings_flush(void)
     settings_state_t *s = state;
     if (!s) return true;
     if (!state_lock(s, false)) return false;
-    bool pending = s->initializing || s->active.id || s->queued || s->draft_writing ||
-                   (s->draft_dirty && s->draft_error == EPD_AI_OK);
+    bool pending = s->initializing || s->active.id || s->queued;
     bool wake = pending && !s->quiescing;
     s->quiescing = pending;
     cancel_tests_locked(s, 0);
-    bool done = !s->initializing && !s->active.id && !s->queued && !s->save_failed &&
-                !s->draft_dirty && !s->draft_writing;
+    bool done = !s->initializing && !s->active.id && !s->queued && !s->save_failed;
     /* Wake once for new work. Polling must let the GUI sleep so lower-priority
      * save and storage-handoff workers can complete. */
     if (wake && s->service) epd_service_wake(s->service);

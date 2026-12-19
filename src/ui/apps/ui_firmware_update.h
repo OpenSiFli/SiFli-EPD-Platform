@@ -10,6 +10,7 @@ void ui_firmware_update_resume(void);
 void ui_firmware_update_pause(void);
 void ui_firmware_update_stop(void);
 void ui_firmware_update_process(void);
+void ui_firmware_update_retranslate(void);
 void ui_firmware_update_restore_focus(void);
 bool ui_firmware_update_action(int *target);
 

@@ -10,7 +10,9 @@
 #include "bloom_style.h"
 #include "platform/app_icon_cache.h"
 #include "platform/epd_power.h"
+#include "sleep_guard.h"
 #include "system_reset_guard.h"
+#include "oobe_store.h"
 #include "ui_shell_model.h"
 #include "ui_nav_gesture.h"
 #include "epd_input_test.h"
@@ -27,7 +29,13 @@
 #include "platform/epd_sound.h"
 #include "platform/epd_lock.h"
 #include "storage.h"
+#include "frontlight.h"
 #include "boards/board_service.h"
+#ifdef AUDIO_USING_MANAGER
+#include "platform/epd_pcm_output.h"
+#else
+static inline bool epd_audio_is_active(void) { return false; }
+#endif
 #include <rtm.h>
 #include "src/misc/lv_event_private.h"
 #include "src/misc/lv_text_private.h"
@@ -35,6 +43,7 @@
 
 #define RECENT_COUNT 5
 #define NOTICE_COUNT 3
+#define SIDE_KEY_HUD_MS 1200u
 enum {
     STATUS_CLOCK_HEIGHT = 24, STATUS_ICON_HEIGHT = 28, STATUS_NOTICE_SIZE = 26, STATUS_ICON_GAP = 8,
     STATUS_HEADSET_TEXT_HEIGHT = 23,
@@ -58,9 +67,11 @@ static struct {
     lv_obj_t *headset, *headset_percent, *wifi_signal;
     ui_wifi_signal_t wifi_level;
     lv_obj_t *notice[NOTICE_COUNT], *top_edge, *bottom_edge, *nav, *recent, *power, *nav_error;
+    lv_obj_t *nav_error_label, *nav_error_ok;
     lv_obj_t *recent_panel, *recent_title, *recent_clear, *recent_empty;
     lv_obj_t *recent_items[RECENT_COUNT];
     lv_obj_t *power_icon, *power_title, *power_off, *power_restart, *power_cancel;
+    lv_obj_t *hud, *hud_icon, *hud_track, *hud_fill, *hud_value;
     lv_font_t *clock_font, *clock_fallback;
     lv_font_t *clock_prefix_font, *clock_prefix_fallback;
     lv_font_t *status_font, *status_fallback;
@@ -73,7 +84,7 @@ static struct {
     int32_t clock_prefix_top, clock_prefix_height;
     int32_t notice_right;
     uint32_t notice_revision, catalog_revision, locale_revision, scale_revision;
-    uint32_t hide_status_at;
+    uint32_t hide_status_at, hud_hide_at;
     unsigned navigation_option, navigation_scope;
     uint32_t navigation_popup;
     uint32_t lock_attempt_tick;
@@ -296,7 +307,7 @@ int32_t ui_shell_content_bottom(void)
 {
     lv_obj_t *screen = lv_screen_active();
     int32_t height = screen ? lv_obj_get_height(screen) : HEIGHT;
-    return height - epd_ui_px(gesture_navigation() ? 24 : shell.nav_visible && !ui_shell_locked() ? 84 : 32);
+    return height - epd_ui_px(gesture_navigation() ? 24 : shell.nav_visible && !ui_shell_locked() && !oobe_blocks_apps() ? 84 : 32);
 }
 
 static bool page_popup_visible(void)
@@ -381,6 +392,104 @@ static void power_close(void)
     shell.power_icon = shell.power_title = shell.power_off = shell.power_restart = shell.power_cancel = NULL;
 }
 
+static void hud_dismiss(bool refresh)
+{
+    if (!shell.hud) { shell.hud_hide_at = 0u; return; }
+    lv_obj_delete(shell.hud);
+    shell.hud = shell.hud_icon = shell.hud_track = shell.hud_fill = shell.hud_value = NULL;
+    shell.hud_hide_at = 0u;
+    if (refresh) epd_refresh_request_interaction();
+}
+
+static lv_obj_t *hud_pill(lv_obj_t *parent, lv_color_t bg, int32_t border_w)
+{
+    lv_obj_t *obj = lv_obj_create(parent);
+    if (!obj) return NULL;
+    epd_obj_init(obj);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_radius(obj, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(obj, bg, 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(obj, border_w, 0);
+    if (border_w) lv_obj_set_style_border_color(obj, BLOOM_COLOR_INK, 0);
+    return obj;
+}
+
+static void hud_show(const lv_image_dsc_t *icon, int percent, const char *text)
+{
+    lv_obj_t *layer = lv_layer_top();
+    if (!layer || !icon || !text || !text[0]) return;
+    if (!shell.hud)
+    {
+        shell.hud = hud_pill(layer, BLOOM_COLOR_PAPER, 2);
+        if (!shell.hud) return;
+        shell.hud_icon = lv_image_create(shell.hud);
+        shell.hud_track = hud_pill(shell.hud, BLOOM_COLOR_SURFACE_MID, 0);
+        shell.hud_fill = shell.hud_track ? hud_pill(shell.hud_track, BLOOM_COLOR_INK, 0) : NULL;
+        shell.hud_value = lv_label_create(shell.hud);
+        if (!shell.hud_icon || !shell.hud_track || !shell.hud_fill || !shell.hud_value)
+        {
+            hud_dismiss(false);
+            return;
+        }
+        epd_obj_init(shell.hud_icon);
+        lv_obj_remove_flag(shell.hud_icon, LV_OBJ_FLAG_CLICKABLE);
+        epd_obj_init(shell.hud_value);
+        lv_obj_remove_flag(shell.hud_value, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_text_color(shell.hud_value, BLOOM_COLOR_INK, 0);
+        lv_label_set_long_mode(shell.hud_value, LV_LABEL_LONG_CLIP);
+    }
+
+    const lv_font_t *font = ui_font_small();
+    int32_t disp_w = lv_display_get_horizontal_resolution(NULL);
+    int32_t pad_x = epd_ui_px(20), gap = epd_ui_px(12), icon_s = epd_ui_px(32);
+    int32_t max_w = disp_w - epd_ui_px(48);
+    int32_t lh = font->line_height;
+    int32_t inner_h = LV_MAX(epd_ui_px(52), LV_MAX(icon_s + epd_ui_px(16), lh + epd_ui_px(18)));
+    bool has_bar = percent >= 0;
+
+    image_update(shell.hud_icon, icon);
+    shell_image_size(shell.hud_icon, icon_s);
+    lv_obj_set_style_text_font(shell.hud_value, font, 0);
+    lv_label_set_text(shell.hud_value, text);
+    lv_point_t val_sz = {0};
+    lv_text_get_size(&val_sz, text, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+
+    int32_t track_w = epd_ui_px(124), track_h = epd_ui_px(8);
+    int32_t inner_w = 2 * pad_x + icon_s + gap + val_sz.x + (has_bar ? track_w + gap : 0);
+    if (has_bar && inner_w + 4 > max_w)
+    {
+        track_w = LV_MAX(epd_ui_px(64), track_w - (inner_w + 4 - max_w));
+        inner_w = 2 * pad_x + icon_s + gap + track_w + gap + val_sz.x;
+    }
+    int32_t total_w = LV_MIN(max_w, inner_w + 4);
+    int32_t total_h = inner_h + 4;
+
+    lv_obj_set_size(shell.hud, total_w, total_h);
+    lv_obj_set_pos(shell.hud, (disp_w - total_w) / 2, epd_ui_px(76));
+    lv_obj_set_pos(shell.hud_icon, pad_x, (inner_h - icon_s) / 2);
+
+    int32_t x = pad_x + icon_s + gap;
+    object_visible(shell.hud_track, has_bar);
+    if (has_bar)
+    {
+        lv_obj_set_pos(shell.hud_track, x, (inner_h - track_h) / 2);
+        lv_obj_set_size(shell.hud_track, track_w, track_h);
+        int clamped = LV_CLAMP(0, percent, 100);
+        int32_t fill_w = clamped > 0 ? LV_MAX(track_h, (track_w * clamped + 50) / 100) : 0;
+        lv_obj_set_size(shell.hud_fill, LV_MIN(track_w, fill_w), track_h);
+        object_visible(shell.hud_fill, clamped > 0);
+        x += track_w + gap;
+    }
+    lv_obj_set_pos(shell.hud_value, x, (inner_h - lh) / 2);
+    lv_obj_set_size(shell.hud_value, LV_MAX(1, LV_MIN(val_sz.x + 2, total_w - 4 - x - pad_x + 2)), lh);
+
+    uint32_t deadline = lv_tick_get() + SIDE_KEY_HUD_MS;
+    shell.hud_hide_at = deadline ? deadline : 1u;
+    lv_obj_move_foreground(shell.hud);
+    epd_refresh_request_interaction();
+}
+
 static void action_clicked(lv_event_t *event)
 {
     shell.action = (int)(intptr_t)lv_event_get_user_data(event);
@@ -423,7 +532,14 @@ static lv_obj_t *modal(int close_action)
 static void navigation_error_close(void)
 {
     if (shell.nav_error) lv_obj_delete(shell.nav_error);
-    shell.nav_error = NULL;
+    shell.nav_error = shell.nav_error_label = shell.nav_error_ok = NULL;
+}
+
+static void navigation_error_text(void)
+{
+    if (!shell.nav_error) return;
+    text_update(shell.nav_error_label, epd_get_str(platform_app_open_failed));
+    text_update(shell.nav_error_ok, epd_get_str(platform_ok));
 }
 
 void ui_shell_navigation_failed(void)
@@ -436,11 +552,12 @@ void ui_shell_navigation_failed(void)
     lv_obj_center(dialog);
     lv_obj_add_flag(dialog, LV_OBJ_FLAG_CLICKABLE);
     ui_popup_style_dialog(dialog);
-    epd_app_centered_label(dialog, epd_get_str(platform_app_open_failed), epd_ui_px(24),
-                           epd_ui_px(40), width - epd_ui_px(48), ui_font_body());
+    shell.nav_error_label = epd_app_centered_label(dialog, epd_get_str(platform_app_open_failed), epd_ui_px(24),
+                                                   epd_ui_px(40), width - epd_ui_px(48), ui_font_body());
     lv_obj_t *button = epd_app_button(dialog, epd_ui_px(48), epd_ui_px(184),
                          width - epd_ui_px(96), epd_ui_touch(64), epd_get_str(platform_ok),
                          action_clicked, (void *)(intptr_t)ACTION_CLOSE_NAV_ERROR);
+    shell.nav_error_ok = button ? lv_obj_get_child(button, 0) : NULL;
     ui_popup_style_button_primary(button);
     epd_app_input_back(shell.nav_error, button);
 }
@@ -565,6 +682,17 @@ static void recent_layout(void)
     }
 }
 
+static void recent_text(void)
+{
+    if (!shell.recent) return;
+    if (shell.recent_title) text_update(shell.recent_title, epd_get_str(shell_recent_title));
+    if (shell.recent_clear) text_update(lv_obj_get_child(shell.recent_clear, 0), epd_get_str(shell_recent_clear));
+    if (shell.recent_empty) text_update(shell.recent_empty, epd_get_str(shell_recent_empty));
+    for (unsigned i = 0; i < shell.recent_open_count; ++i)
+        if (shell.recent_items[i])
+            text_update(lv_obj_get_child(shell.recent_items[i], 1), app_icon_display_name(shell.opened_ids[i]));
+}
+
 static void power_text(void)
 {
     if (!shell.power) return;
@@ -583,6 +711,7 @@ static void power_text(void)
 static void power_open(void)
 {
     recent_close();
+    hud_dismiss(false);
     if (shell.power) return;
     epd_refresh_request_interaction();
     shell.power = modal(ACTION_CLOSE_POWER);
@@ -684,7 +813,8 @@ static void header_render(void)
     const char *clock_text = status.clock_text[0] ? status.clock_text : "--:--";
     const char *separator = strrchr(clock_text, ' ');
     char prefix[16] = "";
-    if (separator && (size_t)(separator - clock_text) < sizeof(prefix))
+    if (separator && !(clock_text[0] >= '0' && clock_text[0] <= '9') &&
+        (size_t)(separator - clock_text) < sizeof(prefix))
     {
         memcpy(prefix, clock_text, separator - clock_text);
         clock_text = separator + 1;
@@ -803,7 +933,7 @@ static void navigation_update(void)
     shell.navigation_popup = popup;
     shell.navigation_scope = epd_input_scope_id();
     ui_nav_gesture_update(enabled, !shell.power && !page_popup_visible() && !shell.nav_error &&
-                          !ui_control_center_visible() && !ui_voice_input_visible(),
+                          !ui_control_center_visible() && !ui_voice_input_visible() && !oobe_blocks_apps(),
                           epd_ui_scale_percent(), shell.navigation_scope);
 }
 
@@ -830,6 +960,7 @@ static void edge_pointer_read(lv_indev_t *indev, lv_indev_data_t *data)
     bool allowed = !ui_shell_locked() &&
         !ui_control_center_visible() && !shell.power && !shell.recent && !shell.nav_error &&
         !page_popup_visible() && !board_power_pending() && !system_reset_blocks_apps() &&
+        !oobe_blocks_apps() &&
         !storage_changing() && !storage_release_requested() && !epd_power_sleeping();
     if (!allowed) { edge_pointer.active = false; return; }
     lv_point_t point = data->point;
@@ -1201,8 +1332,36 @@ void ui_shell_power_menu(void)
 }
 void ui_shell_lock(void) { shell.action = ACTION_LOCK; }
 
+static sleep_guard_owner_t portal_setup_hold = {.id = "portal-setup"};
+
+static bool portal_setup_keep_awake(void)
+{
+    if (ui_shell_locked() || board_power_pending() || system_reset_blocks_apps() ||
+        storage_changing() || storage_release_requested())
+        return false;
+    if (ui_oobe_keep_awake()) return true;
+    return current && current->foreground &&
+           (current->id == UI_PAGE_PORTAL || current->id == UI_PAGE_PORTAL_WEB);
+}
+
+static bool portal_setup_sync_awake(void)
+{
+    bool keep = portal_setup_keep_awake();
+    if (keep)
+        (void)sleep_guard_acquire(&portal_setup_hold);
+    else if (portal_setup_hold.held)
+    {
+        sleep_guard_release(&portal_setup_hold);
+        if (!ui_shell_locked() && !board_power_pending() && !system_reset_blocks_apps())
+            lv_display_trigger_activity(NULL);
+    }
+    return keep;
+}
+
 void ui_shell_prepare_lock(void)
 {
+    sleep_guard_release(&portal_setup_hold);
+    hud_dismiss(false);
     navigation_error_close();
     ui_navigation_cancel();
     ui_nav_gesture_cancel();
@@ -1217,6 +1376,7 @@ void ui_shell_prepare_lock(void)
 
 void ui_shell_storage_changed(void)
 {
+    hud_dismiss(false);
     navigation_error_close();
     ui_navigation_cancel();
     ui_nav_gesture_cancel();
@@ -1248,7 +1408,7 @@ static void gesture_process(void)
 {
     ui_shell_gesture_t gesture = shell.gesture;
     shell.gesture = UI_SHELL_NONE;
-    if (page_popup_visible() || shell.power || shell.nav_error || ui_shell_locked()) return;
+    if (page_popup_visible() || shell.power || shell.nav_error || ui_shell_locked() || oobe_blocks_apps()) return;
     switch (gesture)
     {
     case UI_SHELL_REVEAL_STATUS: shell.transient_status = true; break;
@@ -1278,6 +1438,7 @@ static void action_process(void)
     if (action == ACTION_BACK || action == ACTION_HOME || action == ACTION_RECENT)
     {
         if (board_power_pending() || system_reset_blocks_apps() || storage_changing() || storage_release_requested()) return;
+        if (oobe_blocks_apps() && action != ACTION_BACK) return;
         if (ui_shell_locked()) return;
         if (action == ACTION_BACK)
         {
@@ -1304,6 +1465,7 @@ static void action_process(void)
         }
         return;
     }
+    if (oobe_blocks_apps() && (action == ACTION_OPEN_RECENT || action == ACTION_VOICE)) return;
     if (ui_voice_input_visible() && action == ACTION_BACK) { ui_voice_input_close(); return; }
     if (action != ACTION_NONE && action != ACTION_VOICE) ui_voice_input_close();
     switch (action)
@@ -1365,6 +1527,117 @@ bool ui_shell_process_power(void)
     return shell.power != NULL;
 }
 
+uint32_t ui_shell_next_delay(uint32_t default_ms)
+{
+    if (!shell.initialized || !shell.hud_hide_at) return default_ms;
+    int32_t rem = (int32_t)(shell.hud_hide_at - lv_tick_get());
+    uint32_t delay = rem > 0 ? (uint32_t)rem : 0u;
+    return delay < default_ms ? delay : default_ms;
+}
+
+void ui_shell_side_key(epd_app_key_t key)
+{
+    if (!shell.initialized || (key != EPD_APP_KEY2 && key != EPD_APP_KEY3)) return;
+    if (board_power_pending() || system_reset_blocks_apps() || oobe_blocks_apps() ||
+        storage_changing() || storage_release_requested() || epd_power_sleeping() ||
+        shell.power || shell.nav_error || ui_voice_input_recording()) return;
+
+    unsigned act = ui_settings_index(key == EPD_APP_KEY2 ? UI_SETTING_SIDE_KEY_UP : UI_SETTING_SIDE_KEY_DOWN);
+    bool locked = ui_shell_locked();
+    if (locked && act != UI_SIDE_KEY_VOLUME_UP && act != UI_SIDE_KEY_VOLUME_DOWN &&
+        act != UI_SIDE_KEY_MEDIA_PREV && act != UI_SIDE_KEY_MEDIA_NEXT) return;
+
+    switch (act)
+    {
+    case UI_SIDE_KEY_VOLUME_UP:
+    case UI_SIDE_KEY_VOLUME_DOWN:
+    {
+        bool up = act == UI_SIDE_KEY_VOLUME_UP;
+        if (locked && !epd_audio_is_active()) return;
+        epd_sound_snapshot_t snap;
+        if (!epd_sound_read(&snap) || !snap.initialized || !snap.available ||
+            !snap.output_ready || !snap.max_level) return;
+        bool muted_now = !up && snap.muted;
+        unsigned pct = 0u;
+        if (!muted_now)
+        {
+            unsigned max_lv = snap.max_level;
+            unsigned stored = ((unsigned)snap.volume[EPD_SOUND_MASTER] * max_lv + 50u) / 100u;
+            unsigned cur = snap.muted ? 0u : stored;
+            unsigned next = up ? (cur < max_lv ? cur + 1u : max_lv) : (cur ? cur - 1u : 0u);
+            pct = (next * 100u + max_lv / 2u) / max_lv;
+            if (!epd_sound_set_volume(EPD_SOUND_MASTER, pct)) return;
+            if (up && snap.muted && !epd_sound_set_muted(false)) return;
+            if (up && epd_audio_is_active() && !snap.volume[EPD_SOUND_MEDIA])
+                (void)epd_sound_set_volume(EPD_SOUND_MEDIA, 100u);
+        }
+        bool on_sound_page = current && current->foreground &&
+            (current->id == UI_PAGE_SOUND ||
+             (current->id == UI_PAGE_SOUND_VOLUME && !muted_now &&
+              sound_volume_title_id() == LV_EXT_STR_ID(settings_sound_master)));
+        if (!ui_control_center_visible() && !on_sound_page)
+        {
+            char val[16];
+            if (!muted_now) snprintf(val, sizeof(val), "%u%%", pct);
+            hud_show((muted_now || !pct) ? &ui_icon_cc_vol_mute : &ui_icon_cc_vol,
+                     muted_now ? 0 : (int)pct, muted_now ? epd_get_str(shell_hud_muted) : val);
+        }
+        break;
+    }
+    case UI_SIDE_KEY_FRONTLIGHT_UP:
+    case UI_SIDE_KEY_FRONTLIGHT_DOWN:
+    {
+        bool up = act == UI_SIDE_KEY_FRONTLIGHT_UP;
+        frontlight_snapshot_t fl;
+        frontlight_get(&fl);
+        if (!fl.initialized || !fl.available || fl.suspended) return;
+        unsigned cur = fl.output_valid ? fl.output_percent : fl.committed_percent;
+        unsigned next = up ? (cur < 10u ? cur + 1u : (cur >= 95u ? 100u : cur + 5u))
+                           : (cur == 0u ? 0u : (cur <= 10u ? cur - 1u : cur - 5u));
+        if (!frontlight_commit((uint8_t)next)) return;
+        bool on_fl_page = current && current->foreground && current->id == UI_PAGE_FRONTLIGHT;
+        if (!ui_control_center_visible() && !on_fl_page)
+        {
+            char val[16];
+            snprintf(val, sizeof(val), "%u%%", next);
+            hud_show(&ui_icon_cc_sun, (int)next, val);
+        }
+        break;
+    }
+    case UI_SIDE_KEY_MEDIA_PREV:
+    case UI_SIDE_KEY_MEDIA_NEXT:
+    {
+        bool up = act == UI_SIDE_KEY_MEDIA_PREV;
+        epd_media_t media;
+        uint32_t rev = 0;
+        if (!epd_media_read(&media, &rev) || !media.app_id[0]) return;
+        if (locked && !epd_audio_is_active() && !media.playing) return;
+        if (!epd_media_send(media.app_id, up ? EPD_MEDIA_PREVIOUS : EPD_MEDIA_NEXT)) return;
+        if (!ui_control_center_visible())
+            hud_show(up ? &ui_icon_cc_prev : &ui_icon_cc_next, -1,
+                     up ? epd_get_str(shell_hud_prev_track) : epd_get_str(shell_hud_next_track));
+        break;
+    }
+    case UI_SIDE_KEY_BACK:
+        if (ui_voice_input_visible()) return;
+        hud_dismiss(false);
+        if (shell.recent) recent_close();
+        else if (ui_control_center_visible()) ui_control_center_close();
+        else if (page_popup_visible()) { if (pending_page == NAV_IDLE) pending_page = POPUP_CLOSE; }
+        else epd_input_back();
+        break;
+    case UI_SIDE_KEY_FULL_REFRESH:
+        if (ui_voice_input_visible()) return;
+        hud_dismiss(false);
+        epd_refresh_request_clean_full();
+        if (lv_screen_active()) lv_obj_invalidate(lv_screen_active());
+        epd_refresh_request_interaction();
+        break;
+    default:
+        break;
+    }
+}
+
 void ui_shell_process(void)
 {
     if (!shell.initialized) return;
@@ -1377,6 +1650,10 @@ void ui_shell_process(void)
         recent_layout();
     }
     if (shell.scale_revision != epd_ui_scale_revision() && epd_refresh_idle()) shell_scale_layout();
+    else if (epd_refresh_idle() &&
+             (shell.clock_percent != epd_ui_scale_percent() ||
+              shell.clock_chinese_prefix != (strstr(status.clock_text, "午") != NULL)))
+        ui_shell_status_changed();
     power_pointer_process(shell.power_indev);
     center_pointer_process();
     if (!board_power_pending() && !system_reset_blocks_apps()) epd_lock_process();
@@ -1396,6 +1673,7 @@ void ui_shell_process(void)
     }
     if (ui_shell_locked() && !board_power_pending())
     {
+        sleep_guard_release(&portal_setup_hold);
         navigation_error_close();
         ui_navigation_cancel();
         ui_nav_gesture_cancel();
@@ -1411,6 +1689,8 @@ void ui_shell_process(void)
     }
     else if (board_power_pending())
     {
+        sleep_guard_release(&portal_setup_hold);
+        hud_dismiss(false);
         if (!shell.power) power_open();
         power_text();
         for (unsigned i = 0; i < 3; ++i)
@@ -1420,13 +1700,19 @@ void ui_shell_process(void)
     }
     else if (system_reset_factory_busy())
     {
+        sleep_guard_release(&portal_setup_hold);
+        hud_dismiss(false);
         ui_control_center_close();
         recent_close();
         power_close();
         shell.action = ACTION_NONE;
         shell.gesture = UI_SHELL_NONE;
     }
-    else if (system_reset_blocks_apps()) (void)ui_shell_process_power();
+    else if (system_reset_blocks_apps())
+    {
+        sleep_guard_release(&portal_setup_hold);
+        (void)ui_shell_process_power();
+    }
     else
     {
         remember_active();
@@ -1436,8 +1722,9 @@ void ui_shell_process(void)
             for (unsigned i = 0; i < 3; ++i)
                 lv_obj_remove_state(lv_obj_get_parent(i == 0 ? shell.power_off : i == 1 ? shell.power_restart : shell.power_cancel), LV_STATE_DISABLED);
         ui_control_center_process();
+        bool keep_awake = portal_setup_sync_awake();
         unsigned timeout = ui_settings_lock_timeout_ms();
-        if (!ui_shell_locked() && !shell.power && !storage_changing() && !ui_voice_input_recording() && timeout &&
+        if (!ui_shell_locked() && !keep_awake && !shell.power && !storage_changing() && !ui_voice_input_recording() && timeout &&
             lv_display_get_inactive_time(NULL) >= timeout &&
             (!shell.lock_retry || lv_tick_elaps(shell.lock_attempt_tick) >= 1000))
         {
@@ -1454,27 +1741,38 @@ void ui_shell_process(void)
     }
     if (shell.hide_status_at && (int32_t)(lv_tick_get() - shell.hide_status_at) >= 0)
     { shell.transient_status = false; shell.hide_status_at = 0; }
+    if (shell.hud && (ui_control_center_visible() ||
+        (shell.hud_hide_at && (int32_t)(lv_tick_get() - shell.hud_hide_at) >= 0)))
+        hud_dismiss(true);
     uint32_t revision = epd_notification_revision(), catalog = app_catalog_revision();
     if (!board_power_pending() && (revision != shell.notice_revision || catalog != shell.catalog_revision))
     {
         notices_render();
+        if (catalog != shell.catalog_revision) recent_text();
         shell.notice_revision = revision;
         shell.catalog_revision = catalog;
     }
     if (shell.locale_revision != epd_locale_revision())
-    { power_text(); shell.locale_revision = epd_locale_revision(); }
+    {
+        if (shell.recent) (void)app_catalog_refresh();
+        power_text();
+        recent_text();
+        navigation_error_text();
+        shell.locale_revision = epd_locale_revision();
+    }
     bool locked = ui_shell_locked(), center = ui_control_center_visible();
+    bool oobe = oobe_blocks_apps();
     bool page_popup = page_popup_visible() || shell.nav_error;
     ui_voice_input_process(locked || center || shell.power || shell.recent || page_popup ||
-                           board_power_pending() || system_reset_blocks_apps() || storage_changing());
+                           board_power_pending() || system_reset_blocks_apps() || oobe || storage_changing());
     bool wide = lv_display_get_rotation(NULL) == LV_DISPLAY_ROTATION_270;
     bool header = !wide && !locked && (center || !immersive() || shell.transient_status);
     object_visible(shell.header, header);
     bool gestures = gesture_navigation();
-    object_visible(shell.nav, !wide && !gestures && shell.nav_visible && !locked && !center && !page_popup);
-    object_visible(shell.top_edge, !locked && !center && !shell.power && !shell.recent && !page_popup);
+    object_visible(shell.nav, !wide && !gestures && shell.nav_visible && !locked && !center && !page_popup && !oobe);
+    object_visible(shell.top_edge, !locked && !center && !shell.power && !shell.recent && !page_popup && !oobe);
     lv_obj_set_height(shell.top_edge, epd_ui_px(header ? 64 : 40));
-    object_visible(shell.bottom_edge, !wide && !locked && !shell.power && !shell.recent && !page_popup && (center || (!gestures && !shell.nav_visible)));
+    object_visible(shell.bottom_edge, !wide && !locked && !shell.power && !shell.recent && !page_popup && !oobe && (center || (!gestures && !shell.nav_visible)));
     bool enabled = gestures && ui_settings_enabled(UI_SETTING_TOUCH) && !locked &&
                    !board_power_pending() && !system_reset_blocks_apps() &&
                    !storage_changing() && !storage_release_requested() && !epd_power_sleeping();

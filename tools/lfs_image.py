@@ -55,18 +55,36 @@ def build_image(directory, target, tool, ptab):
         raise ValueError('Invalid LittleFS image output')
 
 
+def _collect_guide_files(guide_dir):
+    guide_dir = Path(guide_dir).resolve()
+    if not guide_dir.is_dir():
+        return []
+    guide_files = []
+    for path in sorted(guide_dir.glob('*.png')):
+        if path.is_symlink():
+            raise ValueError('Guide asset must not be a symlink: ' + str(path))
+        if not path.is_file():
+            continue
+        if not path.name.isascii():
+            raise ValueError('Guide asset filename must be ASCII for mklfsimg: ' + path.name)
+        guide_files.append(path)
+    return guide_files
+
+
 def add_image(env, sdk, migration=None, packages=()):
     from SCons.Script import Action, Value
     directory = verify_import(migration) if migration else Path('../disk').resolve()
+    guide_dir = Path(__file__).resolve().parent.parent / 'assets' / 'guide'
     ptab = env['PARTITION_TABLE']
     target = str(Path(env['build_dir']) / 'fs_root.bin')
     tool = Path(sdk).resolve() / 'tools/mklfsimg/mklfsimg.exe'
     files = sorted(p for p in directory.rglob('*') if p.is_file())
+    guide_files = _collect_guide_files(guide_dir)
 
     def action(target, source, env):
         if migration:
             verify_import(migration)
-        # Overlay selected app packages without changing disk/ or the old backup.
+        # Overlay selected app packages and built-in guide PNGs without changing disk/ or the old backup.
         with tempfile.TemporaryDirectory(prefix='lfs-', dir=Path(str(target[0])).parent) as staging:
             staging = Path(staging)
             if directory.exists():
@@ -75,13 +93,20 @@ def add_image(env, sdk, migration=None, packages=()):
                 destination = staging / 'apps' / package.name
                 if not destination.exists():
                     shutil.copytree(package, destination)
+            current_guide_files = _collect_guide_files(guide_dir)
+            if current_guide_files:
+                guide_destination = staging / 'system' / 'guide'
+                guide_destination.mkdir(parents=True, exist_ok=True)
+                for guide_file in current_guide_files:
+                    shutil.copy2(guide_file, guide_destination / guide_file.name)
             build_image(staging, str(target[0]), tool, ptab)
         return 0
 
-    dependencies = [str(p) for p in files] + [str(ptab), __file__,
-                    str(tool),
+    dependencies = [str(p) for p in files] + [str(p) for p in guide_files] + [
+                    str(ptab), __file__, str(tool),
                     Value(str(directory) + '\n' + '\n'.join(str(p) for p in files)),
-                    Value([package.name for package, nodes in packages])]
+                    Value([package.name for package, nodes in packages]),
+                    Value([p.name for p in guide_files])]
     if migration:
         dependencies += [str(Path(migration) / 'migration.json'), str(Path(migration) / 'ble.bin')]
     for package, nodes in packages:

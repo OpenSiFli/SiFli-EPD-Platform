@@ -26,6 +26,8 @@
 #include "platform/epd_input.h"
 #include "platform/app_catalog.h"
 #include "platform/app_recovery.h"
+#include "system_reset_guard.h"
+#include "oobe_store.h"
 #include "icons/ui_icons.h"
 #include "src/core/lv_obj_private.h"
 #include <rtdevice.h>
@@ -973,27 +975,40 @@ static void center_layout(void)
     };
     int top = 74;
     int btn_s = epd_ui_touch(56);
-    int header_h = LV_MAX(btn_s, tab_font->line_height + epd_ui_px(18));
     int right_reserved = center.notifications ? epd_ui_px(152) : (2 * btn_s + epd_ui_px(24));
     int tab_area = LV_MAX(epd_ui_px(280), content_w - right_reserved);
-    int tab_gap = epd_ui_px(24);
+    int tab_gap = epd_ui_px(20);
+    int tab_pad = epd_ui_px(8);
+    lv_point_t tsz[2] = {{0}, {0}};
+    const lv_font_t *tab_candidates[3] = {tab_font, body_font, small_font};
+    for (unsigned f = 0; f < 3; ++f)
+    {
+        tab_font = tab_candidates[f];
+        lv_text_get_size(&tsz[0], tab_titles[0], tab_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        lv_text_get_size(&tsz[1], tab_titles[1], tab_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (tsz[0].x + tsz[1].x + 2 * tab_pad + tab_gap <= tab_area) break;
+    }
+    int header_h = LV_MAX(btn_s, tab_font->line_height + epd_ui_px(18));
+    int tw[2] = {tsz[0].x + tab_pad, tsz[1].x + tab_pad};
+    int avail_tabs = tab_area - tab_gap;
+    if (tw[0] + tw[1] > avail_tabs)
+    {
+        tw[0] = LV_MAX(1, avail_tabs * tw[0] / LV_MAX(1, tw[0] + tw[1]));
+        tw[1] = LV_MAX(1, avail_tabs - tw[0]);
+    }
     int tab_x = margin;
     for (unsigned i = 0; i < 2; ++i)
     {
-        lv_point_t sz = {0};
-        lv_text_get_size(&sz, tab_titles[i], tab_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-        int max_tw = (tab_area - tab_gap) / 2;
-        int tw = LV_CLAMP(LV_MIN(epd_ui_px(120), max_tw), sz.x + epd_ui_px(12), max_tw);
         lv_obj_set_pos(center.tabs[i], tab_x, top);
-        lv_obj_set_size(center.tabs[i], tw, header_h);
+        lv_obj_set_size(center.tabs[i], tw[i], header_h);
         lv_obj_set_style_text_font(center.tab_labels[i], tab_font, 0);
         lv_obj_set_style_text_align(center.tab_labels[i], LV_TEXT_ALIGN_LEFT, 0);
         lv_obj_set_pos(center.tab_labels[i], 0, (header_h - tab_font->line_height) / 2 - epd_ui_px(4));
-        lv_obj_set_size(center.tab_labels[i], tw, tab_font->line_height);
+        lv_obj_set_size(center.tab_labels[i], tw[i], tab_font->line_height);
         lv_label_set_text(center.tab_labels[i], tab_titles[i]);
         lv_obj_set_pos(center.tab_bars[i], 0, header_h - epd_ui_px(5));
-        lv_obj_set_size(center.tab_bars[i], LV_MAX(epd_ui_px(32), LV_MIN(sz.x, tw - epd_ui_px(6))), epd_ui_px(4));
-        tab_x += tw + tab_gap;
+        lv_obj_set_size(center.tab_bars[i], LV_MAX(epd_ui_px(32), LV_MIN(tsz[i].x, tw[i] - epd_ui_px(4))), epd_ui_px(4));
+        tab_x += tw[i] + tab_gap;
     }
 
     if (!center.notifications) {
@@ -1320,7 +1335,7 @@ static void center_hide_immediate(void)
 
 void ui_control_center_open(bool notifications)
 {
-    if (ui_shell_locked()) return;
+    if (ui_shell_locked() || system_reset_blocks_apps() || oobe_blocks_apps()) return;
     center_t *next = &views[notifications ? 1 : 0];
     if (!next->root) return;
     bool was_visible = center.visible;
@@ -1534,7 +1549,7 @@ void ui_control_center_process(void)
     if (center.catalog_revision != app_catalog_revision()) ui_control_center_storage_changed();
     maintain_views();
     if (!center.visible) return;
-    if (ui_shell_locked()) { center_hide_immediate(); return; }
+    if (ui_shell_locked() || system_reset_blocks_apps() || oobe_blocks_apps()) { center_hide_immediate(); return; }
     page_draw_suspend();
 
     action_t action = center.action;

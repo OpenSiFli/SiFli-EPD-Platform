@@ -48,10 +48,6 @@
       "zh_cn": "启用账号",
       "en_us": "Enable account"
     },
-    "speech_secret_set": {
-      "zh_cn": "已设置 · 隐藏",
-      "en_us": "Set · Hidden"
-    },
     "speech_import": {
       "zh_cn": "导入配置文件",
       "en_us": "Import configuration"
@@ -67,14 +63,6 @@
     "speech_delete_confirm": {
       "zh_cn": "删除此账号并停止使用该账号的语音任务？",
       "en_us": "Delete this account and stop its speech sessions?"
-    },
-    "speech_discard_confirm": {
-      "zh_cn": "放弃尚未保存的编辑？",
-      "en_us": "Discard unsaved changes?"
-    },
-    "speech_save": {
-      "zh_cn": "保存",
-      "en_us": "Save"
     },
     "speech_saved": {
       "zh_cn": "已保存",
@@ -231,10 +219,6 @@
     "speech_unavailable": {
       "zh_cn": "未提供",
       "en_us": "Unavailable"
-    },
-    "speech_managed_hint": {
-      "zh_cn": "凭据由系统托管，可自由切换音色、语速或试听",
-      "en_us": "Credentials managed by system; switch voice, speed, or test freely"
     }
   }
 }

@@ -339,6 +339,7 @@ static void list_refresh(void)
         while ((file = readdir(dir)) != NULL)
         {
             if (!app_package_read_display(base, file->d_name, &entry)) continue;
+            if (current->id == UI_PAGE_APP_UNINSTALL && app_catalog_is_system_app(entry.id)) continue;
             if (current->id == UI_PAGE_APP_SETTINGS && !entry.has_settings) continue;
             if (current->id == UI_PAGE_APP_SETTINGS)
             {
@@ -662,7 +663,8 @@ bool app_list_action(int *target)
             storage_unlock();
             if (error != APP_JOB_MESSAGE_NONE) { app_source_error(list, error); return true; }
         }
-        else started = app_installer_start_uninstall(list->selected, list->volume, &list->ticket);
+        else started = !app_catalog_is_system_app(list->selected) &&
+                       app_installer_start_uninstall(list->selected, list->volume, &list->ticket);
         if (!started)
         {
             list->ticket = 0;

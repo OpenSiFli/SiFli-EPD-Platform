@@ -298,7 +298,10 @@ bool system_time_format(int64_t utc, const char *locale, bool with_date,
             const char *period = calendar.tm_hour < 12 ? (chinese ? "上午" : "AM") :
                                                        (chinese ? "下午" : "PM");
             int hour = calendar.tm_hour % 12;
-            snprintf(clock, sizeof(clock), "%s %02d:%02d", period, hour ? hour : 12, calendar.tm_min);
+            if (chinese)
+                snprintf(clock, sizeof(clock), "%s %02d:%02d", period, hour ? hour : 12, calendar.tm_min);
+            else
+                snprintf(clock, sizeof(clock), "%02d:%02d %s", hour ? hour : 12, calendar.tm_min, period);
         }
         if (with_date)
             snprintf(text, sizeof(text), "%04d-%02d-%02d %s", calendar.tm_year + 1900,

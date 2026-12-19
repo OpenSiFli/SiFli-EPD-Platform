@@ -28,6 +28,7 @@ static unsigned irq_depth;
 static unsigned power_notifies;
 static bool host_power_transitioning;
 static bool host_storage_changing;
+static bool host_oobe_blocked;
 static uint32_t host_catalog_rev = 1;
 static uint32_t host_volume_rev = 1;
 static bool host_frontlight_locked;
@@ -70,6 +71,7 @@ bool epd_power_transitioning(void) { return host_power_transitioning; }
 
 bool storage_changing(void) { return host_storage_changing; }
 uint32_t storage_revision(void) { return host_volume_rev; }
+bool oobe_blocks_apps(void) { return host_oobe_blocked; }
 
 bool storage_record_load(const char *path, uint32_t magic, uint32_t version, void *out, size_t size)
 {
@@ -372,7 +374,26 @@ static void test_epd_lock(void)
     CHECK(epd_lock_unlock());
     epd_lock_process();
     CHECK(!epd_lock_active());
-    puts("PASS epd_lock (selection validation, custom app intent, catalog fallback, rollback, unlock)");
+
+    /* 8. OOBE blocks custom .sap lockscreen while built-in UI_PAGE_LOCK still succeeds */
+    host_custom_available = true;
+    CHECK(epd_lock_select("board"));
+    host_oobe_blocked = true;
+    host_current_page = UI_PAGE_OOBE;
+    CHECK(epd_lock_enter());
+    CHECK(epd_lock_active());
+    CHECK(host_active_app[0] == 0);
+    CHECK(host_current_page == UI_PAGE_LOCK);
+    CHECK(epd_lock_unlock());
+    epd_lock_process();
+    CHECK(!epd_lock_active());
+    host_oobe_blocked = false;
+    CHECK(epd_lock_enter());
+    CHECK(epd_lock_active() && strcmp(host_active_app, "board") == 0);
+    CHECK(epd_lock_unlock());
+    epd_lock_process();
+    CHECK(!epd_lock_active());
+    puts("PASS epd_lock (selection validation, custom app intent, catalog fallback, rollback, OOBE gate, unlock)");
 }
 
 int main(void)

@@ -36,6 +36,7 @@ static void ui_shell_page_mode(lv_obj_t *screen, bool fullscreen) { CHECK(screen
 static bool page_popup_visible(void) { return popup; }
 static bool board_power_pending(void) { return power_pending; }
 static bool system_reset_blocks_apps(void) { return resetting; }
+static bool oobe_blocks_apps(void) { return false; }
 static bool storage_changing(void) { return storage_busy; }
 static bool storage_release_requested(void) { return storage_release; }
 static bool epd_power_sleeping(void) { return sleeping; }

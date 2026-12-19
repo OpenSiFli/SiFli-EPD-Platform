@@ -4,18 +4,57 @@
 #include "ui_portal_accounts.h"
 #include "ui_portal_qr.h"
 #include "portal.h"
+#ifdef RT_USING_WIFI
+#include "portal_auth.h"
+#endif
 
 enum { PORTAL_TOGGLE = -740, PORTAL_ACCOUNTS };
 typedef struct
 {
     lv_obj_t *body, *qr, *hint, *status, *button, *accounts_button, *web_button;
     lv_obj_t *headings[4], *values[4];
+    lv_obj_t *code_heading, *code_value;
     ui_portal_accounts_t *accounts;
+    const char *tab;
     uint32_t revision, locale, scale;
+#ifdef RT_USING_WIFI
+    uint32_t auth_poll, auth_revision, code_rem_disp;
+    bool owns_bootstrap, bootstrap_wanted, code_visible;
+#endif
     int32_t bottom, width, qr_size;
     bool accounts_visible;
     char qr_value[PORTAL_WIFI_QR_CAPACITY];
 } portal_view_t;
+
+static const char *pending_tab;
+
+static inline void portal_wipe(void *memory, size_t size)
+{
+    volatile unsigned char *bytes = memory;
+    while (size--) *bytes++ = 0;
+}
+
+static inline void portal_bootstrap_close(portal_view_t *view)
+{
+    if (!view) return;
+#ifdef RT_USING_WIFI
+    view->bootstrap_wanted = false;
+    if (view->owns_bootstrap) {
+        portal_auth_bootstrap_close();
+        view->owns_bootstrap = false;
+    }
+    view->code_visible = false;
+    view->code_rem_disp = ~0u;
+#endif
+    if (view->code_heading) {
+        text_update(view->code_heading, "");
+        object_visible(view->code_heading, false);
+    }
+    if (view->code_value) {
+        text_update(view->code_value, "");
+        object_visible(view->code_value, false);
+    }
+}
 
 static int32_t place_label(lv_obj_t *label, const char *text, const lv_font_t *font,
                            int32_t width, int32_t y)
@@ -37,6 +76,13 @@ static void render(bool layout)
     bool accounts = ui_portal_accounts_visible(view->accounts);
     if (view->accounts_visible != accounts) {
         view->accounts_visible = accounts; layout = true;
+        if (accounts) portal_bootstrap_close(view);
+#ifdef RT_USING_WIFI
+        else if (view->tab && view->tab[0]) {
+            portal_auth_start();
+            view->bootstrap_wanted = true;
+        }
+#endif
         object_visible(view->body, !accounts);
         object_visible(view->button, !accounts);
         object_visible(view->accounts_button, !accounts);
@@ -59,17 +105,82 @@ static void render(bool layout)
     int32_t bottom = LV_MIN(ui_shell_content_bottom(), lv_obj_get_height(current->screen));
     int32_t width = lv_obj_get_width(current->screen) - 2 * MARGIN;
     uint32_t locale = epd_locale_revision(), scale = epd_ui_scale_revision();
-    if (!layout && view->revision == state.revision && view->bottom == bottom &&
-        view->width == width && view->locale == locale && view->scale == scale) return;
-    view->bottom = bottom; view->width = width; view->revision = state.revision;
-    view->locale = locale; view->scale = scale;
+    bool base_changed = layout || view->revision != state.revision || view->bottom != bottom ||
+        view->width != width || view->locale != locale || view->scale != scale;
     bool on = state.phase == PORTAL_ON;
     bool ap = !state.lan && state.hotspot_requested;
     bool wifi_qr = on && ap && !web_page;
     const char *url = on ? state.url : "";
+    bool show_code = false;
+    char code_head[48] = {0}, code_text[16] = {0};
+#ifdef RT_USING_WIFI
+    bool web_qr = on && !wifi_qr && url[0];
+    bool want_tab = view->tab && view->tab[0];
+    if (!base_changed && (!want_tab || lv_tick_elaps(view->auth_poll) < 250u)) {
+        portal_wipe(&state, sizeof(state));
+        return;
+    }
+    if (want_tab) {
+        view->auth_poll = lv_tick_get();
+        portal_auth_snapshot_t au;
+        portal_auth_snapshot(&au);
+        if (!web_qr && view->owns_bootstrap) {
+            portal_auth_bootstrap_close();
+            view->owns_bootstrap = false;
+            portal_auth_snapshot(&au);
+        } else if (web_qr && view->bootstrap_wanted && au.initialized && !au.busy) {
+            if (au.configured || au.setup_open) view->bootstrap_wanted = false;
+            else if (portal_auth_bootstrap_open() == PORTAL_AUTH_OK) {
+                view->bootstrap_wanted = false;
+                view->owns_bootstrap = true;
+                portal_auth_snapshot(&au);
+            }
+        }
+        if (!au.setup_open) view->owns_bootstrap = false;
+        show_code = web_qr && !au.configured && au.setup_open && au.setup_code[0];
+        uint32_t disp = show_code ? ((au.setup_remaining_seconds + 9u) / 10u) * 10u : ~0u;
+        if (show_code) {
+            snprintf(code_head, sizeof(code_head), "%s · %02u:%02u",
+                     epd_get_str(oobe_pair_code), (unsigned)(disp / 60u), (unsigned)(disp % 60u));
+            snprintf(code_text, sizeof(code_text), "%s", au.setup_code);
+        }
+        bool vis_changed = show_code != view->code_visible;
+        bool rev_changed = au.revision != view->auth_revision;
+        bool rem_changed = disp != view->code_rem_disp;
+        view->auth_revision = au.revision;
+        portal_wipe(&au, sizeof(au));
+        if (!base_changed) {
+            if (!vis_changed && !rev_changed && !rem_changed) {
+                portal_wipe(code_text, sizeof(code_text));
+                portal_wipe(&state, sizeof(state));
+                return;
+            }
+            if (!vis_changed && !rev_changed && show_code && rem_changed) {
+                view->code_rem_disp = disp;
+                epd_app_status_text(view->code_heading, code_head);
+                portal_wipe(code_text, sizeof(code_text));
+                portal_wipe(&state, sizeof(state));
+                return;
+            }
+        }
+        view->code_visible = show_code;
+        view->code_rem_disp = disp;
+    } else if (!base_changed) {
+        portal_wipe(&state, sizeof(state));
+        return;
+    }
+#else
+    if (!base_changed) { portal_wipe(&state, sizeof(state)); return; }
+#endif
+    view->bottom = bottom; view->width = width; view->revision = state.revision;
+    view->locale = locale; view->scale = scale;
     char payload[PORTAL_WIFI_QR_CAPACITY] = {0};
     if (wifi_qr) ui_portal_wifi_qr(payload, sizeof(payload), state.ssid, state.password);
-    else snprintf(payload, sizeof(payload), "%s", url);
+    else if (url[0] && view->tab && view->tab[0]) {
+        size_t len = strlen(url);
+        snprintf(payload, sizeof(payload), "%s%s#settings?tab=%s",
+                 url, url[len - 1] == '/' ? "" : "/", view->tab);
+    } else snprintf(payload, sizeof(payload), "%s", url);
     const char *mode = on ? (state.lan ? epd_get_str(portal_mode_lan) : epd_get_str(portal_mode_ap)) :
         state.hotspot_requested ? epd_get_str(portal_mode_ap_pending) :
         state.lan_available ? epd_get_str(portal_mode_lan_pending) : epd_get_str(portal_mode_off);
@@ -126,7 +237,7 @@ static void render(bool layout)
             snprintf(view->qr_value, sizeof(view->qr_value), "%s", payload);
         }
     }
-    if (!qr_ok) memset(view->qr_value, 0, sizeof(view->qr_value));
+    if (!qr_ok) portal_wipe(view->qr_value, sizeof(view->qr_value));
     object_visible(view->qr, qr_ok);
     object_visible(view->hint, qr_ok);
     if (qr_ok) {
@@ -145,14 +256,29 @@ static void render(bool layout)
             y = place_label(view->values[i], values[i - 1], ui_font_body(), width, y) + gap;
         } else text_update(view->values[i], "");
     }
+    object_visible(view->code_heading, show_code);
+    object_visible(view->code_value, show_code);
+    if (show_code) {
+        y = place_label(view->code_heading, code_head, ui_font_small(), width, y) + epd_ui_px(6);
+        (void)place_label(view->code_value, code_text, ui_font_title(), width, y);
+    } else {
+        text_update(view->code_heading, "");
+        text_update(view->code_value, "");
+    }
+    portal_wipe(code_text, sizeof(code_text));
+    portal_wipe(payload, sizeof(payload));
+    portal_wipe(&state, sizeof(state));
 }
 
 void portal_page_create(lv_obj_t *screen)
 {
+    const char *tab = pending_tab;
+    pending_tab = NULL;
     bool web_page = current->id == UI_PAGE_PORTAL_WEB;
     page_title_create(screen, web_page ? LV_EXT_STR_ID(portal_web_title) : LV_EXT_STR_ID(platform_app_portal), ui_font_title());
     portal_view_t *view = lv_malloc_zeroed(sizeof(*view)); current->feature = view;
     if (!view) return;
+    view->tab = tab;
     view->body = lv_obj_create(screen); epd_obj_init(view->body);
     lv_obj_add_flag(view->body, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(view->body, LV_DIR_VER);
@@ -168,6 +294,19 @@ void portal_page_create(lv_obj_t *screen)
         view->values[i] = label_create(view->body, "", 0, 0, 1, ui_font_body());
         lv_obj_set_style_text_color(view->headings[i], lv_color_hex(0x555555), 0);
     }
+    view->code_heading = label_create(view->body, "", 0, 0, 1, ui_font_small());
+    view->code_value = label_create(view->body, "", 0, 0, 1, ui_font_title());
+    lv_obj_set_style_text_color(view->code_heading, lv_color_hex(0x555555), 0);
+    object_visible(view->code_heading, false);
+    object_visible(view->code_value, false);
+#ifdef RT_USING_WIFI
+    lv_obj_set_style_text_letter_space(view->code_value, 2, 0);
+    view->code_rem_disp = ~0u;
+    if (view->tab && view->tab[0]) {
+        portal_auth_start();
+        view->bootstrap_wanted = true;
+    }
+#endif
     if (!web_page) {
         view->web_button = button_create(screen, 0, 0, 1, 1, "", UI_PAGE_PORTAL_WEB);
         view->button = button_create(screen, 0, 0, 1, 1, "", PORTAL_TOGGLE);
@@ -175,7 +314,17 @@ void portal_page_create(lv_obj_t *screen)
         view->accounts = ui_portal_accounts_create(screen);
     }
 }
-void portal_page_resume(void) { render(true); }
+void portal_page_resume(void)
+{
+#ifdef RT_USING_WIFI
+    portal_view_t *view = current ? current->feature : NULL;
+    if (view && view->tab && view->tab[0] && !ui_portal_accounts_visible(view->accounts)) {
+        portal_auth_start();
+        view->bootstrap_wanted = true;
+    }
+#endif
+    render(true);
+}
 void portal_page_process(void)
 {
     if (current && current->foreground &&
@@ -187,10 +336,19 @@ void portal_page_stop(void)
 {
     portal_view_t *view = current->feature;
     if (!view) return;
+    portal_bootstrap_close(view);
     ui_portal_accounts_destroy(view->accounts);
-    memset(view->qr_value, 0, sizeof(view->qr_value));
+    portal_wipe(view->qr_value, sizeof(view->qr_value));
     lv_free(view); current->feature = NULL;
 }
+void portal_page_pause(void)
+{
+    portal_view_t *view = current ? current->feature : NULL;
+    if (!view) return;
+    portal_bootstrap_close(view);
+    ui_portal_accounts_pause(view->accounts);
+}
+void portal_page_set_tab(const char *tab) { pending_tab = tab; }
 bool portal_page_action(int *target)
 {
     portal_view_t *view = current->feature;
@@ -200,15 +358,24 @@ bool portal_page_action(int *target)
         if (*target == NAV_BACK || *target == POPUP_CLOSE) { popup_close(); render(true); return true; }
         return false;
     }
+    if (*target == NAV_BACK) { portal_bootstrap_close(view); return false; }
     if (current->id == UI_PAGE_PORTAL_WEB) return false;
+    if (*target == UI_PAGE_PORTAL_WEB) {
+        portal_bootstrap_close(view);
+        pending_tab = view->tab;
+        return false;
+    }
     if (*target == PORTAL_ACCOUNTS) {
+        portal_bootstrap_close(view);
         if (view->accounts) ui_portal_accounts_open(view->accounts);
         else popup_open_i18n(LV_EXT_STR_ID(platform_no_memory), NULL);
         render(true); return true;
     }
     if (*target != PORTAL_TOGGLE) return false;
     portal_snapshot_t state; portal_snapshot(&state);
-    if (state.hotspot_requested) portal_stop();
+    bool hotspot = state.hotspot_requested;
+    portal_wipe(&state, sizeof(state));
+    if (hotspot) portal_stop();
     else if (portal_start() != RT_EOK) popup_open_i18n(LV_EXT_STR_ID(portal_failed), NULL);
     render(true); return true;
 }

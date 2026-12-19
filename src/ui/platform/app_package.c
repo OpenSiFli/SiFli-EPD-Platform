@@ -113,32 +113,42 @@ static bool locale_code_valid(const char *code)
     return true;
 }
 
+static bool localized_map_valid(const cJSON *map)
+{
+    if (!cJSON_IsObject(map)) return false;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, map)
+    {
+        if (!locale_code_valid(item->string) || !cJSON_IsString(item) ||
+            !*item->valuestring || strlen(item->valuestring) >= 48) return false;
+        for (const cJSON *previous = map->child; previous != item; previous = previous->next)
+            if (!strcmp(previous->string, item->string)) return false;
+    }
+    return true;
+}
+
 static bool localized_names_valid(const cJSON *json)
 {
     const cJSON *locale = cJSON_GetObjectItemCaseSensitive(json, "default_locale");
     const cJSON *names = cJSON_GetObjectItemCaseSensitive(json, "localized_names");
     if (locale && (!cJSON_IsString(locale) || !locale_code_valid(locale->valuestring))) return false;
     if (!names) return true;
-    if (!locale || !cJSON_IsObject(names)) return false;
-    const cJSON *item;
-    cJSON_ArrayForEach(item, names)
-    {
-        if (!locale_code_valid(item->string) || !cJSON_IsString(item) ||
-            !*item->valuestring || strlen(item->valuestring) >= 48) return false;
-        for (const cJSON *previous = names->child; previous != item; previous = previous->next)
-            if (!strcmp(previous->string, item->string)) return false;
-    }
-    return true;
+    return locale && localized_map_valid(names);
+}
+
+static const char *localized_value(const cJSON *map, const char *default_locale,
+                                   const char *fallback, const char *locale)
+{
+    if (!locale || !map) return fallback;
+    const char *value = string_value(map, locale);
+    if (!value && default_locale) value = string_value(map, default_locale);
+    return value ? value : fallback;
 }
 
 static const char *localized_name(const cJSON *json, const char *fallback, const char *locale)
 {
-    if (!locale) return fallback;
-    const cJSON *names = cJSON_GetObjectItemCaseSensitive(json, "localized_names");
-    const char *name = string_value(names, locale);
-    const char *default_locale = string_value(json, "default_locale");
-    if (!name && default_locale) name = string_value(names, default_locale);
-    return name ? name : fallback;
+    return localized_value(cJSON_GetObjectItemCaseSensitive(json, "localized_names"),
+                           string_value(json, "default_locale"), fallback, locale);
 }
 
 static bool positive_integer(const cJSON *json, const char *key, uint32_t *value)
@@ -246,6 +256,8 @@ static bool widgets_field_valid(const cJSON *json)
         if (!cJSON_IsObject(w)) return false;
         const char *wid = string_value(w, "id");
         if (!wid || !wid[0] || strlen(wid) >= 24u) return false;
+        const cJSON *titles = cJSON_GetObjectItemCaseSensitive(w, "localized_titles");
+        if (titles && !localized_map_valid(titles)) return false;
     }
     return true;
 }
@@ -305,7 +317,9 @@ app_package_status_t app_package_metadata_status(const char *root, const char *i
                 epd_app_widget_decl_t *dst = &entry->widgets[entry->widget_count++];
                 snprintf(dst->id, sizeof(dst->id), "%s", wid);
                 const char *wt = string_value(w, "title");
-                const char *src_t = (wt && wt[0]) ? wt : entry->name;
+                const char *lt = localized_value(cJSON_GetObjectItemCaseSensitive(w, "localized_titles"),
+                                                 string_value(json, "default_locale"), wt, locale);
+                const char *src_t = (lt && lt[0]) ? lt : entry->name;
                 snprintf(dst->title, sizeof(dst->title), "%.*s", (int)(sizeof(dst->title) - 1u), src_t);
                 dst->tpl = widget_template_code(string_value(w, "template"));
                 dst->size_mask = widget_size_mask(cJSON_GetObjectItemCaseSensitive(w, "sizes"));

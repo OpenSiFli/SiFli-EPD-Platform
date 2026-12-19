@@ -5,6 +5,9 @@
     "keyboard_hide": {"zh_cn": "收起", "en_us": "Hide"},
     "keyboard_pinyin": {"zh_cn": "输入拼音", "en_us": "Type pinyin"},
     "keyboard_chinese": {"zh_cn": "中文拼音", "en_us": "Pinyin"},
+    "keyboard_english": {"zh_cn": "英文", "en_us": "English"},
+    "keyboard_caps": {"zh_cn": "大写锁定", "en_us": "CAPS"},
+    "keyboard_abc": {"zh_cn": "大写", "en_us": "ABC"},
     "keyboard_numbers": {"zh_cn": "数字", "en_us": "Numbers"}
   }
 }

@@ -79,6 +79,7 @@ bool ui_navigation_open(int page_id);
     "launcher.h": "#pragma once\nint launcher_current_page(void);\n",
     "ui_shell.h": "#pragma once\nvoid ui_shell_prepare_lock(void);\n",
     "frontlight.h": "#pragma once\n#include <stdbool.h>\nvoid frontlight_set_locked(bool locked);\n",
+    "oobe_store.h": "#pragma once\n#include <stdbool.h>\nbool oobe_blocks_apps(void);\n",
 }
 
 

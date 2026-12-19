@@ -4,18 +4,6 @@
     "en_us"
   ],
   "strings": {
-    "ai_draft_pending": {
-      "zh_cn": "有未提交的编辑草稿",
-      "en_us": "Unsubmitted edits saved as a draft"
-    },
-    "ai_draft_restore": {
-      "zh_cn": "恢复编辑草稿",
-      "en_us": "Restore draft"
-    },
-    "ai_draft_discard": {
-      "zh_cn": "丢弃编辑草稿",
-      "en_us": "Discard draft"
-    },
     "ai_title": {
       "zh_cn": "AI 服务",
       "en_us": "AI services"
@@ -23,10 +11,6 @@
     "ai_select": {
       "zh_cn": "选择 AI 服务",
       "en_us": "Select AI service"
-    },
-    "ai_add": {
-      "zh_cn": "添加服务",
-      "en_us": "Add service"
     },
     "ai_name": {
       "zh_cn": "名称",
@@ -52,185 +36,41 @@
       "zh_cn": "模型",
       "en_us": "Models"
     },
-    "ai_add_model": {
-      "zh_cn": "添加模型",
-      "en_us": "Add model"
-    },
-    "ai_model_id": {
-      "zh_cn": "模型标识",
-      "en_us": "Model ID"
-    },
-    "ai_model_default": {
-      "zh_cn": "优先模型",
-      "en_us": "Preferred model"
-    },
-    "ai_caps": {
-      "zh_cn": "模型能力",
-      "en_us": "Model capabilities"
-    },
-    "ai_cap_text": {
-      "zh_cn": "文字",
-      "en_us": "Text"
-    },
-    "ai_cap_stream": {
-      "zh_cn": "流式输出",
-      "en_us": "Streaming"
-    },
-    "ai_cap_tools": {
-      "zh_cn": "工具调用",
-      "en_us": "Tool calls"
-    },
-    "ai_cap_json": {
-      "zh_cn": "JSON 对象",
-      "en_us": "JSON object"
-    },
-    "ai_cap_schema": {
-      "zh_cn": "JSON Schema",
-      "en_us": "JSON Schema"
-    },
-    "ai_cap_native": {
-      "zh_cn": "原生续接",
-      "en_us": "Native continuation"
-    },
-    "ai_cap_web_search": {
-      "zh_cn": "联网搜索",
-      "en_us": "Web search"
-    },
-    "ai_max_tokens": {
-      "zh_cn": "最大输出令牌",
-      "en_us": "Output token limit"
-    },
-    "ai_token_field": {
-      "zh_cn": "令牌上限字段",
-      "en_us": "Token limit field"
-    },
     "ai_key": {
       "zh_cn": "API 密钥",
       "en_us": "API key"
     },
     "ai_key_set": {
-      "zh_cn": "已设置 · ••••••••",
-      "en_us": "Set · ••••••••"
+      "zh_cn": "已配置",
+      "en_us": "Configured"
     },
     "ai_key_empty": {
-      "zh_cn": "未设置",
+      "zh_cn": "未配置",
       "en_us": "Not set"
-    },
-    "ai_clear_key": {
-      "zh_cn": "清除密钥",
-      "en_us": "Clear key"
-    },
-    "ai_save": {
-      "zh_cn": "保存",
-      "en_us": "Save"
     },
     "ai_saved": {
       "zh_cn": "已保存",
       "en_us": "Saved"
     },
-    "ai_discard": {
-      "zh_cn": "放弃修改",
-      "en_us": "Discard changes"
-    },
-    "ai_discard_confirm": {
-      "zh_cn": "放弃未保存的修改？",
-      "en_us": "Discard unsaved changes?"
-    },
     "ai_delete": {
       "zh_cn": "删除服务",
       "en_us": "Delete service"
-    },
-    "ai_delete_model": {
-      "zh_cn": "删除模型",
-      "en_us": "Delete model"
-    },
-    "ai_delete_header": {
-      "zh_cn": "删除请求头",
-      "en_us": "Delete header"
     },
     "ai_delete_confirm": {
       "zh_cn": "删除此服务及其应用授权？",
       "en_us": "Delete this service and its app grants?"
     },
-    "ai_advanced": {
-      "zh_cn": "高级设置",
-      "en_us": "Advanced"
-    },
     "ai_endpoint": {
-      "zh_cn": "完整 HTTPS 端点",
-      "en_us": "Full HTTPS endpoint"
+      "zh_cn": "端点",
+      "en_us": "Endpoint"
     },
-    "ai_protocol": {
-      "zh_cn": "协议",
-      "en_us": "Protocol"
+    "ai_web_config": {
+      "zh_cn": "手机网页配置",
+      "en_us": "Configure on phone"
     },
-    "ai_auth": {
-      "zh_cn": "鉴权方式",
-      "en_us": "Authentication"
-    },
-    "ai_headers": {
-      "zh_cn": "附加请求头",
-      "en_us": "Additional headers"
-    },
-    "ai_header_name": {
-      "zh_cn": "请求头名称",
-      "en_us": "Header name"
-    },
-    "ai_header_value": {
-      "zh_cn": "请求头内容",
-      "en_us": "Header value"
-    },
-    "ai_add_header": {
-      "zh_cn": "添加请求头",
-      "en_us": "Add header"
-    },
-    "ai_timeouts": {
-      "zh_cn": "超时（秒）",
-      "en_us": "Timeouts (seconds)"
-    },
-    "ai_connect": {
-      "zh_cn": "连接与 TLS",
-      "en_us": "Connection and TLS"
-    },
-    "ai_send_idle": {
-      "zh_cn": "发送空闲",
-      "en_us": "Send idle"
-    },
-    "ai_first_event": {
-      "zh_cn": "首个有效事件",
-      "en_us": "First event"
-    },
-    "ai_read_idle": {
-      "zh_cn": "接收空闲",
-      "en_us": "Receive idle"
-    },
-    "ai_total": {
-      "zh_cn": "总期限",
-      "en_us": "Total timeout"
-    },
-    "ai_features": {
-      "zh_cn": "服务特性",
-      "en_us": "Service features"
-    },
-    "ai_feature_openai": {
-      "zh_cn": "OpenAI 特性",
-      "en_us": "OpenAI features"
-    },
-    "ai_feature_deepseek": {
-      "zh_cn": "DeepSeek 特性",
-      "en_us": "DeepSeek features"
-    },
-    "ai_feature_encrypted": {
-      "zh_cn": "请求加密推理记录",
-      "en_us": "Request encrypted reasoning"
-    },
-    "ai_template": {
-      "zh_cn": "连接模板",
-      "en_us": "Connection template"
-    },
-    "ai_custom": {
-      "zh_cn": "自定义",
-      "en_us": "Custom"
+    "ai_web_manage": {
+      "zh_cn": "手机网页管理",
+      "en_us": "Manage on phone"
     },
     "ai_import": {
       "zh_cn": "从 TF 导入",
@@ -243,10 +83,6 @@
     "ai_export": {
       "zh_cn": "导出到 TF",
       "en_us": "Export to TF card"
-    },
-    "ai_export_path": {
-      "zh_cn": "导出文件路径",
-      "en_us": "Export file path"
     },
     "ai_export_confirm": {
       "zh_cn": "导出不含密钥和应用授权。覆盖同名文件？",
@@ -328,18 +164,6 @@
       "zh_cn": "协议或模型不支持此能力",
       "en_us": "This protocol or model does not support the capability."
     },
-    "ai_search_protocol_required": {
-      "zh_cn": "联网搜索需要 Responses 或 Messages 协议，请在高级设置中切换",
-      "en_us": "Web search requires Responses or Messages. Change the protocol in Advanced settings."
-    },
-    "ai_search_deepseek_responses_required": {
-      "zh_cn": "DeepSeek 联网搜索需要 Responses 协议，请在高级设置中切换",
-      "en_us": "DeepSeek web search requires Responses. Change the protocol in Advanced settings."
-    },
-    "ai_search_deepseek_pro_required": {
-      "zh_cn": "DeepSeek 联网搜索需要使用 deepseek-v4-pro 模型",
-      "en_us": "DeepSeek web search requires the deepseek-v4-pro model."
-    },
     "ai_error_unauthorized": {
       "zh_cn": "应用未获授权，请重新选择服务",
       "en_us": "App access is missing. Select a service again."
@@ -408,21 +232,9 @@
       "zh_cn": "服务不存在，请重新选择",
       "en_us": "Service not found. Select again."
     },
-    "ai_error_input": {
-      "zh_cn": "输入无效或过长",
-      "en_us": "Input is invalid or too long."
-    },
     "ai_error_tf": {
-      "zh_cn": "请选择 TF 卡中的 JSON 文件或导出路径",
-      "en_us": "Choose a JSON file or export path on the TF card."
-    },
-    "ai_error_model": {
-      "zh_cn": "请先添加模型标识",
-      "en_us": "Add a model ID first."
-    },
-    "ai_managed_hint": {
-      "zh_cn": "凭据由系统托管，可切换默认服务、模型或测试连接",
-      "en_us": "Credentials managed by system; switch defaults, models, or test freely"
+      "zh_cn": "请选择 TF 卡中的 JSON 文件",
+      "en_us": "Choose a JSON file on the TF card."
     }
   }
 }

@@ -1,5 +1,6 @@
 #include "usb_card_reader.h"
 #include "system_reset_guard.h"
+#include "oobe_store.h"
 #include <rtthread.h>
 #include <string.h>
 
@@ -248,7 +249,7 @@ static bool set_enabled(bool enabled)
         usb_card_reader_notify();
         return true;
     }
-    if (system_reset_blocks_apps() || board_power_pending()) return false;
+    if (system_reset_blocks_apps() || oobe_blocks_apps() || board_power_pending()) return false;
     if (requested) return true;
     if (!cable_present() || reader_hold.held) return false;
     if (!sleep_guard_acquire(&reader_hold)) return false;

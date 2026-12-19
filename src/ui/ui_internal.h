@@ -13,6 +13,8 @@
 #include "apps/ui_ai_settings.h"
 #include "apps/ui_speech_settings.h"
 #include "apps/ui_firmware_update.h"
+#include "apps/ui_user_guide.h"
+#include "apps/ui_oobe.h"
 #include "platform/app_image.h"
 #include "platform/epd_i18n.h"
 #include "epd_waveform.h"   /* 屏驱波形接口（SDK: customer/peripherals/display/epd_e0470a03）*/
@@ -193,9 +195,11 @@ void storage_page_resume(void);
 void files_create(lv_obj_t *screen);
 void portal_page_create(lv_obj_t *screen);
 void portal_page_resume(void);
+void portal_page_pause(void);
 void portal_page_stop(void);
 void portal_page_process(void);
 bool portal_page_action(int *target);
+void portal_page_set_tab(const char *tab);
 void files_resume(void);
 void files_pause(void);
 void files_release_storage(void);

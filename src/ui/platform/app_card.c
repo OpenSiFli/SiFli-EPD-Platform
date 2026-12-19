@@ -3,6 +3,7 @@
 #include "platform/epd_locale.h"
 #include "app_card.h"
 #include "system_reset_guard.h"
+#include "oobe_store.h"
 #include "app_catalog.h"
 #include "app_installer.h"
 #include "epd_app.h"
@@ -149,7 +150,7 @@ void app_card_process(void)
 {
     bool blocked = ui_shell_locked() || epd_power_transitioning();
     if (blocked) app_card_suspend();
-    if (system_reset_blocks_apps())
+    if (system_reset_blocks_apps() || oobe_blocks_apps())
     {
         if (modal) dismiss();
         requested = false;

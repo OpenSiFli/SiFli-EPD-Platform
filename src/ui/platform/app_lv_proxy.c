@@ -24,7 +24,7 @@
 
 /* Per-owner safety quotas (prevent a single faulty app from exhausting lv_psram). */
 #define APP_LV_MAX_OBJS      1500u
-#define APP_LV_MAX_EVENTS    256u
+#define APP_LV_MAX_EVENTS    512u
 #define APP_LV_MAX_TIMERS    32u
 #define APP_LV_MAX_ANIMS     64u
 #define APP_LV_MAX_TIMELINES 16u

@@ -7,6 +7,7 @@
 #include "../ui/platform/epd_system.h"
 #include "../boards/board_service.h"
 #include "system_reset_guard.h"
+#include "../platform/epd_memory.h"
 #include "../platform/epd_pcm_output.h"
 #include "sound_tone_decode.h"
 #include <string.h>
@@ -223,8 +224,8 @@ void sound_tone_init(void)
         event_ready = true;
         rt_exit_critical();
     }
-    rt_thread_t thread = rt_thread_create("tone", tone_worker, NULL, 3072,
-                                        RT_THREAD_PRIORITY_HIGH + 1, 10);
+    rt_thread_t thread = epd_thread_create_psram("tone", tone_worker, NULL, 3072,
+                                                 RT_THREAD_PRIORITY_HIGH + 1, 10);
     if (!thread) goto done;
     if (rt_thread_startup(thread) != RT_EOK)
     {

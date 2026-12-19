@@ -1,4 +1,5 @@
 #include "reading_font_validate.h"
+#include "platform/epd_locale.h"
 #include "storage_file.h"
 #include "epd_memory.h"
 #include <dfs_posix.h>
@@ -643,6 +644,7 @@ static bool vf_name(vf_t *v, char *name)
     }
     char family[READING_FONT_NAME_MAX] = {0}, style[READING_FONT_NAME_MAX] = {0};
     int scores[2] = {-1, -1};
+    bool en = strcmp(epd_locale_get(), "en_us") == 0;
     for (unsigned i = 0; i < count; ++i)
     {
         uint32_t at = base + 6 + i * 12;
@@ -653,7 +655,9 @@ static bool vf_name(vf_t *v, char *name)
         bool unicode = platform == 0 || (platform == 3 && (encoding == 0 || encoding == 1 || encoding == 10));
         if (!unicode && !(platform == 1 && encoding == 0)) continue;
         unsigned slot = (id == 2 || id == 17);
-        int score = (id >= 16 ? 16 : 0) + (unicode ? 8 : 0) + (language == 0x804 ? 4 : language == 0x409 ? 2 : 0);
+        int lang_score = en ? (language == 0x409 ? 4 : language == 0x804 ? 2 : 0)
+                            : (language == 0x804 ? 4 : language == 0x409 ? 2 : 0);
+        int score = (id >= 16 ? 16 : 0) + (unicode ? 8 : 0) + lang_score;
         if (score <= scores[slot]) continue;
         char candidate[READING_FONT_NAME_MAX];
         if (vf_name_decode(v, base + strings + offset, length, unicode, candidate, sizeof(candidate)))

@@ -9,7 +9,7 @@ import stat
 import struct
 import tempfile
 from pathlib import Path
-from i18n import merge_tables, read_json, validate_metadata
+from i18n import merge_tables, read_json, validate_locales, validate_metadata
 
 
 SAP_MAGIC = b'SIFLSAP\0'
@@ -225,8 +225,22 @@ def build_package(manifest_path, module_path, profile_path, destination, resourc
         raise ValueError('lockscreen must be boolean')
     if type(metadata.get('sleep_cover', False)) is not bool:
         raise ValueError('sleep_cover must be boolean')
-    if 'widgets' in metadata and not isinstance(metadata['widgets'], list):
-        raise ValueError('widgets must be a list')
+    if 'widgets' in metadata:
+        widgets = metadata['widgets']
+        if not isinstance(widgets, list):
+            raise ValueError('widgets must be a list')
+        for w in widgets:
+            if not isinstance(w, dict) or not isinstance(w.get('id'), str) or not 0 < len(w['id'].encode('utf-8')) < 24:
+                raise ValueError('Each widget must be an object with a 1-23 byte string id')
+            if 'localized_titles' in w:
+                titles = w['localized_titles']
+                if not isinstance(titles, dict):
+                    raise ValueError('widget localized_titles must be an object')
+                validate_locales(list(titles), 'widget localized_titles')
+                for loc, title in titles.items():
+                    if (not isinstance(title, str) or not title.strip() or '\0' in title
+                            or not 0 < len(title.encode('utf-8')) < 48):
+                        raise ValueError(f'widget localized_titles[{loc}] must occupy 1-47 UTF-8 bytes')
     if metadata.get('kind') == 'resources' and (
             metadata.get('settings', False) or metadata.get('background', False) or metadata.get('lockscreen', False)):
         raise ValueError('Resource packages cannot enable settings, background, or lockscreen')

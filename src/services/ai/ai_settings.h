@@ -2,7 +2,6 @@
 #ifndef EPD_AI_SETTINGS_H
 #define EPD_AI_SETTINGS_H
 #include "ai_internal.h"
-#include "ai_settings_draft.h"
 
 #define AI_SETTINGS_QUEUE_CAPACITY 4u
 #define AI_SETTINGS_RESULT_CAPACITY 8u
@@ -29,7 +28,7 @@ typedef struct {
     char model_id[EPD_AI_MODEL_SIZE];
     char app_id[32];
     char path[AI_SETTINGS_PATH_SIZE];
-    uint32_t card_session, candidate_id, draft_revision;
+    uint32_t card_session, candidate_id;
 } ai_settings_job_t;
 
 typedef struct {
@@ -53,9 +52,6 @@ typedef struct {
     epd_ai_profile_t profiles[EPD_AI_MAX_PROFILES];
     ai_grant_t grants[AI_MAX_GRANTS];
     ai_settings_result_t last_result;
-    /* ready means the record was loaded or confirmed absent, never read failure. */
-    bool draft_available, draft_ready;
-    epd_ai_error_t draft_error;
 } ai_settings_snapshot_t;
 
 /* UI/platform owner starts the resident service. Initialization and all file
@@ -75,11 +71,6 @@ epd_ai_error_t ai_settings_submit(const ai_settings_job_t *job, uint32_t *job_id
 epd_ai_error_t ai_settings_poll(uint32_t job_id, ai_settings_result_t *out);
 /* Discard a prepared/queued import; its worker owns and frees the candidate. */
 void ai_settings_import_discard(uint32_t candidate_id);
-/* Short memory-only copies. set coalesces edits; the worker persists this
- * separate draft (including an unfinished editor) without applying it. */
-epd_ai_error_t ai_settings_draft_set(const ai_settings_draft_t *draft, uint32_t *revision);
-epd_ai_error_t ai_settings_draft_get(ai_settings_draft_t *draft);
-epd_ai_error_t ai_settings_draft_discard(uint32_t revision);
 /* job_id=0 cancels every queued/running TEST. Other operations already
  * accepted remain durable work. A stale ID never cancels a later test. */
 void ai_settings_cancel(uint32_t job_id);

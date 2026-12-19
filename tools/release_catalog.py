@@ -143,13 +143,16 @@ def inspect_package(root, release_root, build_id=None):
         raise ValueError(f'{app_id}: missing declared payload: {sorted(declared - names)}')
     archive = Path(release_root).resolve().parent / 'app-packages' / (app_id + '.sap')
     archive_info = inspect_archive(archive, root, expected)
-    return dict(id=app_id, name=metadata['name'], version=metadata['version'],
-                data_version=metadata['data_version'], build_id=metadata['build_id'],
-                bytes=archive_info['archive_bytes'], installed_bytes=total, **archive_info,
-                package=f'app-packages/{app_id}.sap', manifest_sha256=expected['app.json'],
-                files_sha256=index_digest,
-                licenses=sorted(name for name in names if 'license' in name.lower() or
-                                name.lower().endswith('sources.txt')))
+    entry = dict(id=app_id, name=metadata['name'], version=metadata['version'],
+                 data_version=metadata['data_version'], build_id=metadata['build_id'],
+                 bytes=archive_info['archive_bytes'], installed_bytes=total, **archive_info,
+                 package=f'app-packages/{app_id}.sap', manifest_sha256=expected['app.json'],
+                 files_sha256=index_digest,
+                 licenses=sorted(name for name in names if 'license' in name.lower() or
+                                 name.lower().endswith('sources.txt')))
+    if isinstance(metadata.get('localized_names'), dict):
+        entry['localized_names'] = metadata['localized_names']
+    return entry
 
 
 def catalogue(firmware, names=None):

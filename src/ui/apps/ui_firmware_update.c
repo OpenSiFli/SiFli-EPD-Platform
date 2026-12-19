@@ -45,6 +45,8 @@ typedef struct
     lv_obj_t *footer_recovery;
 
     uint32_t last_ota_rev;
+    uint32_t locale_rev;
+    uint32_t scale_rev;
     uint8_t last_pct;
     uint32_t last_draw_tick;
     int32_t bottom;
@@ -163,12 +165,14 @@ static void fw_layout(fw_update_view_t *v)
     lv_obj_set_pos(v->footer_zip, margin, foot_y);
     lv_obj_set_size(v->footer_zip, half_w, link_h);
     lv_obj_t *fl1 = lv_obj_get_child(v->footer_zip, 0);
+    lv_obj_set_style_text_font(fl1, small_f, 0);
     lv_obj_set_size(fl1, half_w - epd_ui_px(12), small_f->line_height);
     lv_obj_center(fl1);
 
     lv_obj_set_pos(v->footer_recovery, margin + half_w + epd_ui_px(16), foot_y);
     lv_obj_set_size(v->footer_recovery, half_w, link_h);
     lv_obj_t *fl2 = lv_obj_get_child(v->footer_recovery, 0);
+    lv_obj_set_style_text_font(fl2, small_f, 0);
     lv_obj_set_size(fl2, half_w - epd_ui_px(12), small_f->line_height);
     lv_obj_center(fl2);
 
@@ -182,12 +186,14 @@ static void fw_layout(fw_update_view_t *v)
         lv_obj_set_pos(v->btn_secondary, margin, btn_y);
         lv_obj_set_size(v->btn_secondary, bw, btn_h);
         lv_obj_t *sl = lv_obj_get_child(v->btn_secondary, 0);
+        lv_obj_set_style_text_font(sl, sub_f, 0);
         lv_obj_set_size(sl, bw - epd_ui_px(16), sub_f->line_height);
         lv_obj_center(sl);
 
         lv_obj_set_pos(v->btn_primary, margin + bw + epd_ui_px(16), btn_y);
         lv_obj_set_size(v->btn_primary, bw, btn_h);
         lv_obj_t *pl = lv_obj_get_child(v->btn_primary, 0);
+        lv_obj_set_style_text_font(pl, sub_f, 0);
         lv_obj_set_size(pl, bw - epd_ui_px(16), sub_f->line_height);
         lv_obj_center(pl);
     }
@@ -196,6 +202,7 @@ static void fw_layout(fw_update_view_t *v)
         lv_obj_set_pos(v->btn_primary, margin, btn_y);
         lv_obj_set_size(v->btn_primary, card_w, btn_h);
         lv_obj_t *pl = lv_obj_get_child(v->btn_primary, 0);
+        lv_obj_set_style_text_font(pl, sub_f, 0);
         lv_obj_set_size(pl, card_w - epd_ui_px(24), sub_f->line_height);
         lv_obj_center(pl);
     }
@@ -221,7 +228,12 @@ static const char *ota_error_text(epd_ota_error_t err)
     case EPD_OTA_ERR_OFFLINE:      return epd_get_str(ota_status_offline);
     case EPD_OTA_ERR_NO_SDCARD:    return epd_get_str(ota_err_no_sdcard);
     case EPD_OTA_ERR_NO_SPACE:     return epd_get_str(ota_err_no_space);
-    case EPD_OTA_ERR_LOW_BATTERY:  return epd_get_str(ota_err_low_battery);
+    case EPD_OTA_ERR_LOW_BATTERY:
+    {
+        static char low_bat[96];
+        EPD_FMT_ota_err_low_battery(low_bat, sizeof(low_bat), 30u);
+        return low_bat;
+    }
     case EPD_OTA_ERR_SHA256:
     case EPD_OTA_ERR_SIGNATURE:    return epd_get_str(ota_err_verify);
     case EPD_OTA_ERR_UNOFFICIAL:   return epd_get_str(ota_status_unofficial);
@@ -239,7 +251,7 @@ static void fw_render(fw_update_view_t *v)
     system_info_identity(&si);
 
     char ver_line[96];
-    snprintf(ver_line, sizeof(ver_line), "Bloom UI %s (code %lu)",
+    snprintf(ver_line, sizeof(ver_line), "Bloom UI %s (%lu)",
              si.ui_version, (unsigned long)epd_cloud_fw_version_code());
     text_update(v->hero_version, ver_line);
 
@@ -268,7 +280,7 @@ static void fw_render(fw_update_view_t *v)
         {
             unsigned long mb10 = (unsigned long)(((uint64_t)snap.offer.package_size * 10u + 524288u) / 1048576u);
             status_txt = epd_get_str(ota_status_available);
-            snprintf(detail_txt, sizeof(detail_txt), "%s · %lu.%lu MB",
+            snprintf(detail_txt, sizeof(detail_txt), "%s · %lu.%lu MiB",
                      snap.offer.version_name, mb10 / 10u, mb10 % 10u);
             pri_txt = epd_get_str(ota_btn_download);
             break;
@@ -278,7 +290,7 @@ static void fw_render(fw_update_view_t *v)
             unsigned long dl10 = (unsigned long)(((uint64_t)snap.downloaded_bytes * 10u + 524288u) / 1048576u);
             unsigned long tot10 = (unsigned long)(((uint64_t)snap.total_bytes * 10u + 524288u) / 1048576u);
             status_txt = epd_get_str(ota_status_downloading);
-            snprintf(detail_txt, sizeof(detail_txt), "%s · %u%% (%lu.%lu / %lu.%lu MB)",
+            snprintf(detail_txt, sizeof(detail_txt), "%s · %u%% (%lu.%lu / %lu.%lu MiB)",
                      snap.offer.version_name, (unsigned)snap.progress_pct,
                      dl10 / 10u, dl10 % 10u, tot10 / 10u, tot10 % 10u);
             pri_txt = epd_get_str(ota_btn_pause);
@@ -303,7 +315,7 @@ static void fw_render(fw_update_view_t *v)
         {
             unsigned long mb10 = (unsigned long)(((uint64_t)snap.offer.package_size * 10u + 524288u) / 1048576u);
             status_txt = epd_get_str(ota_status_ready);
-            snprintf(detail_txt, sizeof(detail_txt), "%s · %lu.%lu MB",
+            snprintf(detail_txt, sizeof(detail_txt), "%s · %lu.%lu MiB",
                      snap.offer.version_name, mb10 / 10u, mb10 % 10u);
             pri_txt = epd_get_str(ota_btn_restart_install);
             break;
@@ -354,6 +366,8 @@ static void fw_render(fw_update_view_t *v)
 
     fw_layout(v);
     v->last_ota_rev = snap.revision;
+    v->locale_rev = epd_locale_revision();
+    v->scale_rev = epd_ui_scale_revision();
     v->last_pct = snap.progress_pct;
     v->last_draw_tick = lv_tick_get();
 }
@@ -461,7 +475,9 @@ void ui_firmware_update_process(void)
 
     epd_ota_snapshot_t snap;
     epd_ota_get_snapshot(&snap);
-    bool layout_changed = (v->bottom != ui_shell_content_bottom());
+    bool layout_changed = (v->bottom != ui_shell_content_bottom() ||
+                           v->locale_rev != epd_locale_revision() ||
+                           v->scale_rev != epd_ui_scale_revision());
     bool state_changed  = (snap.revision != v->last_ota_rev);
     if (!layout_changed && !state_changed) return;
 
@@ -473,6 +489,13 @@ void ui_firmware_update_process(void)
         return;
 
     if (lv_refreshing_done()) fw_render(v);
+}
+
+void ui_firmware_update_retranslate(void)
+{
+    fw_update_view_t *v = fw_view();
+    if (!v || current->popup || !lv_refreshing_done()) return;
+    fw_render(v);
 }
 
 void ui_firmware_update_restore_focus(void)

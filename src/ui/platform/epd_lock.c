@@ -8,6 +8,7 @@
 #include "launcher.h"
 #include "ui_shell.h"
 #include "frontlight.h"
+#include "oobe_store.h"
 #include <rtm.h>
 #include <string.h>
 
@@ -88,7 +89,7 @@ bool epd_lock_enter(void)
 #if defined(GUI_MAX_RUNNING_APPS) && GUI_MAX_RUNNING_APPS >= 2
     /* A different intent restarts an already-running instance of the same ID.
      * Keep that instance's current page by using its built-in lock subpage. */
-    if (selected.id[0] && !gui_app_is_actived(selected.id) &&
+    if (selected.id[0] && !oobe_blocks_apps() && !gui_app_is_actived(selected.id) &&
         app_catalog_lockscreen_available(selected.id))
     {
         intent_t intent = intent_init(selected.id);

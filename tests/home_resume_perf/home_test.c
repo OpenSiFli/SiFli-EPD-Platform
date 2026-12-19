@@ -44,6 +44,8 @@ static uint32_t revision = 1, volume_revision = 1, session = 1, locale = 1, scal
 static unsigned percent = 100;
 static int content_bottom = HEIGHT;
 static bool changing, release_requested, installer_busy, refresh_ok = true, fail_alloc;
+static bool system_reset_blocks_apps(void) { return false; }
+static bool oobe_blocks_apps(void) { return false; }
 static bool race_revision, fail_text, fail_timer;
 static size_t available = 8 * 1024 * 1024, owned_bytes, owned_peak;
 static size_t cached_clean_bytes;
@@ -104,6 +106,7 @@ bool app_catalog_refresh(void) { ++scans; if (race_revision) { ++revision; race_
 uint32_t app_catalog_revision(void) { return revision; }
 unsigned app_catalog_count(void) { return catalog_count; }
 const epd_app_entry_t *app_catalog_get(unsigned i) { return i < catalog_count ? &catalog[i] : NULL; }
+bool app_catalog_is_system_app(const char *id) { (void)id; return false; }
 bool app_installer_busy(void) { return installer_busy; }
 void app_installer_result(app_job_result_t *r) { memset(r, 0, sizeof(*r)); }
 const char *app_installer_message(app_job_message_t m) { (void)m; return "result"; }

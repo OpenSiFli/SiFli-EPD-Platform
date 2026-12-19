@@ -30,7 +30,7 @@ static lv_point_t clicked_point;
 static lv_dir_t gesture_dir;
 static ui_nav_action_t nav_action;
 static volatile LONG wakes, notifications;
-static bool locked, refresh_hold, refresh_anim;
+static bool locked, refresh_hold, refresh_anim, fake_oobe_blocked;
 static struct { bool power, recent, nav_error, nav_visible, transient_status;
     uint32_t hide_status_at, navigation_scope, navigation_popup; ui_shell_gesture_t gesture; } shell;
 typedef struct { int id; bool foreground, popup; void *feature; } page_t;
@@ -65,6 +65,7 @@ static bool ui_voice_input_visible(void) { return false; }
 static bool page_popup_visible(void) { return false; }
 static bool board_power_pending(void) { return false; }
 static bool system_reset_blocks_apps(void) { return false; }
+static bool oobe_blocks_apps(void) { return fake_oobe_blocked; }
 static bool storage_changing(void) { return false; }
 static bool storage_release_requested(void) { return false; }
 static bool epd_power_sleeping(void) { return false; }
@@ -130,7 +131,7 @@ static void reset(void)
     physical(0, 340, 500, false); physical(1, 340, 500, false);
     step(10); step(10);
     CHECK(starts == ends);
-    locked = false; page.feature = NULL; pending_page = NAV_IDLE;
+    locked = false; fake_oobe_blocked = false; page.feature = NULL; pending_page = NAV_IDLE;
     clicks = long_presses = gestures = actions = unlocks = 0;
     keys_delivered = keys_pending = key_polls = key_clears = 0;
     nav_action = UI_NAV_NONE; shell.gesture = UI_SHELL_NONE;
@@ -222,6 +223,29 @@ static void swipe_cases(void)
     reset(); run(request(EPD_INPUT_TEST_SWIPE, 500, 8, 500, 160, 160));
     CHECK(shell.gesture == UI_SHELL_CONTROLS && !clicks);
     puts("PASS LVGL gesture and production side/back, bottom/home/recent, top/control-center observers");
+}
+static void oobe_gate_cases(void)
+{
+    reset(); fake_oobe_blocked = true; navigation_update();
+    run(request(EPD_INPUT_TEST_SWIPE, 4, 500, 110, 500, 160));
+    CHECK(actions == 1 && nav_action == UI_NAV_BACK && !clicks && !gestures);
+    actions = 0; nav_action = UI_NAV_NONE;
+    run(request(EPD_INPUT_TEST_SWIPE, 340, 1208, 340, 1090, 160));
+    CHECK(!actions && shell.gesture == UI_SHELL_NONE);
+    epd_input_test_request_t recent = request(EPD_INPUT_TEST_SWIPE, 340, 1208, 340, 1090, 160);
+    recent.end_hold_ms = 500; run(recent);
+    CHECK(!actions && shell.gesture == UI_SHELL_NONE);
+    run(request(EPD_INPUT_TEST_SWIPE, 500, 8, 500, 160, 160));
+    CHECK(!actions && shell.gesture == UI_SHELL_NONE);
+    clicks = 0;
+    run(request(EPD_INPUT_TEST_TAP, 340, 500, 340, 500, 80));
+    CHECK(clicks == 1 && !actions && shell.gesture == UI_SHELL_NONE);
+    fake_oobe_blocked = false; navigation_update();
+    run(request(EPD_INPUT_TEST_SWIPE, 340, 1208, 340, 1090, 160));
+    CHECK(actions == 1 && nav_action == UI_NAV_HOME);
+    run(request(EPD_INPUT_TEST_SWIPE, 500, 8, 500, 160, 160));
+    CHECK(shell.gesture == UI_SHELL_CONTROLS);
+    puts("PASS OOBE gate allows side back swipe while blocking home/recent/top edge gestures");
 }
 static void isolation_cases(void)
 {
@@ -360,7 +384,7 @@ int main(void)
     epd_input_test_request_t value = request(EPD_INPUT_TEST_TAP, 10, 10, 10, 10, 80);
     CHECK(epd_input_test_submit(&value, NULL) == -RT_ENOSYS);
     CHECK(epd_input_test_submit(NULL, NULL) == -RT_EINVAL);
-    setup(); tap_hold_cases(); lock_cases(); swipe_cases(); isolation_cases(); queue_cases(); parser_cases();
+    setup(); tap_hold_cases(); lock_cases(); swipe_cases(); oobe_gate_cases(); isolation_cases(); queue_cases(); parser_cases();
     bounds_busy_rotation_time(); concurrent_case(); delete_case();
     CHECK(starts == ends && starts > 100 && wakes == notifications && !irq_depth);
     printf("PASS %u accepted requests: exactly %u start and %u end logs, no sample logs\n", starts, starts, ends);

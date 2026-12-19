@@ -91,8 +91,8 @@ static rt_tick_t released_at, wake_power_tick;
 static input_scope_t *press_scope;
 static buttons_key_t held_key;
 static rt_tick_t pressed_at;
-static bool held, long_sent, press_locked;
-static unsigned next_identity, published_identity;
+static bool held, long_sent, press_locked, press_valid, press_app_owned;
+static unsigned next_identity, published_identity, press_scope_identity;
 static lv_indev_t *touch_pointer;
 static rt_err_t (*sdk_touch_indicate)(rt_device_t, rt_size_t);
 static volatile rt_size_t touch_reports;
@@ -326,7 +326,7 @@ bool epd_app_input_listen(lv_obj_t *owner, epd_app_key_callback_t callback, void
     if (!scope) return false;
     epd_memory_owner_t context = epd_memory_owner_current();
     if (!context_open(context) || !epd_memory_owner_retain_trusted(context)) return false;
-    if (press_scope == scope) press_scope = NULL;
+    if (press_scope == scope) { press_scope = NULL; press_valid = false; }
     epd_memory_owner_release_trusted(scope->callback_owner);
     scope->callback_owner = context;
     scope->callback = callback;
@@ -345,7 +345,7 @@ void epd_app_input_unlisten(lv_obj_t *owner)
     if (context != EPD_MEMORY_OWNER_SYSTEM && !app_lv_caller_owns_obj(context, owner)) return;
     input_scope_t *scope = scope_for_owner(owner);
     if (!scope) return;
-    if (press_scope == scope) press_scope = NULL;
+    if (press_scope == scope) { press_scope = NULL; press_valid = false; }
     scope->callback = NULL;
     scope->callback_data = NULL;
     epd_memory_owner_release_trusted(scope->callback_owner);
@@ -501,6 +501,15 @@ static uint32_t remaining_ms(rt_tick_t started, int duration)
                       RT_TICK_PER_SECOND);
 }
 
+static void clear_press_state(void)
+{
+    held = false;
+    press_scope = NULL;
+    press_valid = false;
+    press_app_owned = false;
+    press_scope_identity = 0u;
+}
+
 static void wake_release_process(void)
 {
     bool wake_long = false;
@@ -533,8 +542,7 @@ static void wake_release_process(void)
     if (processed_epoch != input_epoch)
     {
         processed_epoch = input_epoch;
-        held = false;
-        press_scope = NULL;
+        clear_press_state();
     }
     rt_hw_interrupt_enable(level);
     if (wake_long) ui_shell_power_menu();
@@ -589,7 +597,7 @@ static void dispatch_long(void)
             epd_refresh_request_interaction();
         }
     }
-    else dispatch_application(EPD_APP_KEY_LONG_PRESSED);
+    else if (press_app_owned) dispatch_application(EPD_APP_KEY_LONG_PRESSED);
 }
 
 rt_err_t epd_input_init(void)
@@ -658,8 +666,7 @@ void epd_input_clear(void)
     discard_queue();
     processed_epoch = input_epoch;
     rt_hw_interrupt_enable(level);
-    held = false;
-    press_scope = NULL;
+    clear_press_state();
     publish_scope();
 }
 
@@ -668,9 +675,13 @@ static void process_keys(bool power_only)
     wake_release_process();
     publish_scope();
     if (power_only && held && held_key != BUTTONS_KEY1)
+        clear_press_state();
+    if (held && held_key != BUTTONS_KEY1)
     {
-        held = false;
-        press_scope = NULL;
+        input_scope_t *cur = active_scope();
+        unsigned cur_id = cur ? cur->identity : 0u;
+        if (cur_id != press_scope_identity || (press_scope_identity != 0u && press_scope != cur))
+            press_valid = false;
     }
     for (unsigned i = 0; i < KEY_QUEUE_CAPACITY; ++i)
     {
@@ -697,29 +708,51 @@ static void process_keys(bool power_only)
             pressed_at = event.tick;
             long_sent = false;
             press_locked = ui_shell_locked();
-            press_scope = event.key == BUTTONS_KEY1 ? NULL : active_scope();
-            if (press_scope && press_scope->identity != event.scope_identity) press_scope = NULL;
             if (event.key == BUTTONS_KEY1)
             {
+                press_scope = NULL;
+                press_scope_identity = 0u;
+                press_valid = false;
+                press_app_owned = false;
                 if (press_locked) frontlight_wake();
             }
-            else dispatch_application(EPD_APP_KEY_PRESSED);
+            else
+            {
+                input_scope_t *scope = active_scope();
+                unsigned cur_id = scope ? scope->identity : 0u;
+                press_valid = (cur_id == event.scope_identity);
+                press_scope_identity = cur_id;
+                press_scope = press_valid ? scope : NULL;
+                press_app_owned = press_valid && press_scope && (press_scope->callback != NULL);
+                if (press_app_owned) dispatch_application(EPD_APP_KEY_PRESSED);
+            }
         }
         else if (held && held_key == event.key)
         {
             if (!long_sent && (rt_tick_t)(event.tick - pressed_at) >=
                 (rt_tick_t)rt_tick_from_millisecond(active_hold_ms())) dispatch_long();
-            dispatch_application(EPD_APP_KEY_RELEASED);
+            if (press_app_owned) dispatch_application(EPD_APP_KEY_RELEASED);
             if (!long_sent)
             {
                 if (held_key == BUTTONS_KEY1)
                 {
                     if (!power_only && !press_locked && !ui_shell_locked()) ui_shell_lock();
                 }
-                else dispatch_application(EPD_APP_KEY_CLICKED);
+                else if (press_app_owned) dispatch_application(EPD_APP_KEY_CLICKED);
+                else if (!power_only && press_valid)
+                {
+                    input_scope_t *cur = active_scope();
+                    unsigned cur_id = cur ? cur->identity : 0u;
+                    if (cur_id == press_scope_identity &&
+                        (press_scope_identity == 0u || press_scope == cur))
+                    {
+                        ui_shell_side_key((epd_app_key_t)held_key);
+                        gui_app_exec_now();
+                        publish_scope();
+                    }
+                }
             }
-            held = false;
-            press_scope = NULL;
+            clear_press_state();
         }
     }
     wake_release_process();
@@ -760,7 +793,7 @@ uint32_t epd_input_next_delay(uint32_t default_ms)
         if (!delay && !buttons_pressed()) delay = 20;
         if (delay < default_ms) default_ms = delay;
     }
-    return default_ms;
+    return ui_shell_next_delay(default_ms);
 }
 
 RTM_EXPORT(epd_input_focusable);
@@ -806,3 +839,30 @@ unsigned epd_input_scope_id(void)
     input_scope_t *scope = active_scope();
     return scope ? scope->identity : 0;
 }
+
+#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
+#include "epd_input_test.h"
+#if EPD_INPUT_TEST_ENABLED
+#include <finsh.h>
+static int ui_key(int argc, char **argv)
+{
+    if (argc < 2 || argv[1][0] < '1' || argv[1][0] > '3' || argv[1][1])
+    { rt_kprintf("ui_key <1|2|3> [ms]\n"); return -RT_EINVAL; }
+    unsigned ms = 40u;
+    if (argc >= 3)
+    {
+        ms = 0u;
+        for (const char *p = argv[2]; *p >= '0' && *p <= '9'; ++p)
+            ms = ms * 10u + (unsigned)(*p - '0');
+        if (ms < 10u) ms = 10u;
+        if (ms > 5000u) ms = 5000u;
+    }
+    buttons_key_t key = (buttons_key_t)(argv[1][0] - '0');
+    physical_post(key, true);
+    rt_thread_mdelay(ms);
+    physical_post(key, false);
+    return RT_EOK;
+}
+MSH_CMD_EXPORT(ui_key, Inject a physical key press through epd_input);
+#endif
+#endif

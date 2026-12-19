@@ -6,6 +6,9 @@
 #include "system_time.h"
 #include "system_reset.h"
 #include "platform/epd_system_internal.h"
+#ifndef EPD_CALENDAR_HOST
+#include "platform/epd_locale.h"
+#endif
 #include <rtdevice.h>
 #include <drivers/alarm.h>
 #include <drivers/pm.h>
@@ -176,7 +179,15 @@ static void process(void)
             }
             if(epd_calendar_next(&rule,e->after-zone+lead,&t,NULL)&&(!nearest||t-lead<nearest))nearest=t-lead;
         }
-        if(missed>1)snprintf(a->header.notice.text,sizeof(a->header.notice.text),"%u 项日程已到期",missed);
+        if(missed>1) {
+#ifndef EPD_CALENDAR_HOST
+            bool en = strncmp(epd_locale_get(), "en", 2) == 0;
+#else
+            bool en = false;
+#endif
+            snprintf(a->header.notice.text, sizeof(a->header.notice.text),
+                     en ? "%u reminders due" : "%u 项日程已到期", missed);
+        }
         if(dirty&&!persist_progress(a)) {
             a->header=previous;memcpy(a->entries,backup,a->header.count*sizeof(entry_t));
             rt_kprintf("reminder: save failed %s\n",a->app);

@@ -323,7 +323,7 @@ static void configure_map(keyboard_t *kb)
         KEY(kb->page == KEYS_LETTERS ? (cn ? "符" : "Sym") : "ABC", 5, true);
         KEY("123", 5, true); KEY(cn ? "，" : ",", 4, false);
         KEY(cn ? "空格" : "space", 11, false); KEY(cn ? "。" : ".", 4, false);
-        KEY(language ? "中/EN" : "EN", 5, true);
+        KEY(language ? (cn ? "中/EN" : "EN/中") : "EN", 5, true);
         if (!language) kb->key_ctrl[id - 1] |= LV_BUTTONMATRIX_CTRL_DISABLED;
         KEY(LV_SYMBOL_NEW_LINE, 6, true);
     }
@@ -396,7 +396,7 @@ static void keys_event(lv_event_t *event)
     }
     if (!kb->target) return;
     if (lv_buttonmatrix_has_button_ctrl(kb->keys, index, LV_BUTTONMATRIX_CTRL_DISABLED)) return;
-    if (!strcmp(text, "中/EN")) { switch_language(kb); return; }
+    if (!strcmp(text, "中/EN") || !strcmp(text, "EN/中")) { switch_language(kb); return; }
     if (!strcmp(text, "符") || !strcmp(text, "Sym")) { kb->page = KEYS_SYMBOLS; render(kb); return; }
     if (!strcmp(text, "123")) { kb->page = KEYS_NUMBERS; render(kb); return; }
     if (!strcmp(text, "ABC")) { kb->page = KEYS_LETTERS; render(kb); return; }
@@ -802,7 +802,8 @@ static void render(keyboard_t *kb)
     enable(kb->cursor_left, kb->target != NULL); enable(kb->cursor_right, kb->target != NULL);
     set_label(kb->language, kb->page == KEYS_NUMBERS || kb->config.mode == EPD_KEYBOARD_NUMBER ?
               epd_get_str(keyboard_numbers) : use_pinyin ? epd_get_str(keyboard_chinese) :
-              kb->shift_state == SHIFT_LOCK ? "CAPS" : kb->shift_state == SHIFT_ONCE ? "ABC" : "English");
+              kb->shift_state == SHIFT_LOCK ? epd_get_str(keyboard_caps) :
+              kb->shift_state == SHIFT_ONCE ? epd_get_str(keyboard_abc) : epd_get_str(keyboard_english));
     font_if_changed(kb->language, small, 0);
     lv_obj_set_pos(kb->language, epd_ui_px(24), headroom + (bar - lv_font_get_line_height(small)) / 2);
     lv_obj_set_size(kb->language, LV_MAX(1, x - epd_ui_px(28)), lv_font_get_line_height(small));
@@ -1007,7 +1008,9 @@ void epd_keyboard_set_mode(lv_obj_t *root, const epd_keyboard_config_t *config)
 {
     keyboard_t *kb = instance(root);
     if (!kb) return;
-    kb->config = config ? *config : (epd_keyboard_config_t){EPD_KEYBOARD_TEXT, true, true};
+    kb->config = config ? *config : (epd_keyboard_config_t){
+        EPD_KEYBOARD_TEXT, strcmp(epd_locale_get(), "en_us") != 0, true
+    };
     epd_pinyin_reset(&kb->pinyin); kb->offset = 0;
     kb->page = kb->config.mode == EPD_KEYBOARD_NUMBER ? KEYS_NUMBERS : KEYS_LETTERS;
     kb->shift_state = SHIFT_OFF;

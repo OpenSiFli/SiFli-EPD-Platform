@@ -24,6 +24,8 @@
 #include "ui_shell.h"
 #include "storage_file.h"
 #include "system_time.h"
+#include "system_reset_guard.h"
+#include "oobe_store.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "src/misc/cache/instance/lv_image_header_cache.h"
 #include <stdio.h>
@@ -656,7 +658,14 @@ static void home_collect_widget_options(home_state_t *home)
                 memset(o, 0, sizeof(*o));
                 snprintf(o->app_id, sizeof(o->app_id), "%s", e->id);
                 snprintf(o->widget_id, sizeof(o->widget_id), "%s", e->widgets[w].id);
-                snprintf(o->title, sizeof(o->title), "%s", e->widgets[w].title[0] ? e->widgets[w].title : e->name);
+                const char *title = e->widgets[w].title;
+                if (!title[0])
+                {
+                    for (unsigned j = 0; j < sizeof(official) / sizeof(official[0]); ++j)
+                        if (!strcmp(e->id, official[j].app_id) && !strcmp(e->widgets[w].id, official[j].widget_id))
+                        { title = LV_EXT_STR_GET(official[j].title_id); break; }
+                }
+                snprintf(o->title, sizeof(o->title), "%s", title[0] ? title : e->name);
                 o->tpl = e->widgets[w].tpl;
                 o->size_mask = e->widgets[w].size_mask ? e->widgets[w].size_mask : EPD_WIDGET_SIZE_2X1;
             }
@@ -771,6 +780,29 @@ static void home_update_clock_widget(home_state_t *home)
         system_time_format(system_time_get_utc(), locale, false, tbuf, sizeof(tbuf));
         clock_str = tbuf;
     }
+    lv_obj_t *card = lv_obj_get_parent(home->clock_time_lbl);
+    if (card)
+    {
+        int32_t card_w = lv_obj_get_width(card);
+        int32_t lbl_w = lv_obj_get_width(home->clock_time_lbl);
+        bool has_ampm = strchr(clock_str, ' ') != NULL;
+        const lv_font_t *tf = (card_w > epd_ui_px(340) || (!has_ampm && card_w >= epd_ui_px(300)))
+                              ? epd_app_font_role(EPD_FONT_HEADLINE)
+                              : epd_app_font_role(EPD_FONT_TITLE);
+        lv_point_t sz;
+        lv_text_get_size(&sz, clock_str, tf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (lbl_w > 0 && sz.x > lbl_w)
+        {
+            tf = epd_app_font_role(EPD_FONT_SUBTITLE);
+            lv_text_get_size(&sz, clock_str, tf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            if (sz.x > lbl_w) tf = epd_app_font_role(EPD_FONT_BODY);
+        }
+        if (lv_obj_get_style_text_font(home->clock_time_lbl, 0) != tf)
+        {
+            lv_obj_set_style_text_font(home->clock_time_lbl, tf, 0);
+            lv_obj_set_height(home->clock_time_lbl, tf->line_height);
+        }
+    }
     text_update(home->clock_time_lbl, clock_str);
 
     struct tm cal;
@@ -799,7 +831,6 @@ static void home_update_clock_widget(home_state_t *home)
     {
         home->clock_bat_lbl = NULL;
     }
-    lv_obj_t *card = lv_obj_get_parent(home->clock_time_lbl);
     if (card) lv_obj_update_layout(card);
     home->clock_dirty = false;
 }
@@ -2425,7 +2456,7 @@ static void home_open_item_menu(home_state_t *home, int item_idx, int dock_idx)
         if (e->has_settings)
             rows[rcount++] = (act_row_t){epd_get_str(platform_home_settings), HOME_ACT_SETTINGS, false, false};
         rows[rcount++] = (act_row_t){epd_get_str(home_edit), HOME_ACT_EDIT_ENTER, false, false};
-        if (!home_builtin(e->id))
+        if (!home_builtin(e->id) && !app_catalog_is_system_app(e->id))
             rows[rcount++] = (act_row_t){epd_get_str(platform_home_uninstall), HOME_ACT_UNINSTALL, false, app_installer_busy()};
     }
     else if (item_idx >= 0 && item_idx < (int)home->layout.item_count)
@@ -2447,7 +2478,7 @@ static void home_open_item_menu(home_state_t *home, int item_idx, int dock_idx)
             if (e->has_settings)
                 rows[rcount++] = (act_row_t){epd_get_str(platform_home_settings), HOME_ACT_SETTINGS, false, false};
             rows[rcount++] = (act_row_t){epd_get_str(home_edit), HOME_ACT_EDIT_ENTER, false, false};
-            if (!home_builtin(e->id))
+            if (!home_builtin(e->id) && !app_catalog_is_system_app(e->id))
                 rows[rcount++] = (act_row_t){epd_get_str(platform_home_uninstall), HOME_ACT_UNINSTALL, false, app_installer_busy()};
         }
         else if (it->kind == UI_HOME_ITEM_FOLDER)
@@ -2849,7 +2880,11 @@ static void home_open_rename_sheet(home_state_t *home, uint16_t folder_id)
     lv_obj_set_style_anim_duration(ta, 0, LV_PART_CURSOR);
     home->rename_input = ta;
 
-    epd_keyboard_config_t cfg = {.mode = EPD_KEYBOARD_TEXT, .chinese = true, .voice = true};
+    epd_keyboard_config_t cfg = {
+        .mode = EPD_KEYBOARD_TEXT,
+        .chinese = strcmp(epd_locale_get(), "en_us") != 0,
+        .voice = true
+    };
     lv_obj_t *kb = epd_keyboard_create(sheet, ta, &cfg);
     if (kb)
     {
@@ -3155,7 +3190,7 @@ static void home_update_media_widget(home_state_t *home)
 static void home_refresh(bool restore)
 {
     home_state_t *home = home_state();
-    if (!home || storage_changing()) return;
+    if (!home || storage_changing() || oobe_blocks_apps() || system_reset_blocks_apps()) return;
     bool changed = home_sources_changed(home);
     uint32_t wrev = epd_widget_revision();
 
@@ -3218,7 +3253,8 @@ void home_stop(void)
 void home_process(void)
 {
     home_state_t *home = home_state();
-    if (!home || !current->foreground || storage_changing()) return;
+    if (!home || !current->foreground || storage_changing() ||
+        oobe_blocks_apps() || system_reset_blocks_apps()) return;
     if (home->deferred_act && pending_page == NAV_IDLE &&
         (epd_refresh_submission() != home->deferred_sub || lv_tick_elaps(home->deferred_tick) >= 120u))
     {
@@ -3263,6 +3299,13 @@ void home_process(void)
     }
     if (current->popup && home->menu_serial && home->selected_revision != app_catalog_revision())
         popup_close();
+    if (current->popup && !current->popup_text &&
+        (home->locale_revision != epd_locale_revision() ||
+         home->scale_revision != epd_ui_scale_revision()))
+    {
+        popup_close();
+        home->rename_input = home->rename_kb = NULL;
+    }
 
     if (!current->popup && home->layout_external_rev != home_layout_external_rev)
     {
@@ -3717,7 +3760,8 @@ bool home_action(int target)
     }
     if (target == HOME_ACT_UNINSTALL)
     {
-        if (!home_selection_valid(home) || home_builtin(home->selected_app.id) || app_installer_busy()) return true;
+        if (!home_selection_valid(home) || home_builtin(home->selected_app.id) ||
+            app_catalog_is_system_app(home->selected_app.id) || app_installer_busy()) return true;
         popup_close();
         popup_confirm_i18n(LV_EXT_STR_ID(platform_remove_app), home->selected_app.name, HOME_ACT_REMOVE_CONFIRM);
         lv_obj_add_event_cb(current->popup, home_popup_outside, LV_EVENT_CLICKED, NULL);
@@ -3725,7 +3769,8 @@ bool home_action(int target)
     }
     if (target == HOME_ACT_REMOVE_CONFIRM)
     {
-        if (!home_selection_valid(home) || home_builtin(home->selected_app.id)) return true;
+        if (!home_selection_valid(home) || home_builtin(home->selected_app.id) ||
+            app_catalog_is_system_app(home->selected_app.id)) return true;
         popup_close();
         if (!app_installer_start_uninstall(home->selected_app.id, home->selected_app.volume, &home->ticket))
             popup_open_i18n(LV_EXT_STR_ID(platform_operation_failed), NULL);
@@ -3776,6 +3821,8 @@ void home_create(lv_obj_t *screen)
 
     home->dock_bar = home_create_box(screen, epd_ui_px(16), epd_ui_px(1076), WIDTH - epd_ui_px(32), epd_ui_px(112));
     lv_obj_remove_flag(home->dock_bar, LV_OBJ_FLAG_CLICKABLE);
+    if (oobe_blocks_apps() || system_reset_blocks_apps())
+        lv_obj_add_flag(home->dock_bar, LV_OBJ_FLAG_HIDDEN);
 
     home->edit_bar = home_create_box(screen, epd_ui_px(16), epd_ui_px(1076), WIDTH - epd_ui_px(32), epd_ui_px(112));
     lv_obj_remove_flag(home->edit_bar, LV_OBJ_FLAG_CLICKABLE);

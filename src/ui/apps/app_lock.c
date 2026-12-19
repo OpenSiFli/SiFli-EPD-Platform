@@ -249,11 +249,12 @@ static int32_t lock_clock_width(const lv_font_t *font, bool hour24, bool chinese
     char text[32];
     for (unsigned period = 0; period < (hour24 ? 1u : 2u); ++period)
     {
-        const char *prefix = hour24 ? "" : chinese ? (period ? "下午 " : "上午 ") :
-                                                                  (period ? "PM " : "AM ");
+        const char *mark = hour24 ? "" : chinese ? (period ? "下午 " : "上午 ") :
+                                                   (period ? " PM" : " AM");
         for (unsigned hour = hour24 ? 0u : 1u; hour < (hour24 ? 24u : 13u); ++hour)
         {
-            snprintf(text, sizeof(text), "%s%02u:", prefix, hour);
+            if (hour24 || chinese) snprintf(text, sizeof(text), "%s%02u:", mark, hour);
+            else snprintf(text, sizeof(text), "%02u:%s", hour, mark);
             lv_text_get_size(&extent, text, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
             hour_width = LV_MAX(hour_width, extent.x);
         }

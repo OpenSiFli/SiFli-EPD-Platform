@@ -1,0 +1,15 @@
+{
+  "locales": ["zh_cn", "en_us"],
+  "strings": {
+    "guide_toc": {"zh_cn": "目录", "en_us": "Chapters"},
+    "guide_online_scan": {"zh_cn": "扫码查看在线用户手册", "en_us": "Scan for online user guide"},
+    "guide_ch_1": {"zh_cn": "机身按键", "en_us": "Hardware Keys"},
+    "guide_ch_2": {"zh_cn": "控制中心与导航", "en_us": "Control Center & Navigation"},
+    "guide_ch_3": {"zh_cn": "桌面与小组件", "en_us": "Home, Folders & Widgets"},
+    "guide_ch_4": {"zh_cn": "Wi-Fi 与手机网页管理", "en_us": "Wi-Fi & Web Portal"},
+    "guide_ch_5": {"zh_cn": "电子书阅读与笔记", "en_us": "Books & Notes"},
+    "guide_ch_6": {"zh_cn": "AI 对话与语音输入", "en_us": "AI Chat & Voice Input"},
+    "guide_ch_7": {"zh_cn": "传书、TF 卡与显示", "en_us": "Files, TF Card & Display"},
+    "guide_ch_8": {"zh_cn": "应用商店与系统维护", "en_us": "App Store & System"}
+  }
+}

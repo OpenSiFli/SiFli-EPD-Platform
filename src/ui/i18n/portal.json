@@ -1,7 +1,7 @@
 {
   "locales": ["zh_cn", "en_us"],
   "strings": {
-    "platform_app_portal": {"zh_cn": "无线传输", "en_us": "Wireless transfer"},
+    "platform_app_portal": {"zh_cn": "无线传输", "en_us": "Web Portal"},
     "portal_start": {"zh_cn": "开启热点", "en_us": "Start hotspot"},
     "portal_stop": {"zh_cn": "关闭热点", "en_us": "Stop hotspot"},
     "portal_starting": {"zh_cn": "正在启动网页服务", "en_us": "Starting web service"},

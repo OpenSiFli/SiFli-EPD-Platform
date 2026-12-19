@@ -40,7 +40,9 @@ static const ui_setting_t settings[UI_SETTING_COUNT] = {
     [UI_SETTING_UI_SCALE] = SETTING_CHOICE(5),
     [UI_SETTING_SYSTEM_SLEEP] = SETTING_CHOICE(6),
     [UI_SETTING_NAVIGATION] = SETTING_CHOICE(2),
-    [UI_SETTING_READER_APPEARANCE] = SETTING_CHOICE(UI_READER_APPEARANCE_COUNT)
+    [UI_SETTING_READER_APPEARANCE] = SETTING_CHOICE(UI_READER_APPEARANCE_COUNT),
+    [UI_SETTING_SIDE_KEY_UP] = SETTING_CHOICE(UI_SIDE_KEY_ACTION_COUNT),
+    [UI_SETTING_SIDE_KEY_DOWN] = SETTING_CHOICE(UI_SIDE_KEY_ACTION_COUNT)
 };
 
 #define SETTINGS_DEFAULTS { \
@@ -56,8 +58,18 @@ static const ui_setting_t settings[UI_SETTING_COUNT] = {
     [UI_SETTING_UI_SCALE] = 2, \
     [UI_SETTING_SYSTEM_SLEEP] = 0, \
     [UI_SETTING_NAVIGATION] = 1, \
-    [UI_SETTING_READER_APPEARANCE] = UI_READER_GUIDE_DOTTED \
+    [UI_SETTING_READER_APPEARANCE] = UI_READER_GUIDE_DOTTED, \
+    [UI_SETTING_SIDE_KEY_UP] = UI_SIDE_KEY_VOLUME_UP, \
+    [UI_SETTING_SIDE_KEY_DOWN] = UI_SIDE_KEY_VOLUME_DOWN \
 }
+
+static const uint8_t side_key_presets[UI_SIDE_KEYS_COUNT][2] = {
+    [UI_SIDE_KEYS_VOLUME]       = {UI_SIDE_KEY_VOLUME_UP,     UI_SIDE_KEY_VOLUME_DOWN},
+    [UI_SIDE_KEYS_FRONTLIGHT]   = {UI_SIDE_KEY_FRONTLIGHT_UP, UI_SIDE_KEY_FRONTLIGHT_DOWN},
+    [UI_SIDE_KEYS_MEDIA]        = {UI_SIDE_KEY_MEDIA_PREV,    UI_SIDE_KEY_MEDIA_NEXT},
+    [UI_SIDE_KEYS_BACK_REFRESH] = {UI_SIDE_KEY_BACK,          UI_SIDE_KEY_FULL_REFRESH},
+    [UI_SIDE_KEYS_OFF]          = {UI_SIDE_KEY_OFF,           UI_SIDE_KEY_OFF}
+};
 
 static const uint8_t defaults[UI_SETTING_COUNT] = SETTINGS_DEFAULTS;
 /* Accessed only by the application/UI thread. */
@@ -92,6 +104,8 @@ const char *ui_settings_label(ui_setting_id_t id)
     case UI_SETTING_UI_SCALE: return epd_get_str(settings_config_scale);
     case UI_SETTING_SYSTEM_SLEEP: return epd_get_str(settings_config_system_sleep);
     case UI_SETTING_NAVIGATION: return epd_get_str(settings_config_navigation);
+    case UI_SETTING_SIDE_KEY_UP: return epd_get_str(settings_config_side_key_up);
+    case UI_SETTING_SIDE_KEY_DOWN: return epd_get_str(settings_config_side_key_down);
     default: return "";
     }
 }
@@ -115,6 +129,20 @@ const char *ui_settings_option(ui_setting_id_t id, unsigned index)
     {
     case UI_SETTING_NAVIGATION:
         return index ? epd_get_str(settings_config_navigation_gestures) : epd_get_str(settings_config_navigation_buttons);
+    case UI_SETTING_SIDE_KEY_UP:
+    case UI_SETTING_SIDE_KEY_DOWN:
+        switch (index)
+        {
+        case UI_SIDE_KEY_VOLUME_UP: return epd_get_str(settings_config_side_key_vol_up);
+        case UI_SIDE_KEY_VOLUME_DOWN: return epd_get_str(settings_config_side_key_vol_down);
+        case UI_SIDE_KEY_FRONTLIGHT_UP: return epd_get_str(settings_config_side_key_fl_up);
+        case UI_SIDE_KEY_FRONTLIGHT_DOWN: return epd_get_str(settings_config_side_key_fl_down);
+        case UI_SIDE_KEY_MEDIA_PREV: return epd_get_str(settings_config_side_key_prev);
+        case UI_SIDE_KEY_MEDIA_NEXT: return epd_get_str(settings_config_side_key_next);
+        case UI_SIDE_KEY_BACK: return epd_get_str(settings_config_side_key_back);
+        case UI_SIDE_KEY_FULL_REFRESH: return epd_get_str(settings_config_side_key_refresh);
+        default: return epd_get_str(settings_config_off);
+        }
     case UI_SETTING_TIMEOUT:
         if (!timeout_minutes[index]) return epd_get_str(settings_config_never);
         EPD_FMT_platform_minutes(value, sizeof(value), timeout_minutes[index]);
@@ -235,6 +263,54 @@ bool ui_settings_set(ui_setting_id_t id, unsigned next)
         return false;
     }
     if (id == UI_SETTING_UI_SCALE) ui_scale_apply(next);
+    return true;
+}
+
+void ui_settings_side_keys_preset_actions(ui_side_keys_mode_t preset,
+                                          ui_side_key_action_t *up,
+                                          ui_side_key_action_t *down)
+{
+    unsigned idx = (unsigned)preset < UI_SIDE_KEYS_COUNT ? (unsigned)preset : UI_SIDE_KEYS_OFF;
+    if (up) *up = (ui_side_key_action_t)side_key_presets[idx][0];
+    if (down) *down = (ui_side_key_action_t)side_key_presets[idx][1];
+}
+
+int ui_settings_side_keys_preset(void)
+{
+    uint8_t up = selected[UI_SETTING_SIDE_KEY_UP];
+    uint8_t down = selected[UI_SETTING_SIDE_KEY_DOWN];
+    for (unsigned i = 0; i < UI_SIDE_KEYS_COUNT; ++i)
+        if (side_key_presets[i][0] == up && side_key_presets[i][1] == down) return (int)i;
+    return -1;
+}
+
+const char *ui_settings_side_keys_preset_label(ui_side_keys_mode_t preset)
+{
+    switch (preset)
+    {
+    case UI_SIDE_KEYS_VOLUME: return epd_get_str(settings_config_side_keys_volume);
+    case UI_SIDE_KEYS_FRONTLIGHT: return epd_get_str(settings_config_side_keys_frontlight);
+    case UI_SIDE_KEYS_MEDIA: return epd_get_str(settings_config_side_keys_media);
+    case UI_SIDE_KEYS_BACK_REFRESH: return epd_get_str(settings_config_side_keys_back_refresh);
+    default: return epd_get_str(settings_config_off);
+    }
+}
+
+bool ui_settings_set_side_keys_preset(ui_side_keys_mode_t preset)
+{
+    if ((unsigned)preset >= UI_SIDE_KEYS_COUNT) return false;
+    if (system_reset_blocks_apps() || storage_changing() || board_power_pending()) return false;
+    uint8_t candidate[UI_SETTING_COUNT], previous[UI_SETTING_COUNT];
+    memcpy(candidate, selected, sizeof(candidate));
+    memcpy(previous, selected, sizeof(previous));
+    candidate[UI_SETTING_SIDE_KEY_UP] = side_key_presets[preset][0];
+    candidate[UI_SETTING_SIDE_KEY_DOWN] = side_key_presets[preset][1];
+    memcpy(selected, candidate, sizeof(selected));
+    if (!ui_settings_store_save(candidate))
+    {
+        memcpy(selected, previous, sizeof(selected));
+        return false;
+    }
     return true;
 }
 

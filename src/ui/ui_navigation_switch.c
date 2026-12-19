@@ -14,6 +14,7 @@
 #include "storage_internal.h"
 #include "ui_shell.h"
 #include "system_reset.h"
+#include "oobe_store.h"
 #include "sleep_guard.h"
 #include <mem_section.h>
 #include <rthw.h>
@@ -268,7 +269,8 @@ static rt_err_t navigation_request(intent_t intent, bool failed_start)
     if (!*id || strlen(id) >= GUI_APP_ID_MAX_LEN) return -RT_EINVAL;
     if (ui_shell_locked() || board_power_pending() || epd_power_sleeping() ||
         storage_changing() || storage_release_requested() ||
-        (system_reset_blocks_apps() && strcmp(id, "settings"))) return -RT_EBUSY;
+        (system_reset_blocks_apps() && strcmp(id, "settings")) ||
+        oobe_blocks_apps()) return -RT_EBUSY;
     gui_runing_app_t *active = gui_app_get_actived();
     if (!failed_start && !startup_retirement_find(id) && active &&
         active->param.content_len == input->content_len &&
@@ -409,7 +411,8 @@ void ui_navigation_process(void)
     if (!nav.pending) return;
     if (ui_shell_locked() || board_power_pending() || epd_power_sleeping() ||
         storage_changing() || storage_release_requested() ||
-        (system_reset_blocks_apps() && strcmp(nav.target.content, "settings")))
+        (system_reset_blocks_apps() && strcmp(nav.target.content, "settings")) ||
+        oobe_blocks_apps())
     { ui_navigation_cancel(); return; }
     bool retirement_conflict = startup_retirement_conflicts(nav.target.content);
     if ((retirement_conflict || nav.count || !nav.memory_checked || nav.load_retry) &&
@@ -600,6 +603,8 @@ static int nav_app(int argc, char **argv)
 {
     if (argc != 2 || !*argv[1] || strlen(argv[1]) >= GUI_APP_ID_MAX_LEN)
     { rt_kprintf("nav_app <app-id|cancel>\n"); return -RT_EINVAL; }
+    if (oobe_blocks_apps() && strcmp(argv[1], "cancel"))
+    { rt_kprintf("nav_app blocked during OOBE\n"); return -RT_EBUSY; }
     rt_base_t level = rt_hw_interrupt_disable();
     strcpy(diagnostic.app, argv[1]);
     diagnostic.ready = true;

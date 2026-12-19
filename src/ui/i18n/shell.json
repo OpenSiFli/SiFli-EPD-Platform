@@ -14,6 +14,9 @@
     "shell_slide_unlock": {"zh_cn": "滑动解锁", "en_us": "Slide to unlock"},
     "shell_touch_unlocked": {"zh_cn": "已解除防误触，触控已恢复", "en_us": "Touch guard disabled"},
     "shell_low_battery_title": {"zh_cn": "电量过低，请充电", "en_us": "Low battery, please charge"},
-    "shell_low_battery_hint": {"zh_cn": "已关机，请连接充电器充电", "en_us": "Powered off. Connect a charger to turn on"}
+    "shell_low_battery_hint": {"zh_cn": "已关机，请连接充电器充电", "en_us": "Powered off. Connect a charger to turn on"},
+    "shell_hud_muted": {"zh_cn": "静音", "en_us": "Muted"},
+    "shell_hud_prev_track": {"zh_cn": "上一曲", "en_us": "Previous"},
+    "shell_hud_next_track": {"zh_cn": "下一曲", "en_us": "Next"}
   }
 }

@@ -54,8 +54,34 @@ typedef enum
     UI_SETTING_SYSTEM_SLEEP,
     UI_SETTING_NAVIGATION,
     UI_SETTING_READER_APPEARANCE,
+    UI_SETTING_SIDE_KEY_UP,
+    UI_SETTING_SIDE_KEY_DOWN,
     UI_SETTING_COUNT
 } ui_setting_id_t;
+
+typedef enum
+{
+    UI_SIDE_KEYS_VOLUME = 0,
+    UI_SIDE_KEYS_FRONTLIGHT = 1,
+    UI_SIDE_KEYS_MEDIA = 2,
+    UI_SIDE_KEYS_BACK_REFRESH = 3,
+    UI_SIDE_KEYS_OFF = 4,
+    UI_SIDE_KEYS_COUNT = 5
+} ui_side_keys_mode_t;
+
+typedef enum
+{
+    UI_SIDE_KEY_VOLUME_UP = 0,
+    UI_SIDE_KEY_VOLUME_DOWN = 1,
+    UI_SIDE_KEY_FRONTLIGHT_UP = 2,
+    UI_SIDE_KEY_FRONTLIGHT_DOWN = 3,
+    UI_SIDE_KEY_MEDIA_PREV = 4,
+    UI_SIDE_KEY_MEDIA_NEXT = 5,
+    UI_SIDE_KEY_BACK = 6,
+    UI_SIDE_KEY_FULL_REFRESH = 7,
+    UI_SIDE_KEY_OFF = 8,
+    UI_SIDE_KEY_ACTION_COUNT = 9
+} ui_side_key_action_t;
 
 /* UI thread. Formatted text is borrowed until the next settings text query.
  * Copy it if the application needs to retain it. */
@@ -65,6 +91,12 @@ bool ui_settings_enabled(ui_setting_id_t id);
  * FONT is managed by the reading-font catalog and cannot be cycled here. */
 bool ui_settings_cycle(ui_setting_id_t id);
 bool ui_settings_set(ui_setting_id_t id, unsigned index);
+bool ui_settings_set_side_keys_preset(ui_side_keys_mode_t preset);
+int ui_settings_side_keys_preset(void);
+const char *ui_settings_side_keys_preset_label(ui_side_keys_mode_t preset);
+void ui_settings_side_keys_preset_actions(ui_side_keys_mode_t preset,
+                                          ui_side_key_action_t *up,
+                                          ui_side_key_action_t *down);
 /* FONT returns the actual stable ID, not an option index. Reading layout must
  * also compare epd_app_reading_font_revision() to detect content replacement. */
 unsigned ui_settings_index(ui_setting_id_t id);

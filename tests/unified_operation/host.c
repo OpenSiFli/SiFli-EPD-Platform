@@ -116,7 +116,8 @@ void sleep_guard_release(sleep_guard_owner_t *owner)
 { if(owner->held) {owner->held=false;CHECK(sleep_holds);--sleep_holds;} }
 bool system_reset_write_allowed(void) { return true; }
 void epd_power_notify(void) {CHECK(!irq_depth);++power_wakes;}
-unsigned ui_settings_default(ui_setting_id_t id) { (void)id;return 0; }
+unsigned ui_settings_default(ui_setting_id_t id)
+{ return id == UI_SETTING_SIDE_KEY_DOWN ? UI_SIDE_KEY_VOLUME_DOWN : 0; }
 #ifdef _WIN32
 int test_open(const char *path,int flags) {return _open(path,flags|_O_BINARY);}
 int test_read(int fd,void *data,size_t size) {CHECK(size<=UINT_MAX);return _read(fd,data,(unsigned)size);}
@@ -684,6 +685,10 @@ static void public_example(void)
     CHECK(operation_example_restore_position(state,11,7,&sum) && sum==42);
     CHECK(epd_cold_state_release(state));
 }
+static void put_le16(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
+static void put_le32(unsigned char *p, uint32_t v)
+{ for (unsigned i = 0; i < 4; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
+
 static void settings_save(void)
 {
     uint8_t values[UI_SETTING_COUNT]={0};
@@ -693,18 +698,91 @@ static void settings_save(void)
     settings_pump();CHECK(commits==1 && !sleep_holds && ui_settings_store_status(NULL)==UI_SETTINGS_SAVE_OK);
     uint8_t loaded[UI_SETTING_COUNT];CHECK(ui_settings_store_load(loaded) && loaded[UI_SETTING_TIMEOUT]==2);
     CHECK(ui_settings_store_save(values));settings_pump();CHECK(commits==1);
+
+    /* Tags 20 & 21 (UI_SETTING_SIDE_KEY_UP/DOWN) independent round-trip across all 9 actions + out-of-range rejection. */
+    for (unsigned act = 0; act < UI_SIDE_KEY_ACTION_COUNT; ++act) {
+        unsigned down = (act + 3u) % UI_SIDE_KEY_ACTION_COUNT;
+        values[UI_SETTING_SIDE_KEY_UP] = (uint8_t)act;
+        values[UI_SETTING_SIDE_KEY_DOWN] = (uint8_t)down;
+        CHECK(ui_settings_store_save(values));
+        settings_pump();
+        CHECK(ui_settings_store_status(NULL) == UI_SETTINGS_SAVE_OK);
+        memset(loaded, 99, sizeof(loaded));
+        CHECK(ui_settings_store_load(loaded) &&
+              loaded[UI_SETTING_SIDE_KEY_UP] == act &&
+              loaded[UI_SETTING_SIDE_KEY_DOWN] == down);
+    }
+    values[UI_SETTING_SIDE_KEY_UP] = UI_SIDE_KEY_ACTION_COUNT;
+    CHECK(!ui_settings_store_save(values));
+    values[UI_SETTING_SIDE_KEY_UP] = UI_SIDE_KEY_VOLUME_UP;
+    values[UI_SETTING_SIDE_KEY_DOWN] = UI_SIDE_KEY_ACTION_COUNT;
+    CHECK(!ui_settings_store_save(values));
+    values[UI_SETTING_SIDE_KEY_DOWN] = UI_SIDE_KEY_VOLUME_DOWN;
+
+    /* Legacy 64-byte (16-field, tags 1..18 without 19/20/21) v4 settings.bin upgrades losslessly to VOLUME_UP/DOWN. */
+    static const struct { unsigned tag, wire; } legacy16[16] = {
+        {1, 1}, {2, 10}, {3, 20}, {4, 1}, {5, 0}, {7, 1}, {8, 0}, {9, 40},
+        {10, 0}, {11, 120}, {12, 4}, {13, 0}, {14, 100}, {16, 15}, {17, 0}, {18, 2}
+    };
+    unsigned char raw[16 + 17 * 4];
+    for (unsigned i = 0; i < 16; ++i) {
+        put_le16(raw + 16 + i * 4, legacy16[i].tag);
+        put_le16(raw + 16 + i * 4 + 2, legacy16[i].wire);
+    }
+    put_le32(raw, 0x45505332u);
+    put_le32(raw + 4, 4u);
+    put_le32(raw + 8, 16u * 4u);
+    put_le32(raw + 12, storage_crc32(raw + 16, 16u * 4u));
+    FILE *f = fopen("system/settings.bin", "wb"); CHECK(f);
+    CHECK(fwrite(raw, 1, 16u + 16u * 4u, f) == 16u + 16u * 4u && fclose(f) == 0);
+    ++commits; /* invalidate store path revision cache */
+    memset(loaded, 99, sizeof(loaded));
+    CHECK(ui_settings_store_reload(loaded) == UI_SETTINGS_LOAD_OK);
+    CHECK(loaded[UI_SETTING_TIMEOUT] == 3 && loaded[UI_SETTING_NAVIGATION] == 0 &&
+          loaded[UI_SETTING_READER_APPEARANCE] == 2 &&
+          loaded[UI_SETTING_SIDE_KEY_UP] == UI_SIDE_KEY_VOLUME_UP &&
+          loaded[UI_SETTING_SIDE_KEY_DOWN] == UI_SIDE_KEY_VOLUME_DOWN);
+
+    /* Legacy 68-byte (17-field with tag 19 paired preset) migrates losslessly into tags 20/21. */
+    put_le16(raw + 16 + 16 * 4, 19u);
+    put_le16(raw + 16 + 16 * 4 + 2, UI_SIDE_KEYS_BACK_REFRESH);
+    put_le32(raw + 8, 17u * 4u);
+    put_le32(raw + 12, storage_crc32(raw + 16, 17u * 4u));
+    f = fopen("system/settings.bin", "wb"); CHECK(f);
+    CHECK(fwrite(raw, 1, 16u + 17u * 4u, f) == 16u + 17u * 4u && fclose(f) == 0);
+    ++commits;
+    memset(loaded, 99, sizeof(loaded));
+    CHECK(ui_settings_store_reload(loaded) == UI_SETTINGS_LOAD_OK);
+    CHECK(loaded[UI_SETTING_SIDE_KEY_UP] == UI_SIDE_KEY_BACK &&
+          loaded[UI_SETTING_SIDE_KEY_DOWN] == UI_SIDE_KEY_FULL_REFRESH);
+
+    /* Out-of-range legacy tag 19 value is rejected. */
+    put_le16(raw + 16 + 16 * 4 + 2, UI_SIDE_KEYS_COUNT);
+    put_le32(raw + 12, storage_crc32(raw + 16, 17u * 4u));
+    f = fopen("system/settings.bin", "wb"); CHECK(f);
+    CHECK(fwrite(raw, 1, 16u + 17u * 4u, f) == 16u + 17u * 4u && fclose(f) == 0);
+    ++commits;
+    CHECK(ui_settings_store_reload(loaded) == UI_SETTINGS_LOAD_INVALID);
+
+    /* Truncated 56-byte (14-field < REQUIRED_FIELDS) v4 payload is rejected. */
+    put_le32(raw + 8, 14u * 4u);
+    put_le32(raw + 12, storage_crc32(raw + 16, 14u * 4u));
+    f = fopen("system/settings.bin", "wb"); CHECK(f);
+    CHECK(fwrite(raw, 1, 16u + 14u * 4u, f) == 16u + 14u * 4u && fclose(f) == 0);
+    ++commits;
+    CHECK(ui_settings_store_reload(loaded) == UI_SETTINGS_LOAD_INVALID);
 }
 static void settings_failure(void)
 {
     uint8_t values[UI_SETTING_COUNT]={0};CHECK(ui_settings_store_start());
     values[UI_SETTING_TIMEOUT]=1;CHECK(ui_settings_store_save(values));settings_pump();
-    unsigned char original[76],after[76];FILE *file=fopen("system/settings.bin","rb");CHECK(file);
-    CHECK(fread(original,1,sizeof(original),file)==sizeof(original));CHECK(fclose(file)==0);fail_write=true;
+    unsigned char original[128],after[128];FILE *file=fopen("system/settings.bin","rb");CHECK(file);
+    size_t orig_len=fread(original,1,sizeof(original),file);CHECK(orig_len==88);CHECK(fclose(file)==0);fail_write=true;
     values[UI_SETTING_TIMEOUT]=2;CHECK(ui_settings_store_save(values));settings_pump();
     CHECK(ui_settings_store_status(NULL)==UI_SETTINGS_SAVE_FAILED && !sleep_holds);
     file=fopen("system/settings.bin","rb");CHECK(file);
-    CHECK(fread(after,1,sizeof(after),file)==sizeof(after));CHECK(fclose(file)==0);
-    CHECK(!memcmp(original,after,sizeof(original)));
+    size_t after_len=fread(after,1,sizeof(after),file);CHECK(after_len==orig_len);CHECK(fclose(file)==0);
+    CHECK(!memcmp(original,after,orig_len));
     uint8_t loaded[UI_SETTING_COUNT];memset(loaded,99,sizeof(loaded));
     CHECK(ui_settings_store_reload(loaded)==UI_SETTINGS_LOAD_IO_ERROR && loaded[0]==99);
     settings_pump();CHECK(commits==1);fail_write=false;CHECK(ui_settings_store_save(values));settings_pump();

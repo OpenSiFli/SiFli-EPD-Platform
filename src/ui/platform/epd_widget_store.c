@@ -4,6 +4,9 @@
 #include "storage_internal.h"
 #include "epd_memory.h"
 #include <rtthread.h>
+#ifdef RT_VERSION
+#include "platform/epd_locale.h"
+#endif
 #ifdef AUDIO_USING_MANAGER
 #include "platform/epd_pcm_output.h"
 #endif
@@ -14,8 +17,24 @@
 
 #define WIDGET_DIR STORAGE_FLASH_ROOT "/system/widgets"
 #define WIDGET_SNAP_MAGIC   0x54474457u /* "WDGT" */
-#define WIDGET_SNAP_VERSION 1u
+#define WIDGET_SNAP_VERSION 2u
 #define WIDGET_CANVAS_MAGIC 0x56434457u /* "WDCV" */
+
+typedef struct
+{
+    char locale[8];
+    epd_widget_snapshot_t snap;
+} widget_record_t;
+
+static const char *widget_locale(void)
+{
+#ifdef RT_VERSION
+    const char *loc = epd_locale_get();
+    return (loc && loc[0]) ? loc : "zh_cn";
+#else
+    return "zh_cn";
+#endif
+}
 
 typedef struct
 {
@@ -84,15 +103,19 @@ bool epd_widget_publish(const char *app_id, const char *widget_id,
         clean.items[i][EPD_WIDGET_ITEM_MAX - 1u] = '\0';
         clean.item_tags[i][EPD_WIDGET_TAG_MAX - 1u] = '\0';
     }
-    epd_widget_snapshot_t existing;
+    widget_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    snprintf(rec.locale, sizeof(rec.locale), "%s", widget_locale());
+    rec.snap = clean;
+    widget_record_t existing;
     memset(&existing, 0, sizeof(existing));
     if (storage_record_load(path, WIDGET_SNAP_MAGIC, WIDGET_SNAP_VERSION, &existing, sizeof(existing)) &&
-        memcmp(&existing, &clean, sizeof(clean)) == 0)
+        memcmp(&existing, &rec, sizeof(rec)) == 0)
         return true;
 #ifdef AUDIO_USING_MANAGER
     if (epd_audio_is_active()) return false;
 #endif
-    if (!storage_record_save(path, WIDGET_SNAP_MAGIC, WIDGET_SNAP_VERSION, &clean, sizeof(clean)))
+    if (!storage_record_save(path, WIDGET_SNAP_MAGIC, WIDGET_SNAP_VERSION, &rec, sizeof(rec)))
         return false;
     widget_bump_revision();
     return true;
@@ -213,7 +236,15 @@ bool epd_widget_read(const char *app_id, const char *widget_id,
     char path[160];
     if (!out || !widget_build_path(path, sizeof(path), app_id, widget_id, "wdat"))
         return false;
-    return storage_record_load(path, WIDGET_SNAP_MAGIC, WIDGET_SNAP_VERSION, out, sizeof(*out));
+    widget_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    if (!storage_record_load(path, WIDGET_SNAP_MAGIC, WIDGET_SNAP_VERSION, &rec, sizeof(rec)))
+        return false;
+    rec.locale[sizeof(rec.locale) - 1u] = '\0';
+    if (strcmp(rec.locale, widget_locale()) != 0)
+        return false;
+    *out = rec.snap;
+    return true;
 }
 RTM_EXPORT(epd_widget_read);
 
