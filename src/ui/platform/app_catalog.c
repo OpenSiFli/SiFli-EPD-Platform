@@ -14,6 +14,7 @@
 #include "epd_i18n.h"
 #include "ui_reader_font_cache.h"
 #include "storage.h"
+#include "oobe_store.h"
 #include "portal.h"
 #include "ai_settings.h"
 #include "speech/speech_internal.h"
@@ -115,6 +116,18 @@ static bool builtin_id(const char *id)
 bool app_catalog_is_builtin(const char *id)
 {
     return id && builtin_id(id);
+}
+
+bool app_catalog_is_system_app(const char *id)
+{
+    static const char *const k_system_apps[] = {
+        "ai_demo", "books", "calendr", "gallery",
+        "music", "notes", "store", "weather"
+    };
+    if (!id || !id[0]) return false;
+    for (unsigned i = 0; i < sizeof(k_system_apps) / sizeof(k_system_apps[0]); ++i)
+        if (!strcmp(id, k_system_apps[i])) return true;
+    return false;
 }
 
 static void remember_load_required(const char *root, const char *id, size_t peak,
@@ -297,7 +310,8 @@ void app_catalog_background_resume(void)
 
 void app_catalog_process(void)
 {
-    if (app_memory_pressure_background_blocked() || app_recovery_check_dynamic() != RT_EOK ||
+    if (oobe_blocks_apps() || app_memory_pressure_background_blocked() ||
+        app_recovery_check_dynamic() != RT_EOK ||
         storage_changing() || app_installer_busy() || app_service_stopping() ||
         background_revision == app_catalog_revision()) return;
     background_revision = app_catalog_revision();

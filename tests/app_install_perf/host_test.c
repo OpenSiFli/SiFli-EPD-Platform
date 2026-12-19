@@ -947,6 +947,8 @@ static void uninstall_save_barrier(void)
     assert(!needs_prepare && prepare_ok && !host_flush_calls && host_quiesce_calls == 1);
     worker(NULL);
     assert(result.state == APP_JOB_DONE && result.message == APP_JOB_MESSAGE_REMOVED);
+    assert(!app_installer_start_uninstall("books", STORAGE_FLASH, &ticket));
+    assert(!app_installer_start_uninstall("store", STORAGE_FLASH, &ticket));
     host_tick = 0;
     puts("PASS uninstall flushes active pages, preserves them on timeout, and retries a rejected exit");
 }

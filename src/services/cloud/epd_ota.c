@@ -12,6 +12,7 @@
 #include "battery.h"
 #include "system_time.h"
 #include "ui/platform/epd_system_internal.h"
+#include "ui/platform/epd_locale.h"
 #include "ui/platform/epd_power.h"
 #include "mem_section.h"
 #include <cJSON.h>
@@ -121,6 +122,11 @@ static bool hex_to_bytes(const char *hex, uint8_t *out, size_t out_len)
     return true;
 }
 
+static bool ota_is_en(void)
+{
+    return strncmp(epd_locale_get(), "en", 2) == 0;
+}
+
 static void publish_ota_notification(const char *ver_name, const char *text, bool ongoing)
 {
     epd_notification_t n;
@@ -128,7 +134,7 @@ static void publish_ota_notification(const char *ver_name, const char *text, boo
     copy_str(n.app_id, sizeof(n.app_id), OTA_NOTIF_APP_ID);
     rt_snprintf(n.id, sizeof(n.id), "ota-%s", (ver_name && ver_name[0]) ? ver_name : "update");
     copy_str(s_ota.notif_id, sizeof(s_ota.notif_id), n.id);
-    copy_str(n.title, sizeof(n.title), "系统更新可用");
+    copy_str(n.title, sizeof(n.title), ota_is_en() ? "System update available" : "系统更新可用");
     copy_str(n.text, sizeof(n.text), text ? text : "");
     copy_str(n.page, sizeof(n.page), OTA_NOTIF_PAGE);
     n.ongoing = ongoing;
@@ -197,6 +203,7 @@ static void backup_flash_configs_to_sd(void)
     static const char *const k_files[] = {
         "/flash/config/ai-services.json",
         "/flash/config/speech-services.json",
+        "/flash/config/weather-service.json",
         "/flash/system/time.bin",
         "/flash/system/cloud_prefs.json",
     };
@@ -220,6 +227,7 @@ static void restore_flash_configs_from_sd(void)
     static const struct { const char *name; const char *dst; } k_map[] = {
         { "ai-services.json",     "/flash/config/ai-services.json" },
         { "speech-services.json", "/flash/config/speech-services.json" },
+        { "weather-service.json", "/flash/config/weather-service.json" },
         { "time.bin",             "/flash/system/time.bin" },
         { "cloud_prefs.json",     "/flash/system/cloud_prefs.json" },
     };
@@ -422,8 +430,8 @@ static void run_ota_check_worker(void)
     }
 
     char path[96];
-    rt_snprintf(path, sizeof(path), "/api/v1/ota/check?lang=zh_cn&fw_code=%lu",
-                (unsigned long)epd_cloud_fw_version_code());
+    rt_snprintf(path, sizeof(path), "/api/v1/ota/check?lang=%s&fw_code=%lu",
+                epd_locale_get(), (unsigned long)epd_cloud_fw_version_code());
     int status = 0;
     char *body = NULL;
     size_t len = 0;
@@ -717,7 +725,9 @@ verify_file:
     rt_mutex_release(&s_ota.lock);
 
     char ntext[128];
-    rt_snprintf(ntext, sizeof(ntext), "%s 已下载完成，点击重启更新", offer.version_name);
+    rt_snprintf(ntext, sizeof(ntext),
+                ota_is_en() ? "%s ready; tap to restart & update" : "%s 已下载完成，点击重启更新",
+                offer.version_name);
     publish_ota_notification(offer.version_name, ntext, false);
 }
 
@@ -906,7 +916,8 @@ void epd_ota_on_checkin_offer(const epd_ota_offer_t *offer)
     {
         char ntext[128];
         unsigned long mb10 = (unsigned long)(((uint64_t)offer->package_size * 10u + 524288u) / 1048576u);
-        rt_snprintf(ntext, sizeof(ntext), "%s 可更新 (%lu.%lu MB)",
+        rt_snprintf(ntext, sizeof(ntext),
+                    ota_is_en() ? "%s available (%lu.%lu MiB)" : "%s 可更新 (%lu.%lu MiB)",
                     offer->version_name, mb10 / 10u, mb10 % 10u);
         publish_ota_notification(offer->version_name, ntext, false);
     }

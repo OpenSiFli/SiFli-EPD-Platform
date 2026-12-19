@@ -73,6 +73,10 @@ void epd_cloud_get_status(epd_cloud_status_t *out);
 /** Trigger nonblocking piggyback check-in (no-op if unconfigured or network down). */
 void epd_cloud_trigger_checkin(void);
 
+/** Monotonic counter incremented after each check-in attempt finishes (including
+ *  device registration and any approved eval bundle fetch/apply, or on failure). */
+uint32_t epd_cloud_checkin_seq(void);
+
 /** Async Eval-mode requests (used by About 5-tap modal). */
 void epd_cloud_request_eval_async(void);
 void epd_cloud_sync_eval_async(void);

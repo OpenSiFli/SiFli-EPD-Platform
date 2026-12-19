@@ -13,6 +13,8 @@
 #include "boards/board_service.h"
 #include "sleep_guard.h"
 #include "speech/speech_settings.h"
+#include "weather_config.h"
+#include "cloud/epd_eval.h"
 #include "platform/epd_power.h"
 #include <rthw.h>
 #include <string.h>
@@ -232,6 +234,8 @@ static void factory_worker(void)
     if (record.step == RESET_ERASE_INTERNAL)
     {
         error = speech_settings_reset_storage() == EPD_SPEECH_OK ? RT_EOK : -RT_EIO;
+        weather_config_reset_cache();
+        epd_eval_clear();
         if (error == RT_EOK) error = reset_erase_internal();
         if (error == RT_EOK) error = advance(&record, RESET_WIRELESS);
         if (error != RT_EOK) goto failed;

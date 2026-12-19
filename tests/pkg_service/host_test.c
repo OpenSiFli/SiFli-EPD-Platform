@@ -257,6 +257,13 @@ static const epd_app_entry_t *app_catalog_get(unsigned i) { return i < mock_cata
 static uint32_t app_catalog_revision(void) { return mock_catalog_rev; }
 static bool app_catalog_refresh(void) { ++mock_catalog_refresh_calls; return true; }
 static bool app_catalog_is_builtin(const char *id) { return strcmp(id, "settings") == 0; }
+static bool app_catalog_is_system_app(const char *id)
+{
+    return id && (strcmp(id, "ai_demo") == 0 || strcmp(id, "books") == 0 ||
+                  strcmp(id, "calendr") == 0 || strcmp(id, "gallery") == 0 ||
+                  strcmp(id, "music") == 0 || strcmp(id, "notes") == 0 ||
+                  strcmp(id, "store") == 0 || strcmp(id, "weather") == 0);
+}
 static bool storage_app_locate(const char *id, storage_volume_t *vol)
 {
     assert(mock_storage_locks == 1);
@@ -549,11 +556,14 @@ static void test_failure_conflict_and_session_guard(void)
 static void test_uninstall_and_orphan_gc(void)
 {
     reset_state();
+    mock_catalog[mock_catalog_n++] = (epd_app_entry_t){.id = "demo", .name = "Demo", .version = 1, .data_version = 1, .volume = STORAGE_SD};
     uint32_t t = 0;
-    /* Built-in uninstall rejected */
+    /* Built-in and preinstalled system app uninstall rejected */
     assert(epd_pkg_uninstall_submit("settings", STORAGE_FLASH, &t) == EPD_PKG_DENIED);
+    assert(epd_pkg_uninstall_submit("books", STORAGE_SD, &t) == EPD_PKG_DENIED);
+    assert(epd_pkg_uninstall_submit("notes", STORAGE_FLASH, &t) == EPD_PKG_DENIED);
 
-    assert(epd_pkg_uninstall_submit("books", STORAGE_SD, &t) == EPD_PKG_OK);
+    assert(epd_pkg_uninstall_submit("demo", STORAGE_SD, &t) == EPD_PKG_OK);
     epd_pkg_service_process();
     mock_inst_result.state = APP_JOB_DONE;
     mock_inst_result.message = APP_JOB_MESSAGE_REMOVED;

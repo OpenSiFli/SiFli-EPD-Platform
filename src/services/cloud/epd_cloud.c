@@ -11,6 +11,8 @@
 #include "system_info.h"
 #include "system_time.h"
 #include "system_time_internal.h"
+#include "oobe_store.h"
+#include "platform/epd_locale.h"
 #include "storage.h"
 #include "sleep_guard.h"
 #include "network.h"
@@ -77,6 +79,7 @@ typedef struct
     uint32_t backoff_s;
     uint32_t next_retry_tick;
     uint32_t checkin_count;
+    volatile uint32_t checkin_done_seq;
     uint32_t crash_uploaded_count;
     int last_http_status;
 
@@ -851,7 +854,7 @@ static void parse_ota_offer_from_json(const cJSON *jota)
 static bool perform_checkin(void)
 {
     if (!s_cld.configured || !network_ready()) return false;
-    if (!epd_cloud_ensure_registered()) return false;
+    if (!epd_cloud_ensure_registered()) { s_cld.checkin_done_seq++; return false; }
 
     system_info_t si;
     system_info_identity(&si);
@@ -859,13 +862,14 @@ static bool perform_checkin(void)
     epd_eval_get_snapshot(&evs);
 
     cJSON *root = cJSON_CreateObject();
-    if (!root) return false;
+    if (!root) { s_cld.checkin_done_seq++; return false; }
     cJSON_AddStringToObject(root, "fw_ver", si.ui_version);
     cJSON_AddNumberToObject(root, "fw_code", (double)EPD_FW_VERSION_CODE_VAL);
     cJSON_AddStringToObject(root, "build_id", system_info_build_id());
     cJSON_AddStringToObject(root, "build_attest", s_cld.build_attest);
     cJSON_AddStringToObject(root, "dfu_layout", "sf57-16m-v1");
-    cJSON_AddStringToObject(root, "lang", "zh_cn");
+    const char *lang = epd_locale_get();
+    cJSON_AddStringToObject(root, "lang", (lang && lang[0]) ? lang : "zh_cn");
     cJSON_AddNumberToObject(root, "eval_config_ver", (double)evs.config_version);
     cJSON_AddBoolToObject(root, "telemetry_enabled", s_cld.telemetry_enabled);
 
@@ -920,7 +924,7 @@ static bool perform_checkin(void)
 
     char *txt = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
-    if (!txt) return false;
+    if (!txt) { s_cld.checkin_done_seq++; return false; }
 
     int status = 0;
     char *resp_body = NULL;
@@ -1017,11 +1021,13 @@ static bool perform_checkin(void)
 
     if (success)
     {
+        s_cld.checkin_done_seq++;
         epd_ota_confirm_boot_if_due();
         upload_pending_crashes();
     }
     else
     {
+        s_cld.checkin_done_seq++;
         /* Silent exponential backoff: 300s -> 900s -> 3600s -> 21600s */
         if (s_cld.backoff_s == 0) s_cld.backoff_s = 300u;
         else if (s_cld.backoff_s < 900u) s_cld.backoff_s = 900u;
@@ -1133,7 +1139,7 @@ static void cloud_worker_entry(void *arg)
                        (unsigned)ok, g.city, g.adm1, lon_e4, lat_e4, g.source);
         }
 
-        if ((recved & EV_CHECKIN) || (recved & EV_NET))
+        if ((recved & EV_CHECKIN) || ((recved & EV_NET) && !oobe_blocks_apps()))
         {
             if (network_ready())
             {
@@ -1259,6 +1265,11 @@ void epd_cloud_trigger_checkin(void)
 {
     if (!s_cld_zeroed || !s_cld.configured) return;
     rt_event_send(&s_cld.ev, EV_CHECKIN);
+}
+
+uint32_t epd_cloud_checkin_seq(void)
+{
+    return s_cld_zeroed ? s_cld.checkin_done_seq : 0u;
 }
 
 void epd_cloud_request_eval_async(void)

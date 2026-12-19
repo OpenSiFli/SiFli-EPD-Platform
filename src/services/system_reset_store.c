@@ -1,5 +1,6 @@
 #include "system_reset_store.h"
 #include "storage_file.h"
+#include "ui/platform/app_catalog.h"
 #include <dfs_posix.h>
 #include <errno.h>
 #include <stdio.h>
@@ -86,11 +87,34 @@ rt_err_t reset_record_cleanup(void)
     return error;
 }
 
-static bool journal_name(const char *directory, const char *name)
+typedef enum
 {
-    return !strcmp(directory, STORAGE_FLASH_ROOT "/system") &&
-           (!strcmp(name, "factory_reset.bin") || !strcmp(name, "factory_reset.bin.old") ||
-            !strcmp(name, "factory_reset.bin.tmp"));
+    PRESERVE_NONE = 0,
+    PRESERVE_SYSTEM,
+    PRESERVE_SYSTEM_APPS,
+} reset_preserve_t;
+
+static bool preserved_entry_name(reset_preserve_t mode, const char *directory, const char *name)
+{
+    if (mode == PRESERVE_SYSTEM)
+    {
+        return !strcmp(directory, STORAGE_FLASH_ROOT "/system") &&
+               (!strcmp(name, "factory_reset.bin") || !strcmp(name, "factory_reset.bin.old") ||
+                !strcmp(name, "factory_reset.bin.tmp") || !strcmp(name, "guide"));
+    }
+    if (mode == PRESERVE_SYSTEM_APPS)
+    {
+        /* Keep only immutable SHA-256-verified system app package directories;
+         * all user/app data, caches, configs, and 3rd-party apps are completely wiped. */
+        return !strcmp(directory, STORAGE_FLASH_APPS) && app_catalog_is_system_app(name);
+    }
+    return false;
+}
+
+static bool preserved_root_dir(reset_preserve_t mode, const char *path)
+{
+    return (mode == PRESERVE_SYSTEM && !strcmp(path, STORAGE_FLASH_ROOT "/system")) ||
+           (mode == PRESERVE_SYSTEM_APPS && !strcmp(path, STORAGE_FLASH_APPS));
 }
 
 static rt_err_t card_matches(const sdcard_identity_t *target, uint32_t session)
@@ -103,7 +127,7 @@ static rt_err_t card_matches(const sdcard_identity_t *target, uint32_t session)
 
 /* Iterative traversal uses one bounded path, not one stack frame per directory.
  * Reopen after each removal: DFS/FAT directory cursors need not survive mutation. */
-static rt_err_t erase_tree(const char *root, bool preserve_system,
+static rt_err_t erase_tree(const char *root, reset_preserve_t preserve,
                            const sdcard_identity_t *card, uint32_t session)
 {
     char *path = rt_malloc(STORAGE_PATH_MAX);
@@ -136,7 +160,7 @@ static rt_err_t erase_tree(const char *root, bool preserve_system,
                 while ((entry = readdir(dir)) != NULL)
                 {
                     if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..") ||
-                        (preserve_system && journal_name(path, entry->d_name))) continue;
+                        preserved_entry_name(preserve, path, entry->d_name)) continue;
                     size_t length = strlen(path), name_length = strlen(entry->d_name);
                     if (length + name_length + 2 > STORAGE_PATH_MAX) { error = -ENAMETOOLONG; break; }
                     path[length] = '/';
@@ -151,9 +175,9 @@ static rt_err_t erase_tree(const char *root, bool preserve_system,
         if (error != RT_EOK) { storage_unlock(); break; }
         if (!descend)
         {
-            if (preserve_system && !strcmp(path, STORAGE_FLASH_ROOT "/system"))
+            if (preserved_root_dir(preserve, path))
             {
-                /* Keep the directory containing the reset journal. */
+                /* Keep /flash/system (reset journal & built-in guide) and /flash/apps (system packages). */
                 storage_unlock(); break;
             }
             /* Removal IRQ revokes availability even while this thread owns the
@@ -202,8 +226,12 @@ rt_err_t reset_erase_internal(void)
         struct name *node = names; names = node->next;
         int length = snprintf(path, sizeof(path), STORAGE_FLASH_ROOT "/%s", node->text);
         if (error == RT_EOK)
+        {
+            reset_preserve_t mode = !strcmp(node->text, "system") ? PRESERVE_SYSTEM :
+                                    !strcmp(node->text, "apps") ? PRESERVE_SYSTEM_APPS : PRESERVE_NONE;
             error = length < 0 || (size_t)length >= sizeof(path) ? -ENAMETOOLONG :
-                    erase_tree(path, !strcmp(node->text, "system"), NULL, 0);
+                    erase_tree(path, mode, NULL, 0);
+        }
         rt_free(node);
     }
     return error;
@@ -211,7 +239,7 @@ rt_err_t reset_erase_internal(void)
 
 rt_err_t reset_erase_card(const sdcard_identity_t *identity, uint32_t session)
 {
-    return erase_tree(STORAGE_SD_ROOT "/.epd", false, identity, session);
+    return erase_tree(STORAGE_SD_ROOT "/.epd", PRESERVE_NONE, identity, session);
 }
 
 rt_err_t reset_default_directories(void)

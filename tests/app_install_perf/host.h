@@ -186,6 +186,13 @@ static gui_runing_app_t *gui_app_trav(rt_list_t **cursor)
     return &host_page;
 }
 static void app_catalog_changed(void) {}
+static bool app_catalog_is_system_app(const char *id)
+{
+    return id && (!strcmp(id, "ai_demo") || !strcmp(id, "books") ||
+                  !strcmp(id, "calendr") || !strcmp(id, "gallery") ||
+                  !strcmp(id, "music") || !strcmp(id, "notes") ||
+                  !strcmp(id, "store") || !strcmp(id, "weather"));
+}
 static void epd_power_notify(void) {}
 static void bt_hid_platform_owner_closed(uint32_t owner) { (void)owner; }
 static void epd_pkg_service_cleanup_orphans(void) {}

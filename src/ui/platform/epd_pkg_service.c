@@ -433,7 +433,7 @@ epd_pkg_err_t epd_pkg_uninstall_submit(const char *app_id, storage_volume_t volu
     if (!caller_is_trusted()) return EPD_PKG_DENIED;
     if (!valid_app_id(app_id) || (unsigned)volume >= STORAGE_COUNT || !ticket)
         return EPD_PKG_INVALID;
-    if (app_catalog_is_builtin(app_id)) return EPD_PKG_DENIED;
+    if (app_catalog_is_builtin(app_id) || app_catalog_is_system_app(app_id)) return EPD_PKG_DENIED;
     if (system_reset_blocks_apps() || board_power_pending() ||
         storage_changing() || storage_release_requested() ||
         !app_installer_volume_ready(volume))

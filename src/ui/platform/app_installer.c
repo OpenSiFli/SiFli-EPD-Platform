@@ -791,6 +791,7 @@ static void worker(void *parameter)
     {
         progress_set(APP_JOB_PHASE_REMOVING, 0, 0);
         message = APP_JOB_MESSAGE_REMOVE_FAILED;
+        if (app_catalog_is_system_app(job_id)) goto finish;
         epd_app_entry_t entry;
         if (!app_package_read(p->directory, job_id, &entry)) goto finish;
         storage_lock();
@@ -969,7 +970,7 @@ static bool start_package_failure(app_package_status_t status, uint32_t *ticket)
 static bool start(const char *id, const char *source, bool uninstall, storage_volume_t volume, uint32_t *ticket)
 {
     if (system_reset_blocks_apps() || board_power_pending()) return false;
-    if ((uninstall && (!id || !valid_id(id))) || (!uninstall && !source)) return false;
+    if ((uninstall && (!id || !valid_id(id) || app_catalog_is_system_app(id))) || (!uninstall && !source)) return false;
     if (app_installer_busy() || !ticket || (unsigned)volume >= STORAGE_COUNT ||
         !app_installer_volume_ready(volume) || storage_release_requested() || storage_changing()) return false;
     if (!sleep_guard_acquire(&install_hold)) return false;
@@ -982,8 +983,9 @@ static bool start(const char *id, const char *source, bool uninstall, storage_vo
     storage_volume_t existing;
     storage_lock();
     bool installed = found && storage_app_locate(id, &existing);
-    /* One app ID has one active installation; updating preserves its volume. */
-    found = found && (uninstall || !installed || existing == volume) &&
+    /* One app ID has one active installation; updating preserves its volume.
+     * Preinstalled system apps live exclusively on internal Flash. */
+    found = found && (uninstall || (!installed ? (!app_catalog_is_system_app(id) || volume == STORAGE_FLASH) : existing == volume)) &&
             storage_session_valid(volume, session) && !storage_release_requested();
     storage_unlock();
     if (source && found)
