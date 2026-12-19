@@ -68,6 +68,25 @@
     "ai_demo_speech_busy": {"zh_cn": "语音正在使用中，请稍后重试", "en_us": "Speech is busy. Try again later."},
     "ai_demo_speech_quota": {"zh_cn": "语音服务额度不足", "en_us": "Speech service quota exhausted."},
     "ai_demo_speech_full": {"zh_cn": "朗读文字达到容量上限", "en_us": "Reading text is full."},
-    "ai_demo_speech_failed": {"zh_cn": "语音已中断，请重试", "en_us": "Speech interrupted. Try again."}
+    "ai_demo_speech_failed": {"zh_cn": "语音已中断，请重试", "en_us": "Speech interrupted. Try again."},
+    "ai_demo_msg_actions": {"zh_cn": "消息操作", "en_us": "Message actions"},
+    "ai_demo_read_reply": {"zh_cn": "朗读此回复", "en_us": "Read aloud"},
+    "ai_demo_stop_reading": {"zh_cn": "停止朗读", "en_us": "Stop reading"},
+    "ai_demo_regenerate": {"zh_cn": "重新生成回复", "en_us": "Regenerate reply"},
+    "ai_demo_save_note": {"zh_cn": "保存到笔记", "en_us": "Save to Notes"},
+    "ai_demo_edit_resend": {"zh_cn": "填回输入框修改", "en_us": "Edit in input"},
+    "ai_demo_resend": {"zh_cn": "重新提问", "en_us": "Ask again"},
+    "ai_demo_note_saved": {"zh_cn": "已保存到笔记", "en_us": "Saved to Notes"},
+    "ai_demo_note_no_sd": {"zh_cn": "未插入存储卡，无法保存笔记", "en_us": "Insert SD card to save Notes"},
+    "ai_demo_note_failed": {"zh_cn": "保存笔记失败", "en_us": "Failed to save note"},
+    "ai_demo_history_manage": {"zh_cn": "清理", "en_us": "Clean"},
+    "ai_demo_history_manage_title": {"zh_cn": "清理会话历史", "en_us": "Clean chat history"},
+    "ai_demo_prune_empty": {"zh_cn": "清理空白对话", "en_us": "Remove empty chats"},
+    "ai_demo_clear_all": {"zh_cn": "清空全部历史", "en_us": "Clear all history"},
+    "ai_demo_clear_all_question": {"zh_cn": "清空全部历史对话？", "en_us": "Clear all chat history?"},
+    "ai_demo_clear_confirm": {"zh_cn": "清空", "en_us": "Clear"},
+    "ai_demo_no_empty_chats": {"zh_cn": "没有空白对话可清理", "en_us": "No empty chats to remove"},
+    "ai_demo_cleared_all": {"zh_cn": "已清空全部历史对话", "en_us": "All chat history cleared"},
+    "ai_demo_empty_session": {"zh_cn": "空白对话", "en_us": "Empty chat"}
   }
 }

@@ -4,6 +4,7 @@
 #include "markdown.h"
 
 #define CHAT_SPEECH_CHUNK_BYTES 1024u
+#define CHAT_SPEECH_TAIL_BYTES 32u
 typedef struct {
     epd_speech_snapshot_t output;
     epd_speech_error_t output_error;
@@ -25,10 +26,16 @@ typedef struct {
     uint32_t chat, message, blocks;
     md_doc_t document;
     uint32_t node, run, end, document_blocks;
+    uint32_t open_node;
     size_t run_offset, pending_size, pending_offset;
-    bool separator;
+    size_t node_skip, node_emitted, open_limit;
+    size_t open_fed, document_open_fed;
+    bool separator, has_open_node;
     bool source_seen, source_finished, document_finished;
     size_t source_bytes;
+    uint8_t open_tail_len, document_open_tail_len;
+    char open_tail[CHAT_SPEECH_TAIL_BYTES];
+    char document_open_tail[CHAT_SPEECH_TAIL_BYTES];
     char pending[CHAT_SPEECH_CHUNK_BYTES];
 } chat_speech_t;
 

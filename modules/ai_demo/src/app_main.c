@@ -7,6 +7,7 @@
 #include "demo.h"
 #include "chat_markdown.h"
 #include "chat_icons.h"
+#include "system_time.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -18,12 +19,15 @@ typedef enum { CHAT, HISTORY, MODELS } chat_page_kind_t;
 typedef enum {
     A_NONE, A_BACK, A_HISTORY, A_NEW, A_MODELS, A_SEND, A_RETRY, A_SAVE,
     A_LATEST, A_OPEN, A_MENU, A_RENAME, A_DELETE, A_CONFIRM_DELETE,
+    A_HISTORY_MANAGE, A_PRUNE_EMPTY, A_CLEAR_ALL, A_CONFIRM_CLEAR_ALL,
+    A_MSG_MENU, A_MSG_READ, A_SPEECH_STOP, A_SPEECH_PAUSE,
+    A_MSG_REGEN, A_MSG_SAVE_NOTE, A_MSG_EDIT, A_MSG_RESEND,
     A_DIALOG_CLOSE, A_RENAME_SAVE, A_GRANT, A_SELECT, A_SELECT_NEW,
     A_KEYBOARD, A_HIDE_KEYBOARD,
     A_AUTO_READ, A_SEARCH, A_VOICE
 } chat_action_t;
 typedef struct {
-    lv_obj_t *box, *text, *mark, *speaker;
+    lv_obj_t *box, *text, *mark, *speaker, *more;
     chat_markdown_t *markdown;
     size_t length;
     uint32_t revision;
@@ -31,7 +35,7 @@ typedef struct {
 } chat_bubble_t;
 typedef struct { char profile[EPD_AI_ID_SIZE], model[EPD_AI_MODEL_SIZE]; } model_choice_t;
 typedef struct {
-    lv_obj_t *screen, *title, *back, *history, *new_chat, *model, *search;
+    lv_obj_t *screen, *title, *back, *history, *new_chat, *history_manage, *model, *search;
     lv_obj_t *body, *empty, *input, *send, *notice, *retry, *latest;
     lv_obj_t *composer, *voice, *empty_icon, *header_line;
     lv_obj_t *starters[4];
@@ -44,14 +48,15 @@ typedef struct {
     model_choice_t choices[EPD_AI_MAX_PROFILES * EPD_AI_MAX_MODELS];
     size_t choice_count;
     size_t bubble_count;
-    uint32_t revision, locale, scale, painted, current_id, target_id, failed_at;
+    size_t target_message;
+    uint32_t revision, locale, scale, painted, current_id, target_id, failed_at, seen_notice_seq;
     chat_page_kind_t mode;
     chat_action_t action;
     lv_area_t area;
     int width, message_height;
     uint32_t ui_scheduled_at, ui_delay;
     bool ui_scheduled;
-    bool force, stopped, refresh_profiles, keyboard_open, paint_failed;
+    bool force, stopped, refresh_profiles, keyboard_open, paint_failed, has_snapshot;
     bool changing_input, draft_pending, following, scrolling_programmatically, rebuilding, scroll_anim;
     char selected_profile[EPD_AI_ID_SIZE], selected_model[EPD_AI_MODEL_SIZE];
 } demo_page_t;
@@ -125,7 +130,8 @@ static void clicked(lv_event_t *event)
 }
 static lv_obj_t *button(lv_obj_t *parent, const char *text, chat_action_t action, bool outlined)
 {
-    lv_obj_t *object = epd_app_button(parent, 0, 0, 80, 64, text, clicked, (void *)(uintptr_t)action);
+    lv_obj_t *object = epd_app_button(parent, 0, 0, 80, 64, text,
+                                      action != A_NONE ? clicked : NULL, (void *)(uintptr_t)action);
     lv_obj_set_style_border_width(object, outlined ? 1 : 0, 0);
     lv_obj_set_style_border_color(object, lv_color_hex(0x555555), 0);
     lv_obj_set_style_radius(object, epd_ui_px(20), 0);
@@ -259,6 +265,13 @@ static void speech_notice_text(const demo_view_t *view, char *out, size_t capaci
         snprintf(out, capacity, "%s", status);
     } else out[0] = 0;
 }
+static void end_scroll_anim(demo_page_t *page)
+{
+    if (page && page->scroll_anim) {
+        page->scroll_anim = false;
+        epd_app_animation_end(page->screen);
+    }
+}
 static void user_scroll(lv_event_t *event)
 {
     demo_page_t *page = lv_event_get_user_data(event);
@@ -270,10 +283,7 @@ static void user_scroll(lv_event_t *event)
         return;
     }
     if (code == LV_EVENT_SCROLL_END) {
-        if (page->scroll_anim) {
-            page->scroll_anim = false;
-            epd_app_animation_end(page->screen);
-        }
+        end_scroll_anim(page);
         return;
     }
     if (!page->scrolling_programmatically && !page->rebuilding && page->mode == CHAT) {
@@ -405,12 +415,14 @@ static void layout(demo_page_t *page)
     int width = right - left, gap = epd_ui_px(12), row = epd_ui_touch(64);
     int top = epd_ui_px(80), action_w = epd_ui_touch(76);
     bool chat = page->mode == CHAT;
+    bool history = page->mode == HISTORY;
+    int manage_w = epd_ui_touch(96);
     page->width = width;
     epd_app_back_button_layout(page->back, left, top + row / 2);
     const char *title = chat ? epd_get_str(ai_demo_title) :
-        page->mode == HISTORY ? epd_get_str(ai_demo_history) : epd_get_str(ai_demo_models);
+        history ? epd_get_str(ai_demo_history) : epd_get_str(ai_demo_models);
     int title_left = left + epd_ui_touch(88);
-    int title_right = right - (chat ? action_w * 3 : action_w) - gap;
+    int title_right = right - (chat ? action_w * 3 : history ? action_w + manage_w + gap : action_w) - gap;
     lv_obj_set_pos(page->title, title_left,
         top + (row - lv_font_get_line_height(epd_app_font_role(EPD_FONT_TITLE))) / 2);
     lv_obj_set_size(page->title, LV_MAX(1, title_right - title_left), LV_SIZE_CONTENT);
@@ -420,7 +432,12 @@ static void layout(demo_page_t *page)
     place_icon(page->new_chat, right - action_w, top, action_w, row, CHAT_ICON_NEW, !page->view.busy);
     place_icon(page->history, right - action_w * 2, top, action_w, row, CHAT_ICON_SESSIONS, !page->view.busy);
     place_icon(page->auto_read, right - action_w * 3, top, action_w, row, CHAT_ICON_SPEAKER, page->view.auto_read);
+    place_button(page->history_manage, right - action_w - manage_w - gap / 2, top + epd_ui_px(4),
+                 manage_w, row - epd_ui_px(8), epd_get_str(ai_demo_history_manage));
+    lv_obj_set_style_radius(page->history_manage, LV_RADIUS_CIRCLE, 0);
     show(page->history, chat); show(page->auto_read, chat);
+    show(page->history_manage, history);
+    enabled(page->history_manage, !page->view.busy);
     if (page->view.auto_read) lv_obj_add_state(page->auto_read, LV_STATE_CHECKED);
     else lv_obj_remove_state(page->auto_read, LV_STATE_CHECKED);
     int header_bottom = top + row + epd_ui_px(22);
@@ -505,7 +522,9 @@ static void clear_body(demo_page_t *page)
     page->empty = page->empty_icon = NULL;
     memset(page->starters, 0, sizeof(page->starters));
     page->notice = page->retry = page->speech_notice = NULL;
+    page->scrolling_programmatically = true;
     lv_obj_scroll_to_y(page->body, 0, LV_ANIM_OFF);
+    page->scrolling_programmatically = false;
     page->rebuilding = false;
 }
 static int inline_notice(lv_obj_t *object, const char *text, int x, int y, int width, lv_text_align_t align)
@@ -561,6 +580,38 @@ static void starter_clicked(lv_event_t *event)
     page->action = (page->view.profile_id[0] && page->view.model[0]) ? A_SEND : A_KEYBOARD;
     request_ui(page, 0);
 }
+static void bubble_menu_clicked(lv_event_t *event)
+{
+    demo_page_t *page = page_binding;
+    if (!page || page->stopped) return;
+    page->target_message = (size_t)(uintptr_t)lv_event_get_user_data(event);
+    page->action = A_MSG_MENU;
+    request_ui(page, 0);
+}
+static void bubble_box_event(lv_event_t *event)
+{
+    demo_page_t *page = page_binding;
+    if (!page || page->stopped) return;
+    lv_event_code_t code = lv_event_get_code(event);
+    size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(event);
+    if (idx >= page->bubble_count) return;
+    if (page->bubbles[idx].user) {
+        if (code != LV_EVENT_SHORT_CLICKED && code != LV_EVENT_LONG_PRESSED) return;
+    } else {
+        if (code != LV_EVENT_LONG_PRESSED) return;
+    }
+    page->target_message = idx;
+    page->action = A_MSG_MENU;
+    request_ui(page, 0);
+}
+static void speech_notice_clicked(lv_event_t *event)
+{
+    (void)event;
+    demo_page_t *page = page_binding;
+    if (!page || page->stopped || !page->view.speech.output_active) return;
+    page->action = A_SPEECH_PAUSE;
+    request_ui(page, 0);
+}
 static bool render_messages(demo_page_t *page)
 {
     bool follow = page->following;
@@ -568,7 +619,11 @@ static bool render_messages(demo_page_t *page)
     if (page->bubble_count > page->view.message_count) clear_body(page);
     if (!page->notice) page->notice = label(page->body, "", page->width);
     if (!page->retry) page->retry = icon_button(page->body, A_RETRY, CHAT_ICON_RETRY);
-    if (!page->speech_notice) page->speech_notice = label(page->body, "", page->width);
+    if (!page->speech_notice) {
+        page->speech_notice = label(page->body, "", page->width);
+        lv_obj_add_flag(page->speech_notice, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(page->speech_notice, speech_notice_clicked, LV_EVENT_CLICKED, page);
+    }
     show(page->notice, false); show(page->retry, false); show(page->speech_notice, false);
     bool failed = !page->view.busy && page->view.error != EPD_AI_OK &&
                   page->view.error != EPD_AI_CANCELLED;
@@ -658,6 +713,8 @@ static bool render_messages(demo_page_t *page)
         bool created = bubble->box == NULL;
         if (created) {
             bubble->box = lv_obj_create(page->body); epd_app_object_init(bubble->box);
+            lv_obj_add_flag(bubble->box, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(bubble->box, bubble_box_event, LV_EVENT_ALL, (void *)(uintptr_t)i);
             if (meta.user) bubble->text = label(bubble->box, "", page->width);
             else {
                 bubble->markdown = chat_markdown_create(bubble->box);
@@ -669,6 +726,9 @@ static bool render_messages(demo_page_t *page)
                 bubble->mark = lv_image_create(bubble->box);
                 epd_app_object_init(bubble->mark);
                 bubble->speaker = label(bubble->box, "AI", epd_ui_px(50));
+                bubble->more = button(bubble->box, "···", A_NONE, false);
+                lv_obj_set_style_bg_opa(bubble->more, LV_OPA_TRANSP, 0);
+                lv_obj_add_event_cb(bubble->more, bubble_menu_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
             }
             bubble->user = meta.user;
             page->bubble_count = i + 1;
@@ -698,8 +758,14 @@ static bool render_messages(demo_page_t *page)
                 lv_obj_set_style_text_color(bubble->speaker, lv_color_hex(0x444444), 0);
                 lv_obj_set_pos(bubble->speaker, pad + epd_ui_px(44),
                     epd_ui_px(10) + (epd_ui_px(36) - lv_font_get_line_height(epd_app_font_role(EPD_FONT_CAPTION))) / 2);
+                if (bubble->more) {
+                    int more_w = epd_ui_touch(72), more_h = epd_ui_touch(44);
+                    place_button(bubble->more, width - more_w - epd_ui_px(6), epd_ui_px(6), more_w, more_h, NULL);
+                    lv_obj_set_style_bg_opa(bubble->more, LV_OPA_TRANSP, 0);
+                }
             }
         }
+        if (!meta.user && bubble->more) show(bubble->more, meta.length > 0);
         if (created || bubble->revision != meta.revision || bubble->length != meta.length || page->force) {
             char *text = epd_app_alloc(meta.length + 1, EPD_APP_PSRAM);
             demo_message_meta_t copied;
@@ -734,6 +800,7 @@ static bool render_messages(demo_page_t *page)
         y += failed_message_notice(page, y, page->width * 72 / 100, epd_ui_touch(64)) + epd_ui_touch(64) + gap;
     if (!failed) {
         const char *status = page->view.error == EPD_AI_CANCELLED ? error_text(&page->view) :
+            page->view.tool_status[0] ? page->view.tool_status :
             page->view.search_failed ? epd_get_str(ai_demo_search_failed) :
             page->view.searching ? epd_get_str(ai_demo_searching) : "";
         int height = inline_notice(page->notice, status, 0, y, page->width, LV_TEXT_ALIGN_LEFT);
@@ -751,17 +818,23 @@ static bool render_messages(demo_page_t *page)
     }
     return ok;
 }
-static void session_click(lv_event_t *event)
+static void session_entry_event(lv_event_t *event)
 {
-    if (!page_binding) return;
-    page_binding->target_id = (demo_id_t)(uintptr_t)lv_event_get_user_data(event);
-    page_binding->action = A_OPEN;
+    demo_page_t *page = page_binding;
+    if (!page || page->stopped) return;
+    lv_event_code_t code = lv_event_get_code(event);
+    if (code != LV_EVENT_SHORT_CLICKED && code != LV_EVENT_LONG_PRESSED) return;
+    page->target_id = (demo_id_t)(uintptr_t)lv_event_get_user_data(event);
+    page->action = code == LV_EVENT_LONG_PRESSED ? A_MENU : A_OPEN;
+    request_ui(page, 0);
 }
 static void session_menu(lv_event_t *event)
 {
-    if (!page_binding) return;
-    page_binding->target_id = (demo_id_t)(uintptr_t)lv_event_get_user_data(event);
-    page_binding->action = A_MENU;
+    demo_page_t *page = page_binding;
+    if (!page || page->stopped) return;
+    page->target_id = (demo_id_t)(uintptr_t)lv_event_get_user_data(event);
+    page->action = A_MENU;
+    request_ui(page, 0);
 }
 static void model_click(lv_event_t *event)
 {
@@ -791,8 +864,10 @@ static bool rebuild_list(demo_page_t *page)
             lv_obj_t *save = button(page->body, epd_get_str(ai_demo_save), A_SAVE, true);
             place_button(save, 0, y, width, row, NULL); y += row + gap;
         }
+        bool en = !strcmp(epd_locale_get(), "en_us");
         for (size_t i = 0; i < count && i < DEMO_MAX_SESSIONS; ++i) {
-            int item_height = epd_ui_touch(112), pad = epd_ui_px(20);
+            int item_height = epd_ui_touch(124), pad = epd_ui_px(20);
+            int entry_w = width - row - pad;
             lv_obj_t *item = lv_obj_create(page->body);
             epd_app_object_init(item); white(item);
             lv_obj_set_pos(item, 0, y); lv_obj_set_size(item, width, item_height);
@@ -800,14 +875,39 @@ static bool rebuild_list(demo_page_t *page)
             lv_obj_set_style_border_width(item, items[i].id == page->view.current_id ? 3 : 0, 0);
             lv_obj_set_style_border_color(item, lv_color_hex(0x444444), 0);
             lv_obj_t *entry = button(item, "", A_NONE, false);
-            place_button(entry, pad, 0, width - row - pad, item_height,
+            place_button(entry, pad, 0, entry_w, item_height,
                 items[i].title[0] ? items[i].title : epd_get_str(ai_demo_new));
             lv_obj_set_style_bg_opa(entry, LV_OPA_TRANSP, 0);
             lv_obj_t *caption = lv_obj_get_child(entry, 0);
             lv_obj_set_style_text_align(caption, LV_TEXT_ALIGN_LEFT, 0);
             lv_obj_set_style_text_font(caption, epd_app_font_role(EPD_FONT_BODY), 0);
-            lv_obj_add_event_cb(entry, session_click, LV_EVENT_SHORT_CLICKED, (void *)(uintptr_t)items[i].id);
-            lv_obj_add_event_cb(entry, session_menu, LV_EVENT_LONG_PRESSED, (void *)(uintptr_t)items[i].id);
+            lv_obj_set_size(caption, entry_w - epd_ui_px(8), lv_font_get_line_height(epd_app_font_role(EPD_FONT_BODY)));
+            lv_label_set_long_mode(caption, LV_LABEL_LONG_DOT);
+            lv_obj_align(caption, LV_ALIGN_TOP_LEFT, 0, epd_ui_px(18));
+            lv_obj_add_event_cb(entry, session_entry_event, LV_EVENT_ALL, (void *)(uintptr_t)items[i].id);
+
+            char meta_buf[80], count_buf[32];
+            if (!items[i].message_count)
+                snprintf(count_buf, sizeof(count_buf), "%s", epd_get_str(ai_demo_empty_session));
+            else if (en)
+                snprintf(count_buf, sizeof(count_buf),
+                         items[i].message_count == 1u ? "%u msg" : "%u msgs",
+                         (unsigned)items[i].message_count);
+            else
+                snprintf(count_buf, sizeof(count_buf), "%u 条消息", (unsigned)items[i].message_count);
+            struct tm tm = {0};
+            if (items[i].updated_utc > 0 && system_time_local_from_utc(items[i].updated_utc, &tm))
+                snprintf(meta_buf, sizeof(meta_buf), "%02d-%02d %02d:%02d · %s",
+                         tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, count_buf);
+            else
+                snprintf(meta_buf, sizeof(meta_buf), "%s", count_buf);
+            lv_obj_t *sub = label(item, meta_buf, entry_w - epd_ui_px(8));
+            lv_obj_remove_flag(sub, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_style_text_font(sub, epd_app_font_role(EPD_FONT_CAPTION), 0);
+            lv_obj_set_style_text_color(sub, lv_color_hex(0x555555), 0);
+            lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
+            lv_obj_set_pos(sub, pad, epd_ui_px(18) + lv_font_get_line_height(epd_app_font_role(EPD_FONT_BODY)) + epd_ui_px(10));
+
             lv_obj_t *more = button(item, "···", A_NONE, false);
             place_button(more, width - row, 0, row, item_height, NULL);
             lv_obj_set_style_bg_opa(more, LV_OPA_TRANSP, 0);
@@ -857,10 +957,19 @@ static bool rebuild_list(demo_page_t *page)
         place_button(grant, 0, y, width, row, NULL);
     }
     lv_obj_update_layout(page->body);
+    page->scrolling_programmatically = true;
     lv_obj_scroll_to_y(page->body, old_scroll, LV_ANIM_OFF);
+    page->scrolling_programmatically = false;
     return true;
 }
 
+static void overlay_clicked(lv_event_t *event)
+{
+    demo_page_t *page = lv_event_get_user_data(event);
+    if (!page || page->stopped || lv_event_get_target_obj(event) != page->overlay) return;
+    page->action = A_DIALOG_CLOSE;
+    request_ui(page, 0);
+}
 static void dialog_close(demo_page_t *page)
 {
     if (page->rename_input) keyboard_close(page);
@@ -871,18 +980,22 @@ static void dialog_close(demo_page_t *page)
 static void dialog_create(demo_page_t *page, const char *title, int rows)
 {
     dialog_close(page);
+    end_scroll_anim(page);
     page->overlay = lv_obj_create(page->screen);
     epd_app_object_init(page->overlay);
     lv_obj_set_style_bg_opa(page->overlay, LV_OPA_TRANSP, 0);
     lv_obj_set_pos(page->overlay, 0, epd_ui_px(64));
     lv_obj_set_size(page->overlay, lv_obj_get_width(page->screen), page->area.y2 + 1 - epd_ui_px(64));
     lv_obj_add_flag(page->overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(page->overlay, overlay_clicked, LV_EVENT_CLICKED, page);
+    lv_obj_move_to_index(page->overlay, -1);
     epd_app_input_group(page->overlay);
     page->dialog = lv_obj_create(page->overlay);
     epd_app_object_init(page->dialog); white(page->dialog);
+    lv_obj_add_flag(page->dialog, LV_OBJ_FLAG_CLICKABLE);
     int gap = epd_ui_px(20), row = epd_ui_touch(72);
     int width = page->width;
-    lv_obj_set_pos(page->dialog, page->area.x1, epd_ui_px(100));
+    lv_obj_set_pos(page->dialog, epd_ui_px(24), epd_ui_px(120));
     lv_obj_set_size(page->dialog, width, gap * 3 + row * (rows + 1));
     lv_obj_set_style_radius(page->dialog, epd_ui_px(28), 0);
     lv_obj_set_style_border_width(page->dialog, 2, 0);
@@ -896,6 +1009,7 @@ static void dialog_action(demo_page_t *page, const char *text, chat_action_t act
     int gap = epd_ui_px(20), row = epd_ui_touch(72);
     lv_obj_t *entry = button(page->dialog, text, action, false);
     place_button(entry, gap, gap * 2 + row * (index + 1), page->width - gap * 2, row, NULL);
+    if (action == A_DIALOG_CLOSE && page->overlay) epd_app_input_back(page->overlay, entry);
 }
 static void open_source(const char *url)
 {
@@ -919,6 +1033,7 @@ static void open_source(const char *url)
     lv_label_set_long_mode(address, LV_LABEL_LONG_DOT);
     lv_obj_t *close = button(page->dialog, epd_get_str(ai_demo_done), A_DIALOG_CLOSE, false);
     place_button(close, pad, size + epd_ui_px(172), page->width - pad * 2, epd_ui_touch(56), NULL);
+    if (page->overlay) epd_app_input_back(page->overlay, close);
     page->force = true;
 }
 static bool session_title(demo_id_t id, char *title, size_t capacity)
@@ -937,6 +1052,7 @@ static bool session_title(demo_id_t id, char *title, size_t capacity)
 }
 static void change_mode(demo_page_t *page, chat_page_kind_t mode)
 {
+    end_scroll_anim(page);
     keyboard_close(page); dialog_close(page); clear_body(page);
     page->mode = mode; page->following = true;
     page->force = true; layout(page);
@@ -1010,8 +1126,21 @@ static void act(demo_page_t *page)
         break;
     }
     case A_RENAME_SAVE:
-        if (page->rename_input && demo_rename(page->target_id, lv_textarea_get_text(page->rename_input)))
-            dialog_close(page);
+        if (page->rename_input) {
+            const char *text = lv_textarea_get_text(page->rename_input);
+            bool non_empty = false;
+            for (const char *p = text; p && *p; ++p)
+                if (!strchr(" \t\r\n", *p)) { non_empty = true; break; }
+            if (!non_empty) {
+                epd_app_toast(epd_get_str(ai_demo_invalid), 2000);
+                return;
+            }
+            if (demo_rename(page->target_id, text)) dialog_close(page);
+            else {
+                dialog_close(page);
+                epd_app_toast(page->view.busy ? epd_get_str(ai_demo_busy) : epd_get_str(ai_demo_storage), 2000);
+            }
+        }
         break;
     case A_DELETE:
         dialog_create(page, epd_get_str(ai_demo_delete_question), 2);
@@ -1019,8 +1148,107 @@ static void act(demo_page_t *page)
         dialog_action(page, epd_get_str(ai_demo_cancel), A_DIALOG_CLOSE, 1);
         return;
     case A_CONFIRM_DELETE:
-        if (demo_delete(page->target_id)) dialog_close(page);
+        if (demo_delete(page->target_id)) {
+            if (page->target_id == page->current_id) page->draft_pending = false;
+            dialog_close(page);
+        } else {
+            dialog_close(page);
+            epd_app_toast(page->view.busy ? epd_get_str(ai_demo_busy) : epd_get_str(ai_demo_storage), 2000);
+        }
         break;
+    case A_HISTORY_MANAGE:
+        dialog_create(page, epd_get_str(ai_demo_history_manage_title), 3);
+        dialog_action(page, epd_get_str(ai_demo_prune_empty), A_PRUNE_EMPTY, 0);
+        dialog_action(page, epd_get_str(ai_demo_clear_all), A_CLEAR_ALL, 1);
+        dialog_action(page, epd_get_str(ai_demo_cancel), A_DIALOG_CLOSE, 2);
+        return;
+    case A_PRUNE_EMPTY:
+        dialog_close(page);
+        if (!demo_prune_empty()) epd_app_toast(epd_get_str(ai_demo_busy), 2000);
+        break;
+    case A_CLEAR_ALL:
+        dialog_create(page, epd_get_str(ai_demo_clear_all_question), 2);
+        dialog_action(page, epd_get_str(ai_demo_clear_confirm), A_CONFIRM_CLEAR_ALL, 0);
+        dialog_action(page, epd_get_str(ai_demo_cancel), A_DIALOG_CLOSE, 1);
+        return;
+    case A_CONFIRM_CLEAR_ALL:
+        dialog_close(page);
+        if (demo_clear_all()) page->draft_pending = false;
+        else epd_app_toast(epd_get_str(ai_demo_busy), 2000);
+        break;
+    case A_MSG_MENU: {
+        demo_message_meta_t meta;
+        if (!demo_message(page->target_message, &meta, 0, NULL, 0)) break;
+        if (meta.user) {
+            int rows = page->view.busy ? 2 : 3;
+            int idx = 0;
+            dialog_create(page, epd_get_str(ai_demo_msg_actions), rows);
+            dialog_action(page, epd_get_str(ai_demo_edit_resend), A_MSG_EDIT, idx++);
+            if (!page->view.busy) dialog_action(page, epd_get_str(ai_demo_resend), A_MSG_RESEND, idx++);
+            dialog_action(page, epd_get_str(ai_demo_cancel), A_DIALOG_CLOSE, idx);
+        } else {
+            bool reading_this = page->view.speech.output_active &&
+                                page->view.speech_chat == page->current_id &&
+                                page->view.speech_message == (uint32_t)page->target_message;
+            bool paused = page->view.speech.output.state == EPD_SPEECH_PAUSED ||
+                          page->view.speech.output.state == EPD_SPEECH_PAUSING;
+            bool show_stop = page->view.speech.output_active;
+            bool can_regen = !page->view.busy;
+            bool can_note = !page->view.busy && meta.length > 0;
+            int rows = 2 + (show_stop ? 1 : 0) + (can_regen ? 1 : 0) + (can_note ? 1 : 0);
+            int idx = 0;
+            dialog_create(page, epd_get_str(ai_demo_msg_actions), rows);
+            const char *read_label = reading_this ?
+                (paused ? epd_get_str(ai_demo_resume) : epd_get_str(ai_demo_pause)) :
+                epd_get_str(ai_demo_read_reply);
+            dialog_action(page, read_label, A_MSG_READ, idx++);
+            if (show_stop) dialog_action(page, epd_get_str(ai_demo_stop_reading), A_SPEECH_STOP, idx++);
+            if (can_regen) dialog_action(page, epd_get_str(ai_demo_regenerate), A_MSG_REGEN, idx++);
+            if (can_note) dialog_action(page, epd_get_str(ai_demo_save_note), A_MSG_SAVE_NOTE, idx++);
+            dialog_action(page, epd_get_str(ai_demo_cancel), A_DIALOG_CLOSE, idx);
+        }
+        return;
+    }
+    case A_MSG_READ:
+        dialog_close(page);
+        if (!demo_read_message(page->target_message))
+            epd_app_toast(epd_get_str(ai_demo_speech_failed), 2000);
+        break;
+    case A_SPEECH_STOP:
+        dialog_close(page);
+        demo_speech_stop();
+        break;
+    case A_SPEECH_PAUSE:
+        demo_speech_pause_toggle();
+        break;
+    case A_MSG_REGEN:
+    case A_MSG_RESEND:
+        dialog_close(page);
+        if (page->view.profile_id[0] && page->view.model[0]) {
+            if (demo_regenerate(page->target_message)) page->following = true;
+            else epd_app_toast(epd_get_str(ai_demo_busy), 2000);
+        } else {
+            change_mode(page, MODELS);
+        }
+        break;
+    case A_MSG_SAVE_NOTE:
+        dialog_close(page);
+        if (!demo_save_note(page->target_message))
+            epd_app_toast(epd_get_str(ai_demo_busy), 2000);
+        break;
+    case A_MSG_EDIT: {
+        dialog_close(page);
+        char *buf = epd_app_alloc(DEMO_DRAFT_SIZE, EPD_APP_PSRAM);
+        demo_message_meta_t meta;
+        if (buf && demo_message(page->target_message, &meta, 0, buf, DEMO_DRAFT_SIZE)) {
+            set_input(page, buf);
+            page->draft_pending = true;
+            composer_state(page);
+            keyboard_open(page);
+        }
+        epd_app_free(buf);
+        break;
+    }
     case A_DIALOG_CLOSE: {
         bool resize = page->keyboard_open;
         dialog_close(page);
@@ -1045,10 +1273,15 @@ static void act(demo_page_t *page)
         break;
     case A_SELECT_NEW:
         if (demo_new_with(page->selected_profile, page->selected_model)) change_mode(page, CHAT);
+        else {
+            dialog_close(page);
+            epd_app_toast(page->view.busy ? epd_get_str(ai_demo_busy) : epd_get_str(ai_demo_storage), 2000);
+        }
         break;
     case A_KEYBOARD: if (!page->keyboard_open) keyboard_open(page); break;
     case A_VOICE:
         keyboard_open(page);
+        layout(page);
         if (page->keyboard_root) epd_keyboard_open_voice(page->keyboard_root);
         break;
     case A_HIDE_KEYBOARD: keyboard_close(page); break;
@@ -1064,7 +1297,8 @@ void demo_ui_process(void)
     if (page->draft_pending && !save_input(page)) request_ui(page, 100);
     bool changes_session = page->action == A_NEW || page->action == A_OPEN ||
                            page->action == A_SELECT || page->action == A_SELECT_NEW ||
-                           page->action == A_RENAME_SAVE;
+                           page->action == A_RENAME_SAVE || page->action == A_PRUNE_EMPTY ||
+                           page->action == A_CONFIRM_CLEAR_ALL;
     if (page->action != A_NONE && (!page->draft_pending || !changes_session)) {
         act(page);
         if (page_binding != page) return;
@@ -1073,9 +1307,46 @@ void demo_ui_process(void)
     if (!epd_app_refresh_done()) return;
     demo_view_t view;
     if (!demo_snapshot(&view)) { request_ui(page, 100); return; }
+    if (!page->has_snapshot) {
+        page->seen_notice_seq = view.notice_seq;
+        page->has_snapshot = true;
+    } else if (view.notice_seq != page->seen_notice_seq) {
+        page->seen_notice_seq = view.notice_seq;
+        bool en = !strcmp(epd_locale_get(), "en_us");
+        char msg[96];
+        switch (view.notice_code) {
+        case DEMO_NOTICE_NOTE_SAVED:
+            epd_app_toast(epd_get_str(ai_demo_note_saved), 2000);
+            break;
+        case DEMO_NOTICE_NOTE_NO_SD:
+            epd_app_toast(epd_get_str(ai_demo_note_no_sd), 2500);
+            break;
+        case DEMO_NOTICE_NOTE_FAILED:
+            epd_app_toast(epd_get_str(ai_demo_note_failed), 2000);
+            break;
+        case DEMO_NOTICE_PRUNED_EMPTY:
+            if (en)
+                snprintf(msg, sizeof(msg),
+                         view.notice_count == 1u ? "Removed %lu empty chat" : "Removed %lu empty chats",
+                         (unsigned long)view.notice_count);
+            else
+                snprintf(msg, sizeof(msg), "已清理 %lu 条空白对话",
+                         (unsigned long)view.notice_count);
+            epd_app_toast(msg, 2000);
+            break;
+        case DEMO_NOTICE_NO_EMPTY:
+            epd_app_toast(epd_get_str(ai_demo_no_empty_chats), 2000);
+            break;
+        case DEMO_NOTICE_CLEARED_ALL:
+            epd_app_toast(epd_get_str(ai_demo_cleared_all), 2000);
+            break;
+        default: break;
+        }
+    }
     bool switched = page->current_id != view.current_id;
+    bool tool_changed = strcmp(page->view.tool_status, view.tool_status) != 0;
     bool terminal = page->view.busy != view.busy || page->view.generating != view.generating || page->view.error != view.error ||
-                    memcmp(&page->view.failure, &view.failure, sizeof(view.failure));
+                    tool_changed || memcmp(&page->view.failure, &view.failure, sizeof(view.failure));
     if (switched) {
         page->current_id = view.current_id;
         clear_body(page); page->following = true; page->force = true;
@@ -1092,13 +1363,17 @@ void demo_ui_process(void)
         view.speech.output_active != page->view.speech.output_active ||
         view.speech.output.state != page->view.speech.output.state ||
         view.speech.output_error != page->view.speech.output_error ||
+        view.speech_message != page->view.speech_message ||
         view.web_search != page->view.web_search || view.search_available != page->view.search_available ||
-        view.searching != page->view.searching || view.search_failed != page->view.search_failed;
+        view.searching != page->view.searching || view.search_failed != page->view.search_failed ||
+        tool_changed;
+    bool locale_changed = page->locale != epd_locale_revision();
     bool changed_layout = page->scale != epd_ui_scale_revision() ||
-        memcmp(&area, &page->area, sizeof(area)) || page->locale != epd_locale_revision() || terminal ||
+        memcmp(&area, &page->area, sizeof(area)) || locale_changed || terminal ||
         speech_controls || strcmp(page->view.model, view.model);
     bool first_message = !!view.message_count != !!page->view.message_count;
     page->view = view;
+    if (locale_changed && (page->overlay || page->dialog)) dialog_close(page);
     if (changed_layout) { layout(page); page->locale = epd_locale_revision(); }
     else if (first_message) composer_state(page);
     if (page->paint_failed && !switched &&
@@ -1114,6 +1389,7 @@ void demo_ui_process(void)
     }
     enabled(page->new_chat, !view.busy);
     enabled(page->history, !view.busy);
+    enabled(page->history_manage, !view.busy);
     image_source(lv_obj_get_child(page->new_chat, 1), chat_icon(CHAT_ICON_NEW, epd_ui_scale_percent(), !view.busy));
     image_source(lv_obj_get_child(page->history, 1), chat_icon(CHAT_ICON_SESSIONS, epd_ui_scale_percent(), !view.busy));
     enabled(page->model, !view.busy);
@@ -1152,6 +1428,7 @@ void demo_ui_release(void)
     if (!page) return;
     if (page->timer) lv_timer_delete(page->timer);
     page->timer = NULL; page->stopped = true;
+    end_scroll_anim(page);
     keyboard_close(page); dialog_close(page);
     lv_image_set_src(lv_obj_get_child(page->history, 1), NULL);
     lv_image_set_src(lv_obj_get_child(page->new_chat, 1), NULL);
@@ -1182,14 +1459,6 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
         chat_markdown_set_link_handler(open_source);
         gui_app_close_anim(); epd_app_object_init(page->screen); white(page->screen);
         epd_app_input_group(page->screen); epd_app_header(page->screen);
-        page->back = epd_app_back_button_cb(page->screen, clicked, (void *)(uintptr_t)A_BACK);
-        page->title = label(page->screen, epd_get_str(ai_demo_title), 300);
-        lv_obj_set_style_text_color(page->title, lv_color_black(), 0);
-        page->history = icon_button(page->screen, A_HISTORY, CHAT_ICON_SESSIONS);
-        page->new_chat = icon_button(page->screen, A_NEW, CHAT_ICON_NEW);
-        page->header_line = lv_obj_create(page->screen); epd_app_object_init(page->header_line);
-        lv_obj_set_style_bg_color(page->header_line, lv_color_hex(0x666666), 0);
-        lv_obj_set_style_bg_opa(page->header_line, LV_OPA_COVER, 0);
         page->body = lv_obj_create(page->screen); epd_app_object_init(page->body); white(page->body);
         lv_obj_add_flag(page->body, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(page->body, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
@@ -1198,6 +1467,15 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
         lv_obj_add_event_cb(page->body, user_scroll, LV_EVENT_SCROLL, page);
         lv_obj_add_event_cb(page->body, user_scroll, LV_EVENT_SCROLL_BEGIN, page);
         lv_obj_add_event_cb(page->body, user_scroll, LV_EVENT_SCROLL_END, page);
+        page->back = epd_app_back_button_cb(page->screen, clicked, (void *)(uintptr_t)A_BACK);
+        page->title = label(page->screen, epd_get_str(ai_demo_title), 300);
+        lv_obj_set_style_text_color(page->title, lv_color_black(), 0);
+        page->history = icon_button(page->screen, A_HISTORY, CHAT_ICON_SESSIONS);
+        page->new_chat = icon_button(page->screen, A_NEW, CHAT_ICON_NEW);
+        page->history_manage = button(page->screen, epd_get_str(ai_demo_history_manage), A_HISTORY_MANAGE, true);
+        page->header_line = lv_obj_create(page->screen); epd_app_object_init(page->header_line);
+        lv_obj_set_style_bg_color(page->header_line, lv_color_hex(0x666666), 0);
+        lv_obj_set_style_bg_opa(page->header_line, LV_OPA_COVER, 0);
         page->composer = lv_obj_create(page->screen); epd_app_object_init(page->composer); white(page->composer);
         lv_obj_set_style_border_width(page->composer, 3, 0);
         lv_obj_set_style_border_color(page->composer, lv_color_hex(0x333333), 0);
@@ -1228,13 +1506,13 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
         page->force = page->refresh_profiles = true;
         demo_ui_process();
     } else if (message == GUI_APP_MSG_ONPAUSE) {
-        if (page->scroll_anim) { page->scroll_anim = false; epd_app_animation_end(page->screen); }
+        end_scroll_anim(page);
         page->action = A_NONE;
         page->ui_scheduled = false;
         if (page->draft_pending) save_input(page);
         if (page->timer) lv_timer_pause(page->timer);
     } else if (message == GUI_APP_MSG_ONSTOP) {
-        if (page->scroll_anim) { page->scroll_anim = false; epd_app_animation_end(page->screen); }
+        end_scroll_anim(page);
         if (page->draft_pending) save_input(page);
         if (page->timer) lv_timer_delete(page->timer);
         page->timer = NULL; keyboard_close(page); dialog_close(page);

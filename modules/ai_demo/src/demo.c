@@ -1,8 +1,15 @@
 #include "demo.h"
+#include "chat_tools.h"
 #include "platform/epd_memory.h"
 #include "../../common/app_cleanup.h"
 #include "../../common/memory_retry.h"
 #include "storage_file.h"
+#include "system_time.h"
+#ifndef AI_DEMO_HOST_TEST
+#include "frontlight.h"
+#include "platform/epd_app.h"
+#include "platform/epd_locale.h"
+#endif
 #include <rthw.h>
 #include <errno.h>
 #include <dlmodule.h>
@@ -21,10 +28,18 @@
 #define RECORD_MAGIC 0x41494348u
 #define INDEX_MAGIC 0x41494958u
 #define RECORD_VERSION 4u
+#define INDEX_VERSION 5u
 #define DRAFT_DELAY_MS 1000
+#define SPEECH_STREAM_WAKE_MS 40
 #define SPEECH_STACK_BYTES 8192u
+#define DEMO_MAX_TOOL_ROUNDS 5u
 #define READ_START (1u << 8)
 #define READ_STOP (1u << 9)
+#define READ_PAUSE_TOGGLE (1u << 10)
+#define READ_BUSY_RETRY_MAX 5u
+#define UI_OP_NONE 0
+#define UI_OP_READ_STATUS 1
+#define UI_OP_SET_FRONTLIGHT 2
 
 typedef struct {
     uint32_t role, complete, offset, length, native_offset, native_length, revision;
@@ -39,10 +54,38 @@ typedef struct {
     char text[TEXT_BYTES], native[NATIVE_BYTES];
 } demo_record_t;
 typedef struct {
-    uint32_t next_id, current_id, count, auto_read;
+    uint32_t next_id, current_id, count, auto_read, web_search;
     demo_summary_t items[DEMO_MAX_SESSIONS];
 } demo_index_t;
-enum { CMD_SEND = 100, CMD_OPEN, CMD_DELETE, CMD_RENAME, CMD_SELECT, CMD_NEW_WITH };
+
+/* Legacy v4 index layout for seamless migration without losing chat history. */
+typedef struct {
+    demo_id_t id;
+    char title[DEMO_TITLE_SIZE];
+    char profile_id[EPD_AI_ID_SIZE], profile_name[EPD_AI_NAME_SIZE];
+    char model[EPD_AI_MODEL_SIZE];
+    size_t message_count;
+    bool saved;
+} demo_summary_v4_t;
+typedef struct {
+    uint32_t next_id, current_id, count, auto_read;
+    demo_summary_v4_t items[DEMO_MAX_SESSIONS];
+} demo_index_v4_t;
+
+typedef struct {
+    char *native;
+    size_t native_size;
+    size_t tool_count;
+    char *call_ids[EPD_AI_MAX_TOOLS];
+    char *outputs[EPD_AI_MAX_TOOLS];
+    size_t output_sizes[EPD_AI_MAX_TOOLS];
+    bool errors[EPD_AI_MAX_TOOLS];
+} tool_round_t;
+
+enum {
+    CMD_SEND = 100, CMD_OPEN, CMD_DELETE, CMD_RENAME, CMD_SELECT, CMD_NEW_WITH,
+    CMD_REGENERATE, CMD_SAVE_NOTE, CMD_PRUNE_EMPTY, CMD_CLEAR_ALL
+};
 typedef struct {
     int kind;
     demo_id_t id;
@@ -73,6 +116,15 @@ typedef struct {
     volatile bool speech_done;
     bool speech_busy, worker_active, idle_stopping, retired;
     uint32_t read_commands, read_chat, read_message;
+    uint8_t read_busy_retries;
+    bool read_automatic;
+    bool speech_wake_valid;
+    rt_tick_t speech_wake_tick;
+    /* UI-thread device state cache & marshaled hardware ops for AI tools. */
+    chat_ui_device_state_t ui_cache;
+    struct rt_event ui_op_done;
+    bool ui_op_pending, ui_op_ok;
+    int ui_op_kind, ui_op_brightness, ui_op_mode;
 } demo_state_t;
 static demo_state_t *state;
 
@@ -91,6 +143,18 @@ static void changed(void)
 {
     ++state->view.revision;
     epd_service_ui_request(state->service, 0);
+}
+static void publish_notice_locked(demo_notice_t code, uint32_t count)
+{
+    state->view.notice_code = code;
+    state->view.notice_count = count;
+    ++state->view.notice_seq;
+    changed();
+}
+static int64_t current_utc_or_zero(void)
+{
+    int64_t utc = system_time_get_utc();
+    return system_time_utc_valid(utc) ? utc : 0;
 }
 static uint32_t failure_reason(epd_ai_error_t error)
 {
@@ -157,10 +221,12 @@ static int find_id(const demo_index_t *index, demo_id_t id)
         if (index->items[i].id == id) return (int)i;
     return -1;
 }
-static void summary(demo_summary_t *out, const demo_record_t *r, bool saved)
+static void summary(demo_summary_t *out, const demo_record_t *r, bool saved, int64_t updated_utc)
 {
+    int64_t keep = updated_utc ? updated_utc : out->updated_utc;
     memset(out, 0, sizeof(*out));
     out->id = r->id; out->message_count = r->count; out->saved = saved;
+    out->updated_utc = keep;
     strcpy(out->title, r->title); strcpy(out->profile_id, r->profile);
     strcpy(out->profile_name, r->profile_name); strcpy(out->model, r->model);
 }
@@ -173,22 +239,30 @@ static void publish_locked(void)
     strcpy(state->view.profile_name, r->profile_name); strcpy(state->view.model, r->model);
     state->view.saved = !state->dirty && state->save_ok;
     state->view.search_available = false;
+    state->view.tools_available = false;
     for (size_t p = 0; p < state->profile_count; ++p) {
         const epd_ai_profile_t *profile = &state->profiles[p];
-        if (strcmp(profile->id, r->profile) || profile->protocol == EPD_AI_CHAT) continue;
-        for (size_t m = 0; m < profile->model_count; ++m)
-            if (!strcmp(profile->models[m].id, r->model))
-                state->view.search_available = (profile->models[m].capabilities & EPD_AI_CAP_WEB_SEARCH) != 0;
+        if (strcmp(profile->id, r->profile)) continue;
+        for (size_t m = 0; m < profile->model_count; ++m) {
+            if (strcmp(profile->models[m].id, r->model)) continue;
+            uint32_t caps = profile->models[m].capabilities;
+            if (profile->protocol != EPD_AI_CHAT)
+                state->view.search_available = (caps & EPD_AI_CAP_WEB_SEARCH) != 0;
+            state->view.tools_available = (caps & EPD_AI_CAP_TOOLS) != 0;
+        }
     }
-    if (!state->view.search_available) state->view.web_search = false;
+    state->view.web_search = state->view.search_available && (state->index.web_search != 0);
     int i = find_id(&state->index, r->id);
-    if (i >= 0) summary(&state->index.items[i], r, state->view.saved);
+    if (i >= 0) summary(&state->index.items[i], r, state->view.saved, 0);
     changed();
 }
 static void dirty_locked(void)
 {
     if (state->service) (void)epd_service_mark_dirty(state->service);
     state->dirty = true;
+    int i = find_id(&state->index, state->record->id);
+    int64_t now = current_utc_or_zero();
+    if (i >= 0 && now) state->index.items[i].updated_utc = now;
     publish_locked();
 }
 static void status(demo_status_t value, epd_ai_error_t error)
@@ -248,30 +322,63 @@ static demo_id_t unused_id(demo_index_t *index)
     }
     storage_unlock(); return id;
 }
-static bool record_valid(const demo_record_t *r, demo_id_t id)
+static bool payload_valid(const char *data, size_t size, demo_id_t id)
 {
-    if (!id || r->id != id || r->count > DEMO_MAX_MESSAGES || r->used > TEXT_BYTES ||
-        r->native_used > NATIVE_BYTES || r->context_start > r->count || !failure_valid(&r->failure) ||
-        r->status > DEMO_FAILED || r->error > EPD_AI_NOT_FOUND ||
-        !memchr(r->title, 0, sizeof(r->title)) || !memchr(r->profile, 0, sizeof(r->profile)) ||
-        !memchr(r->profile_name, 0, sizeof(r->profile_name)) ||
-        !memchr(r->model, 0, sizeof(r->model)) || !memchr(r->draft, 0, sizeof(r->draft))) return false;
+    size_t head = offsetof(demo_record_t, messages);
+    if (!data || size < head) return false;
+    uint32_t rec_id, count, used, native_used, context_start, rec_status, rec_error;
+    demo_failure_t failure;
+    memcpy(&rec_id, data + offsetof(demo_record_t, id), sizeof(rec_id));
+    memcpy(&count, data + offsetof(demo_record_t, count), sizeof(count));
+    memcpy(&used, data + offsetof(demo_record_t, used), sizeof(used));
+    memcpy(&native_used, data + offsetof(demo_record_t, native_used), sizeof(native_used));
+    memcpy(&context_start, data + offsetof(demo_record_t, context_start), sizeof(context_start));
+    memcpy(&rec_status, data + offsetof(demo_record_t, status), sizeof(rec_status));
+    memcpy(&rec_error, data + offsetof(demo_record_t, error), sizeof(rec_error));
+    memcpy(&failure, data + offsetof(demo_record_t, failure), sizeof(failure));
+    if (!id || rec_id != id || count > DEMO_MAX_MESSAGES || used > TEXT_BYTES ||
+        native_used > NATIVE_BYTES || context_start > count || !failure_valid(&failure) ||
+        rec_status > DEMO_FAILED || rec_error > EPD_AI_NOT_FOUND ||
+        !memchr(data + offsetof(demo_record_t, title), 0, DEMO_TITLE_SIZE) ||
+        !memchr(data + offsetof(demo_record_t, profile), 0, EPD_AI_ID_SIZE) ||
+        !memchr(data + offsetof(demo_record_t, profile_name), 0, EPD_AI_NAME_SIZE) ||
+        !memchr(data + offsetof(demo_record_t, model), 0, EPD_AI_MODEL_SIZE) ||
+        !memchr(data + offsetof(demo_record_t, draft), 0, DEMO_DRAFT_SIZE)) return false;
+    size_t messages = (size_t)count * sizeof(saved_message_t);
+    if (size != head + messages + used + native_used) return false;
+    const char *text = data + head + messages;
     uint32_t end = 0;
-    for (uint32_t i = 0; i < r->count; ++i)
+    for (uint32_t i = 0; i < count; ++i)
     {
-        const saved_message_t *m = &r->messages[i];
-        if (m->role > DEMO_ROLE_ASSISTANT || m->complete > 1 || m->offset != end ||
-            m->offset >= r->used || m->length >= r->used - m->offset ||
-            r->text[m->offset + m->length] || memchr(r->text + m->offset, 0, m->length) ||
-            m->native_offset > r->native_used || m->native_length > r->native_used - m->native_offset ||
-            (m->native_length && (m->role != DEMO_ROLE_ASSISTANT || !m->complete))) return false;
-        end = m->offset + m->length + 1;
+        saved_message_t m;
+        memcpy(&m, data + head + (size_t)i * sizeof(m), sizeof(m));
+        if (m.role > DEMO_ROLE_ASSISTANT || m.complete > 1 || m.offset != end ||
+            m.offset >= used || m.length >= used - m.offset ||
+            text[m.offset + m.length] || memchr(text + m.offset, 0, m.length) ||
+            m.native_offset > native_used || m.native_length > native_used - m.native_offset ||
+            (m.native_length && (m.role != DEMO_ROLE_ASSISTANT || !m.complete))) return false;
+        end = m.offset + m.length + 1;
     }
-    return end == r->used;
+    return end == used;
+}
+static void summary_from_payload(demo_summary_t *out, const char *data, bool saved, int64_t updated_utc)
+{
+    int64_t keep = updated_utc ? updated_utc : out->updated_utc;
+    uint32_t rec_id = 0, count = 0;
+    memcpy(&rec_id, data + offsetof(demo_record_t, id), sizeof(rec_id));
+    memcpy(&count, data + offsetof(demo_record_t, count), sizeof(count));
+    memset(out, 0, sizeof(*out));
+    out->id = rec_id; out->message_count = count; out->saved = saved;
+    out->updated_utc = keep;
+    strcpy(out->title, data + offsetof(demo_record_t, title));
+    strcpy(out->profile_id, data + offsetof(demo_record_t, profile));
+    strcpy(out->profile_name, data + offsetof(demo_record_t, profile_name));
+    strcpy(out->model, data + offsetof(demo_record_t, model));
 }
 static bool index_valid(const demo_index_t *index)
 {
-    if (!index->next_id || index->auto_read > 1 || index->count > DEMO_MAX_SESSIONS ||
+    if (!index->next_id || index->auto_read > 1 || index->web_search > 1 ||
+        index->count > DEMO_MAX_SESSIONS ||
         (index->count && find_id(index, index->current_id) < 0) ||
         (!index->count && index->current_id)) return false;
     for (uint32_t i = 0; i < index->count; ++i)
@@ -286,14 +393,15 @@ static bool index_valid(const demo_index_t *index)
 }
 /* storage_record framing consists of four uint32_t fields. The payload is
  * length-checked before allocation; record_load verifies its framing and CRC. */
-static void *load_payload(const char *path, uint32_t magic, size_t minimum, size_t maximum, size_t *size)
+static void *load_payload_ver(const char *path, uint32_t magic, uint32_t version,
+                              size_t minimum, size_t maximum, size_t *size)
 {
     struct stat info;
     if (!storage_file_recover(path) || stat(path, &info) || info.st_size < 16 ||
         (uint64_t)info.st_size - 16 < minimum || (uint64_t)info.st_size - 16 > maximum) return NULL;
     *size = (size_t)info.st_size - 16;
     void *data = epd_app_alloc(*size, EPD_APP_PSRAM);
-    if (data && !storage_record_load(path, magic, RECORD_VERSION, data, *size))
+    if (data && !storage_record_load(path, magic, version, data, *size))
     { epd_app_free(data); data = NULL; }
     return data;
 }
@@ -309,16 +417,50 @@ static bool save_record(const char *path, const demo_record_t *r)
     bool ok = storage_record_save(path, RECORD_MAGIC, RECORD_VERSION, data, size);
     epd_app_free(data); return ok;
 }
-static bool load_index(const char *path, demo_index_t *index)
+static bool load_index(const char *path, demo_index_t *index, bool *migrated)
 {
+    if (migrated) *migrated = false;
     size_t head = offsetof(demo_index_t, items), size = 0;
-    char *data = load_payload(path, INDEX_MAGIC, head, sizeof(*index), &size);
+    char *data = load_payload_ver(path, INDEX_MAGIC, INDEX_VERSION, head, sizeof(*index), &size);
+    if (data)
+    {
+        memset(index, 0, sizeof(*index)); memcpy(index, data, head);
+        bool ok = index->count <= DEMO_MAX_SESSIONS && size == head + index->count * sizeof(demo_summary_t);
+        if (ok) { memcpy(index->items, data + head, size - head); ok = index_valid(index); }
+        if (!ok) { memset(index, 0, sizeof(*index)); index->next_id = 1; }
+        epd_app_free(data); return ok;
+    }
+    /* Seamless v4 migration: preserve all existing chat sessions and auto_read. */
+    size_t head_v4 = offsetof(demo_index_v4_t, items);
+    data = load_payload_ver(path, INDEX_MAGIC, RECORD_VERSION, head_v4, sizeof(demo_index_v4_t), &size);
     if (!data) return false;
-    memset(index, 0, sizeof(*index)); memcpy(index, data, head);
-    bool ok = index->count <= DEMO_MAX_SESSIONS && size == head + index->count * sizeof(demo_summary_t);
-    if (ok) { memcpy(index->items, data + head, size - head); ok = index_valid(index); }
+    demo_index_v4_t *v4 = epd_app_alloc(sizeof(*v4), EPD_APP_PSRAM);
+    if (!v4) { epd_app_free(data); return false; }
+    memset(v4, 0, sizeof(*v4)); memcpy(v4, data, head_v4);
+    bool ok = v4->count <= DEMO_MAX_SESSIONS && size == head_v4 + v4->count * sizeof(demo_summary_v4_t);
+    if (ok) {
+        memcpy(v4->items, data + head_v4, size - head_v4);
+        memset(index, 0, sizeof(*index));
+        index->next_id = v4->next_id;
+        index->current_id = v4->current_id;
+        index->count = v4->count;
+        index->auto_read = v4->auto_read;
+        index->web_search = 0;
+        for (uint32_t i = 0; i < v4->count; ++i) {
+            index->items[i].id = v4->items[i].id;
+            memcpy(index->items[i].title, v4->items[i].title, sizeof(index->items[i].title));
+            memcpy(index->items[i].profile_id, v4->items[i].profile_id, sizeof(index->items[i].profile_id));
+            memcpy(index->items[i].profile_name, v4->items[i].profile_name, sizeof(index->items[i].profile_name));
+            memcpy(index->items[i].model, v4->items[i].model, sizeof(index->items[i].model));
+            index->items[i].message_count = v4->items[i].message_count;
+            index->items[i].saved = v4->items[i].saved;
+            index->items[i].updated_utc = 0;
+        }
+        ok = index_valid(index);
+    }
     if (!ok) { memset(index, 0, sizeof(*index)); index->next_id = 1; }
-    epd_app_free(data); return ok;
+    else if (migrated) *migrated = true;
+    epd_app_free(v4); epd_app_free(data); return ok;
 }
 static bool persist(const demo_record_t *r, const demo_index_t *index)
 {
@@ -333,36 +475,49 @@ static bool persist(const demo_record_t *r, const demo_index_t *index)
     if (ok)
     {
         path_for(path, 0);
-        ok = storage_record_save(path, INDEX_MAGIC, RECORD_VERSION, index,
+        ok = storage_record_save(path, INDEX_MAGIC, INDEX_VERSION, index,
                                  offsetof(demo_index_t, items) + index->count * sizeof(demo_summary_t));
     }
     storage_unlock(); return ok;
 }
-static demo_record_t *load_record(demo_id_t id)
+static bool persist_payload(demo_id_t id, const void *payload, size_t size, const demo_index_t *index)
 {
-    demo_record_t *r = worker_alloc(sizeof(*r));
-    if (!r) return NULL;
-    char path[STORAGE_PATH_MAX]; path_for(path, id);
+    char path[STORAGE_PATH_MAX];
     storage_lock();
-    size_t head = offsetof(demo_record_t, messages), size = 0;
-    char *data = storage_valid() ? load_payload(path, RECORD_MAGIC, head, sizeof(*r), &size) : NULL;
-    storage_unlock();
-    bool ok = data != NULL;
-    memset(r, 0, sizeof(*r));
+    bool ok = storage_valid();
+    if (ok && payload)
+    {
+        path_for(path, id);
+        ok = storage_record_save(path, RECORD_MAGIC, RECORD_VERSION, payload, size);
+    }
     if (ok)
     {
-        memcpy(r, data, head);
-        size_t messages = r->count <= DEMO_MAX_MESSAGES ? r->count * sizeof(saved_message_t) : 0;
-        ok = r->count <= DEMO_MAX_MESSAGES && r->used <= TEXT_BYTES && r->native_used <= NATIVE_BYTES &&
-             size == head + messages + r->used + r->native_used;
-        if (ok)
-        {
-            memcpy(r->messages, data + head, messages); memcpy(r->text, data + head + messages, r->used);
-            memcpy(r->native, data + head + messages + r->used, r->native_used);
-        }
+        path_for(path, 0);
+        ok = storage_record_save(path, INDEX_MAGIC, INDEX_VERSION, index,
+                                 offsetof(demo_index_t, items) + index->count * sizeof(demo_summary_t));
     }
-    epd_app_free(data);
-    if (!ok || !record_valid(r, id)) { epd_app_free(r); return NULL; }
+    storage_unlock(); return ok;
+}
+static char *load_record_payload(demo_id_t id, size_t *size)
+{
+    char path[STORAGE_PATH_MAX]; path_for(path, id);
+    storage_lock();
+    size_t head = offsetof(demo_record_t, messages);
+    char *data = storage_valid() ? load_payload_ver(path, RECORD_MAGIC, RECORD_VERSION, head, sizeof(demo_record_t), size) : NULL;
+    storage_unlock();
+    if (!data) return NULL;
+    if (!payload_valid(data, *size, id)) { epd_app_free(data); return NULL; }
+    return data;
+}
+static bool unpack_record_locked(demo_record_t *r, const char *data, size_t size)
+{
+    size_t head = offsetof(demo_record_t, messages);
+    (void)size;
+    memcpy(r, data, head);
+    size_t messages = (size_t)r->count * sizeof(saved_message_t);
+    if (messages) memcpy(r->messages, data + head, messages);
+    if (r->used) memcpy(r->text, data + head + messages, r->used);
+    if (r->native_used) memcpy(r->native, data + head + messages + r->used, r->native_used);
     /* A persisted in-flight reply becomes an explicit retry, never a POST. */
     if (r->status == DEMO_RUNNING)
     {
@@ -370,8 +525,9 @@ static demo_record_t *load_record(demo_id_t id)
         memset(&r->failure, 0, sizeof(r->failure));
         r->failure.reason = DEMO_REASON_OTHER; r->failure.status = EPD_AI_CANCELLED;
         failure_stage(&r->failure, DEMO_PHASE_RESTORE, "restore");
+        return true;
     }
-    return r;
+    return false;
 }
 static demo_index_t *copy_index(void)
 {
@@ -405,7 +561,7 @@ static bool save_current(void)
     if (next && state->record->id)
     {
         int i = find_id(next, state->record->id);
-        if (i >= 0) summary(&next->items[i], state->record, true);
+        if (i >= 0) summary(&next->items[i], state->record, true, 0);
         ok = persist(state->record, next);
     }
     epd_app_free(next);
@@ -422,19 +578,18 @@ static bool save_current(void)
     app_work_cleanup_leave(previous);
     return ok;
 }
-static void install_record(demo_record_t *r, const demo_index_t *index)
+static void install_current_locked(const demo_index_t *index)
 {
-    lock();
-    demo_record_t *old = state->record;
-    state->record = r; state->index = *index;
+    demo_record_t *r = state->record;
+    state->index = *index;
     state->view.auto_read = index->auto_read != 0;
     state->view.searching = state->view.search_failed = false;
+    state->view.tool_status[0] = 0;
     state->dirty = state->draft_pending = false; state->save_ok = true;
     strcpy(state->view.draft, r->draft); ++state->draft_revision;
     for (uint32_t i = 0; i < r->count; ++i) r->messages[i].revision = ++state->message_revision;
     restore_status_locked();
-    publish_locked(); unlock();
-    epd_app_free(old);
+    publish_locked();
 }
 static epd_ai_error_t refresh_profiles(void)
 {
@@ -480,51 +635,102 @@ static epd_ai_error_t new_session(const char *id, const char *model)
 {
     if (state->index.count >= DEMO_MAX_SESSIONS || state->index.next_id == UINT32_MAX) return EPD_AI_LIMIT;
     if (!save_current()) return EPD_AI_STORAGE;
-    demo_record_t *r = epd_app_alloc(sizeof(*r), EPD_APP_PSRAM);
+    size_t head = offsetof(demo_record_t, messages);
+    char *buf = epd_app_alloc(head, EPD_APP_PSRAM);
     demo_index_t *next = copy_index();
-    if (!r || !next) { epd_app_free(r); epd_app_free(next); return EPD_AI_NO_MEMORY; }
-    memset(r, 0, sizeof(*r)); r->id = unused_id(next); r->status = DEMO_READY;
-    if (!r->id) { epd_app_free(r); epd_app_free(next); return EPD_AI_STORAGE; }
-    epd_ai_error_t error = set_selection(r, id, model);
+    if (!buf || !next) { epd_app_free(buf); epd_app_free(next); return EPD_AI_NO_MEMORY; }
+    memset(buf, 0, head);
+    demo_id_t new_id = unused_id(next);
+    if (!new_id) { epd_app_free(buf); epd_app_free(next); return EPD_AI_STORAGE; }
+    uint32_t rec_status = DEMO_READY;
+    memcpy(buf + offsetof(demo_record_t, id), &new_id, sizeof(new_id));
+    memcpy(buf + offsetof(demo_record_t, status), &rec_status, sizeof(rec_status));
+    epd_ai_error_t error = EPD_AI_OK;
+    if (id[0] || model[0])
+    {
+        epd_ai_profile_t profile;
+        const epd_ai_model_t *selected = NULL;
+        error = epd_ai_profile_get(state->service, id, &profile);
+        if (error == EPD_AI_OK) error = select_model(&profile, model, &selected);
+        if (error == EPD_AI_OK)
+        {
+            strcpy(buf + offsetof(demo_record_t, profile), id);
+            strcpy(buf + offsetof(demo_record_t, profile_name), profile.name);
+            strcpy(buf + offsetof(demo_record_t, model), model);
+            memcpy(buf + offsetof(demo_record_t, identity), &profile.identity_revision,
+                   sizeof(profile.identity_revision));
+        }
+    }
     if (error == EPD_AI_OK)
     {
-        next->current_id = r->id; summary(&next->items[next->count++], r, true);
-        if (!persist(r, next)) error = EPD_AI_STORAGE;
+        next->current_id = new_id;
+        memset(&next->items[next->count], 0, sizeof(next->items[0]));
+        summary_from_payload(&next->items[next->count++], buf, true, current_utc_or_zero());
+        if (!persist_payload(new_id, buf, head, next)) error = EPD_AI_STORAGE;
     }
-    if (error == EPD_AI_OK) install_record(r, next); else epd_app_free(r);
-    epd_app_free(next); return error;
+    if (error == EPD_AI_OK)
+    {
+        lock();
+        memcpy(state->record, buf, head);
+        install_current_locked(next);
+        unlock();
+    }
+    epd_app_free(buf); epd_app_free(next); return error;
 }
 static epd_ai_error_t open_session(demo_id_t id)
 {
     if (find_id(&state->index, id) < 0) return EPD_AI_NOT_FOUND;
     if (!save_current()) return EPD_AI_STORAGE;
     if (state->record->id == id) return EPD_AI_OK;
-    demo_record_t *r = load_record(id);
+    size_t size = 0;
+    char *data = load_record_payload(id, &size);
     demo_index_t *next = copy_index();
-    if (!r || !next) { epd_app_free(r); epd_app_free(next); return EPD_AI_STORAGE; }
+    if (!data || !next) { epd_app_free(data); epd_app_free(next); return EPD_AI_STORAGE; }
     next->current_id = id;
-    summary(&next->items[find_id(next, id)], r, true);
+    summary_from_payload(&next->items[find_id(next, id)], data, true, 0);
     bool ok = persist(NULL, next);
-    if (ok) install_record(r, next); else epd_app_free(r);
-    epd_app_free(next); return ok ? EPD_AI_OK : EPD_AI_STORAGE;
+    if (ok)
+    {
+        lock();
+        bool normalized = unpack_record_locked(state->record, data, size);
+        install_current_locked(next);
+        if (normalized) dirty_locked();
+        unlock();
+    }
+    epd_app_free(data); epd_app_free(next); return ok ? EPD_AI_OK : EPD_AI_STORAGE;
 }
 static epd_ai_error_t rename_session(demo_id_t id, const char *title)
 {
     int i = find_id(&state->index, id);
     if (i < 0) return EPD_AI_NOT_FOUND;
     if (!save_current()) return EPD_AI_STORAGE;
-    demo_record_t *r = load_record(id);
+    size_t size = 0;
+    char *data = load_record_payload(id, &size);
     demo_index_t *next = copy_index();
-    if (!r || !next) { epd_app_free(r); epd_app_free(next); return EPD_AI_STORAGE; }
-    strcpy(r->title, title); summary(&next->items[i], r, true);
-    bool ok = persist(r, next);
-    if (ok && id == state->record->id) install_record(r, next);
-    else
+    if (!data || !next) { epd_app_free(data); epd_app_free(next); return EPD_AI_STORAGE; }
+    memset(data + offsetof(demo_record_t, title), 0, DEMO_TITLE_SIZE);
+    strcpy(data + offsetof(demo_record_t, title), title);
+    summary_from_payload(&next->items[i], data, true, current_utc_or_zero());
+    bool ok = persist_payload(id, data, size, next);
+    if (ok)
     {
-        if (ok) { lock(); state->index = *next; changed(); unlock(); }
-        epd_app_free(r);
+        lock();
+        if (id == state->record->id)
+        {
+            memset(state->record->title, 0, sizeof(state->record->title));
+            strcpy(state->record->title, title);
+            state->index = *next;
+            state->save_ok = true;
+            publish_locked();
+        }
+        else
+        {
+            state->index = *next;
+            changed();
+        }
+        unlock();
     }
-    epd_app_free(next); return ok ? EPD_AI_OK : EPD_AI_STORAGE;
+    epd_app_free(data); epd_app_free(next); return ok ? EPD_AI_OK : EPD_AI_STORAGE;
 }
 static bool remove_session_file(demo_id_t id)
 {
@@ -542,6 +748,25 @@ static bool remove_session_file(demo_id_t id)
     }
     storage_unlock(); return ok;
 }
+static bool finish_index_persist(const demo_index_t *next)
+{
+    bool ok = persist(NULL, next);
+    lock();
+    state->save_ok = ok;
+    if (!ok)
+    {
+        state->view.status = DEMO_FAILED;
+        state->view.error = EPD_AI_STORAGE;
+        dirty_locked();
+    }
+    else
+    {
+        if (state->view.error == EPD_AI_STORAGE) restore_status_locked();
+        publish_locked();
+    }
+    unlock();
+    return ok;
+}
 static epd_ai_error_t delete_session(demo_id_t id)
 {
     int i = find_id(&state->index, id);
@@ -550,40 +775,184 @@ static epd_ai_error_t delete_session(demo_id_t id)
     if (!next) return EPD_AI_NO_MEMORY;
     memmove(&next->items[i], &next->items[i + 1], (next->count - (unsigned)i - 1) * sizeof(next->items[0]));
     --next->count;
-    demo_record_t *replacement = NULL;
-    if (id == state->record->id)
+    bool deleting_current = (id == state->record->id);
+    char *replacement_payload = NULL;
+    size_t replacement_size = 0;
+    demo_id_t replacement_id = 0;
+    if (deleting_current)
     {
         if (next->count)
-        { next->current_id = next->items[0].id; replacement = load_record(next->current_id); }
-        else if (next->next_id != UINT32_MAX)
         {
-            replacement = epd_app_alloc(sizeof(*replacement), EPD_APP_PSRAM);
-            if (replacement)
-            {
-                memset(replacement, 0, sizeof(*replacement)); replacement->status = DEMO_READY;
-                replacement->id = unused_id(next);
-                if (!replacement->id) { epd_app_free(replacement); replacement = NULL; }
-                else
-                {
-                    next->current_id = replacement->id;
-                    summary(&next->items[next->count++], replacement, true);
-                }
-            }
+            next->current_id = next->items[0].id;
+            replacement_payload = load_record_payload(next->current_id, &replacement_size);
+            if (!replacement_payload) { epd_app_free(next); return EPD_AI_STORAGE; }
+            summary_from_payload(&next->items[0], replacement_payload, true, 0);
         }
-        if (!replacement) { epd_app_free(next); return EPD_AI_STORAGE; }
+        else
+        {
+            if (next->next_id != UINT32_MAX) replacement_id = unused_id(next);
+            if (!replacement_id) { epd_app_free(next); return EPD_AI_STORAGE; }
+            next->current_id = replacement_id;
+        }
     }
     /* The user explicitly confirmed this deletion. Free its storage before
      * writing the index, so a full volume can be recovered inside the app. */
     bool ok = remove_session_file(id);
     if (ok)
     {
-        if (replacement) install_record(replacement, next);
-        else { lock(); state->index = *next; changed(); unlock(); }
-        lock(); dirty_locked(); unlock();
-        ok = save_current();
+        bool need_save_record = false;
+        if (deleting_current)
+        {
+            lock();
+            if (replacement_payload)
+            {
+                need_save_record = unpack_record_locked(state->record, replacement_payload, replacement_size);
+                install_current_locked(next);
+                if (need_save_record) dirty_locked();
+            }
+            else
+            {
+                /* Preserve selected profile/model when replacing the last session. */
+                char keep_profile[EPD_AI_ID_SIZE], keep_pname[EPD_AI_NAME_SIZE], keep_model[EPD_AI_MODEL_SIZE];
+                uint32_t keep_identity = state->record->identity;
+                strcpy(keep_profile, state->record->profile);
+                strcpy(keep_pname, state->record->profile_name);
+                strcpy(keep_model, state->record->model);
+                memset(state->record, 0, offsetof(demo_record_t, messages));
+                state->record->id = replacement_id;
+                state->record->status = DEMO_READY;
+                state->record->identity = keep_identity;
+                strcpy(state->record->profile, keep_profile);
+                strcpy(state->record->profile_name, keep_pname);
+                strcpy(state->record->model, keep_model);
+                memset(&next->items[next->count], 0, sizeof(next->items[0]));
+                summary(&next->items[next->count++], state->record, true, current_utc_or_zero());
+                install_current_locked(next);
+                dirty_locked();
+                need_save_record = true;
+            }
+            unlock();
+            epd_app_free(replacement_payload);
+            replacement_payload = NULL;
+        }
+        else
+        {
+            lock();
+            need_save_record = state->dirty;
+            state->index = *next;
+            if (need_save_record) dirty_locked();
+            else changed();
+            unlock();
+        }
+        ok = need_save_record ? save_current() : finish_index_persist(next);
     }
-    else epd_app_free(replacement);
+    epd_app_free(replacement_payload);
     epd_app_free(next); return ok ? EPD_AI_OK : EPD_AI_STORAGE;
+}
+static epd_ai_error_t prune_empty_sessions(void)
+{
+    if (!save_current()) return EPD_AI_STORAGE;
+    demo_index_t *next = copy_index();
+    if (!next) return EPD_AI_NO_MEMORY;
+
+    uint32_t non_empty = 0;
+    for (uint32_t i = 0; i < next->count; ++i)
+        if (next->items[i].message_count > 0) ++non_empty;
+
+    /* If all sessions are empty, retain current_id (or item 0) so 1 session remains. */
+    demo_id_t keep_empty_id = non_empty ? 0 : (next->current_id ? next->current_id :
+                              (next->count ? next->items[0].id : 0));
+    uint32_t pruned = 0;
+    bool current_removed = false;
+    uint32_t dst = 0;
+    for (uint32_t i = 0; i < next->count; ++i) {
+        demo_summary_t item = next->items[i];
+        bool is_empty = item.message_count == 0;
+        if (is_empty && item.id != keep_empty_id) {
+            if (remove_session_file(item.id)) {
+                ++pruned;
+                if (item.id == state->record->id) current_removed = true;
+                continue;
+            }
+        }
+        next->items[dst++] = item;
+    }
+    next->count = dst;
+
+    if (!pruned) {
+        epd_app_free(next);
+        lock(); publish_notice_locked(DEMO_NOTICE_NO_EMPTY, 0); unlock();
+        return EPD_AI_OK;
+    }
+
+    bool ok = true;
+    if (current_removed && next->count) {
+        next->current_id = next->items[0].id;
+        size_t sz = 0;
+        char *payload = load_record_payload(next->current_id, &sz);
+        if (!payload) { epd_app_free(next); return EPD_AI_STORAGE; }
+        summary_from_payload(&next->items[0], payload, true, 0);
+        ok = persist(NULL, next);
+        if (ok) {
+            lock();
+            bool normalized = unpack_record_locked(state->record, payload, sz);
+            install_current_locked(next);
+            if (normalized) dirty_locked();
+            publish_notice_locked(DEMO_NOTICE_PRUNED_EMPTY, pruned);
+            unlock();
+            if (normalized) ok = save_current();
+        }
+        epd_app_free(payload);
+    } else {
+        lock();
+        state->index = *next;
+        publish_notice_locked(DEMO_NOTICE_PRUNED_EMPTY, pruned);
+        unlock();
+        ok = finish_index_persist(next);
+    }
+    epd_app_free(next);
+    return ok ? EPD_AI_OK : EPD_AI_STORAGE;
+}
+static epd_ai_error_t clear_all_sessions(void)
+{
+    demo_index_t *next = copy_index();
+    if (!next) return EPD_AI_NO_MEMORY;
+
+    char keep_profile[EPD_AI_ID_SIZE], keep_pname[EPD_AI_NAME_SIZE], keep_model[EPD_AI_MODEL_SIZE];
+    uint32_t keep_identity = 0;
+    lock();
+    strcpy(keep_profile, state->record->profile);
+    strcpy(keep_pname, state->record->profile_name);
+    strcpy(keep_model, state->record->model);
+    keep_identity = state->record->identity;
+    unlock();
+
+    uint32_t removed = 0;
+    for (uint32_t i = 0; i < next->count; ++i) {
+        if (remove_session_file(next->items[i].id)) ++removed;
+    }
+    next->count = 0;
+    demo_id_t new_id = (next->next_id != UINT32_MAX) ? unused_id(next) : 0;
+    if (!new_id) { epd_app_free(next); return EPD_AI_STORAGE; }
+    next->current_id = new_id;
+
+    lock();
+    memset(state->record, 0, offsetof(demo_record_t, messages));
+    state->record->id = new_id;
+    state->record->status = DEMO_READY;
+    state->record->identity = keep_identity;
+    strcpy(state->record->profile, keep_profile);
+    strcpy(state->record->profile_name, keep_pname);
+    strcpy(state->record->model, keep_model);
+    memset(&next->items[0], 0, sizeof(next->items[0]));
+    summary(&next->items[0], state->record, true, current_utc_or_zero());
+    next->count = 1;
+    install_current_locked(next);
+    dirty_locked();
+    publish_notice_locked(DEMO_NOTICE_CLEARED_ALL, removed);
+    unlock();
+    epd_app_free(next);
+    return save_current() ? EPD_AI_OK : EPD_AI_STORAGE;
 }
 
 static size_t utf8_prefix(const char *text, size_t size, size_t capacity)
@@ -608,6 +977,40 @@ static saved_message_t *append_message(demo_role_t role, const char *text, size_
     r->used += (uint32_t)size; r->text[r->used++] = 0;
     return m;
 }
+static bool speech_chunk_has_boundary(const char *msg, size_t old_len, size_t new_len)
+{
+    if (old_len > 0 && new_len > old_len) {
+        unsigned char prev = (unsigned char)msg[old_len - 1];
+        unsigned char cur = (unsigned char)msg[old_len];
+        if ((prev == '.' || prev == '!' || prev == '?') &&
+            (cur == ' ' || cur == '\t' || cur == '\r' || cur == '\n'))
+            return true;
+    }
+    for (size_t i = old_len; i < new_len; ++i) {
+        unsigned char c = (unsigned char)msg[i];
+        if (c == '\n' || c == '.' || c == '!' || c == '?') return true;
+        if (i >= 2) {
+            unsigned char b0 = (unsigned char)msg[i - 2];
+            unsigned char b1 = (unsigned char)msg[i - 1];
+            /* UTF-8: 。(E3 80 82), ！(EF BC 81), ？(EF BC 9F) */
+            if ((b0 == 0xE3 && b1 == 0x80 && c == 0x82) ||
+                (b0 == 0xEF && b1 == 0xBC && (c == 0x81 || c == 0x9F)))
+                return true;
+        }
+    }
+    return false;
+}
+static void speech_wake_active_locked(bool immediate)
+{
+    if (!state->view.speech.output_active && !(state->read_commands & READ_START)) return;
+    rt_tick_t now = rt_tick_get();
+    if (!immediate && state->speech_wake_valid &&
+        (int32_t)(now - state->speech_wake_tick) < (int32_t)rt_tick_from_millisecond(SPEECH_STREAM_WAKE_MS))
+        return;
+    state->speech_wake_tick = now;
+    state->speech_wake_valid = true;
+    rt_event_send(&state->speech_wakeup, 1);
+}
 static bool on_event(const epd_ai_event_t *event, void *user)
 {
     (void)user;
@@ -619,6 +1022,13 @@ static bool on_event(const epd_ai_event_t *event, void *user)
         if (event->kind == EPD_AI_EVENT_SEARCH_ERROR) state->view.search_failed = true;
         changed(); unlock(); return true;
     }
+    if (event->kind == EPD_AI_EVENT_TOOL_START) {
+        lock();
+        chat_tools_status_text(event->tool_name,
+                               state->ui_cache.locale[0] ? state->ui_cache.locale : "zh_cn",
+                               state->view.tool_status, sizeof(state->view.tool_status));
+        changed(); unlock(); return true;
+    }
     if (event->kind != EPD_AI_EVENT_TEXT) return true;
     lock();
     demo_record_t *r = state->record;
@@ -627,10 +1037,13 @@ static bool on_event(const epd_ai_event_t *event, void *user)
     { unlock(); return false; }
     if (event->text_size)
     {
+        if (state->view.tool_status[0]) state->view.tool_status[0] = 0;
+        size_t old_len = m->length;
         memcpy(r->text + m->offset + m->length, event->text, event->text_size);
         m->length += (uint32_t)event->text_size; r->used += (uint32_t)event->text_size;
         r->text[r->used - 1] = 0; m->revision = ++state->message_revision;
         dirty_locked();
+        speech_wake_active_locked(speech_chunk_has_boundary(r->text + m->offset, old_len, m->length));
     }
     unlock(); return true;
 }
@@ -678,9 +1091,157 @@ static void read_current_locked(void)
     const saved_message_t *message = &r->messages[r->count - 1];
     if (message->role != DEMO_ROLE_ASSISTANT || message->complete) return;
     state->read_chat = r->id; state->read_message = r->count - 1;
-    state->read_commands |= READ_START;
+    state->read_automatic = true;
+    state->read_commands = (state->read_commands & READ_STOP) | READ_START;
+    state->read_busy_retries = 0;
+    state->speech_wake_valid = false;
     rt_event_send(&state->speech_wakeup, 1);
 }
+
+/* ---------- UI-Thread Hardware Sync for Tools ---------- */
+
+static void ui_device_sync_on_ui_thread(void)
+{
+#ifndef AI_DEMO_HOST_TEST
+    if (!state) return;
+    int op = UI_OP_NONE, bright = -1, mode = -1;
+    if (rt_mutex_take(state->lock, 0) != RT_EOK) return;
+    if (state->ui_op_pending) {
+        op = state->ui_op_kind;
+        bright = state->ui_op_brightness;
+        mode = state->ui_op_mode;
+    }
+    unlock();
+
+    bool op_ok = true;
+    if (op == UI_OP_SET_FRONTLIGHT) {
+        if (bright >= 0 && bright <= 100) op_ok = frontlight_commit((uint8_t)bright) && op_ok;
+        if (mode >= 0 && mode < FRONTLIGHT_MODE_COUNT) op_ok = frontlight_set_mode((frontlight_mode_t)mode) && op_ok;
+    }
+
+    epd_app_status_t app_st = {0};
+    epd_app_status(&app_st);
+    frontlight_snapshot_t fl = {0};
+    frontlight_get(&fl);
+    const char *loc = epd_locale_get();
+
+    if (rt_mutex_take(state->lock, RT_WAITING_FOREVER) == RT_EOK) {
+        state->ui_cache.valid = true;
+        state->ui_cache.battery_percent = app_st.battery_percent;
+        state->ui_cache.frontlight_available = fl.available && fl.initialized;
+        state->ui_cache.frontlight_mode_available = fl.mode_available;
+        state->ui_cache.frontlight_percent = fl.output_valid ? fl.output_percent : fl.committed_percent;
+        state->ui_cache.frontlight_mode = (uint8_t)fl.mode;
+        snprintf(state->ui_cache.locale, sizeof(state->ui_cache.locale), "%s", (loc && *loc) ? loc : "zh_cn");
+        if (op != UI_OP_NONE && state->ui_op_pending) {
+            state->ui_op_ok = op_ok;
+            state->ui_op_pending = false;
+            state->ui_op_kind = UI_OP_NONE;
+            rt_event_send(&state->ui_op_done, 1);
+        }
+        unlock();
+    }
+#endif
+}
+
+static bool run_ui_device_op(int kind, int brightness, int mode, chat_ui_device_state_t *out)
+{
+#ifdef AI_DEMO_HOST_TEST
+    lock();
+    if (kind == UI_OP_SET_FRONTLIGHT) {
+        if (brightness >= 0 && brightness <= 100) state->ui_cache.frontlight_percent = (uint8_t)brightness;
+        if (mode >= 0 && mode < 3) state->ui_cache.frontlight_mode = (uint8_t)mode;
+    }
+    if (out) *out = state->ui_cache;
+    bool ok = state->ui_cache.valid;
+    unlock();
+    return ok;
+#else
+    if (!state || !state->service) return false;
+    lock();
+    state->ui_op_kind = kind;
+    state->ui_op_brightness = brightness;
+    state->ui_op_mode = mode;
+    state->ui_op_ok = false;
+    state->ui_op_pending = true;
+    rt_uint32_t dummy = 0;
+    (void)rt_event_recv(&state->ui_op_done, 1, RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, 0, &dummy);
+    epd_service_t *svc = state->service;
+    unlock();
+
+    epd_service_ui_request(svc, 0);
+
+    bool completed = false;
+    for (unsigned step = 0; step < 15 && !cancelled(); ++step) {
+        rt_uint32_t recv = 0;
+        if (rt_event_recv(&state->ui_op_done, 1, RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+                          rt_tick_from_millisecond(100), &recv) == RT_EOK) {
+            completed = true;
+            break;
+        }
+    }
+
+    lock();
+    bool ok = completed ? state->ui_op_ok : (kind == UI_OP_READ_STATUS && state->ui_cache.valid);
+    if (!completed) {
+        state->ui_op_pending = false;
+        state->ui_op_kind = UI_OP_NONE;
+    }
+    if (out) *out = state->ui_cache;
+    unlock();
+    return ok;
+#endif
+}
+
+static bool tool_read_ui_state(void *user, chat_ui_device_state_t *out)
+{
+    (void)user;
+    return run_ui_device_op(UI_OP_READ_STATUS, -1, -1, out);
+}
+
+static bool tool_set_frontlight(void *user, int brightness, int mode, chat_ui_device_state_t *out)
+{
+    (void)user;
+    return run_ui_device_op(UI_OP_SET_FRONTLIGHT, brightness, mode, out);
+}
+
+static bool tool_cancelled_cb(void *user)
+{
+    (void)user;
+    return cancelled();
+}
+
+static void free_tool_rounds(tool_round_t *rounds, size_t count)
+{
+    if (!rounds) return;
+    for (size_t i = 0; i < count; ++i) {
+        epd_app_free(rounds[i].native);
+        for (size_t k = 0; k < EPD_AI_MAX_TOOLS; ++k) {
+            epd_app_free(rounds[i].call_ids[k]);
+            epd_app_free(rounds[i].outputs[k]);
+        }
+    }
+    epd_app_free(rounds);
+}
+
+static void rollback_trailing_assistant_locked(uint32_t user_index)
+{
+    demo_record_t *r = state->record;
+    if (user_index >= r->count) return;
+    r->count = user_index + 1;
+    r->used = r->messages[user_index].offset + r->messages[user_index].length + 1;
+    if (r->used > 0 && r->used <= TEXT_BYTES) r->text[r->used - 1] = 0;
+    uint32_t native_used = 0;
+    for (uint32_t i = 0; i < r->count; ++i) {
+        if (r->messages[i].native_length) {
+            uint32_t end = r->messages[i].native_offset + r->messages[i].native_length;
+            if (end > native_used) native_used = end;
+        }
+    }
+    r->native_used = native_used;
+    if (r->context_start > r->count) r->context_start = 0;
+}
+
 static epd_ai_error_t generate(const char *text, bool retry, demo_failure_t *failure)
 {
     demo_record_t *r = state->record;
@@ -693,13 +1254,22 @@ static epd_ai_error_t generate(const char *text, bool retry, demo_failure_t *fai
     uint32_t user_index = r->count;
     if (retry)
     {
-        if (!r->count || r->messages[r->count - 1].complete) return EPD_AI_INVALID;
+        if (!r->count) return EPD_AI_INVALID;
+        if (r->messages[r->count - 1].role == DEMO_ROLE_ASSISTANT && r->messages[r->count - 1].complete)
+            return EPD_AI_INVALID;
         while (user_index && r->messages[user_index - 1].role != DEMO_ROLE_USER) --user_index;
         if (!user_index) return EPD_AI_INVALID;
         --user_index;
     }
     size_t size = retry ? 0 : strlen(text);
     failure_stage(failure, DEMO_PHASE_PRECHECK, "capacity");
+    /* If retrying a failed/cancelled assistant reply, reclaim its incomplete slot first. */
+    if (retry && r->count > user_index + 1) {
+        lock();
+        rollback_trailing_assistant_locked(user_index);
+        dirty_locked();
+        unlock();
+    }
     if (r->count + (retry ? 1u : 2u) > DEMO_MAX_MESSAGES ||
         size + (retry ? 0u : 1u) + EPD_AI_TEXT_LIMIT + 1 > TEXT_BYTES - r->used) return EPD_AI_LIMIT;
     epd_ai_profile_t profile;
@@ -715,9 +1285,18 @@ static epd_ai_error_t generate(const char *text, bool retry, demo_failure_t *fai
     failure_stage(failure, DEMO_PHASE_PRECHECK, "model");
     error = select_model(&profile, r->model, &model);
     if (error != EPD_AI_OK) return error;
+
     failure_stage(failure, DEMO_PHASE_PRECHECK, "allocate");
-    epd_ai_message_t *input = worker_alloc(sizeof(*input) * DEMO_MAX_MESSAGES);
-    if (!input) return cancelled() ? EPD_AI_CANCELLED : EPD_AI_NO_MEMORY;
+    const size_t max_input = DEMO_MAX_MESSAGES + DEMO_MAX_TOOL_ROUNDS * (1u + EPD_AI_MAX_TOOLS);
+    epd_ai_message_t *input = worker_alloc(sizeof(*input) * max_input);
+    char *instructions = worker_alloc(CHAT_INSTRUCTIONS_MAX);
+    tool_round_t *rounds = worker_alloc(sizeof(*rounds) * DEMO_MAX_TOOL_ROUNDS);
+    if (!input || !instructions || !rounds) {
+        epd_app_free(input); epd_app_free(instructions); epd_app_free(rounds);
+        return cancelled() ? EPD_AI_CANCELLED : EPD_AI_NO_MEMORY;
+    }
+    memset(rounds, 0, sizeof(*rounds) * DEMO_MAX_TOOL_ROUNDS);
+
     lock();
     r->identity = profile.identity_revision;
     if (!retry)
@@ -732,42 +1311,203 @@ static epd_ai_error_t generate(const char *text, bool retry, demo_failure_t *fai
     r->status = DEMO_RUNNING; r->error = EPD_AI_OK;
     read_current_locked();
     state->view.searching = state->view.search_failed = false;
+    state->view.tool_status[0] = 0;
     bool web_search = state->view.web_search;
+    char locale[16];
+    snprintf(locale, sizeof(locale), "%s", state->ui_cache.locale[0] ? state->ui_cache.locale : "zh_cn");
     memset(&r->failure, 0, sizeof(r->failure));
     dirty_locked(); unlock();
+
     /* Persist the accepted question before starting its non-idempotent POST. */
     failure_stage(failure, DEMO_PHASE_SAVE, "save");
-    if (!save_current()) { epd_app_free(input); return EPD_AI_STORAGE; }
-    epd_ai_request_t request = {.struct_size = sizeof(request), .version = EPD_AI_VERSION,
-        .profile_id = r->profile, .model = r->model, .messages = input,
-        .max_output_tokens = model->max_output_tokens,
-        .stream = (model->capabilities & EPD_AI_CAP_STREAM) != 0, .format = EPD_AI_FORMAT_TEXT,
-        .web_search = web_search};
-    request.message_count = request_messages(input, user_index);
-    size_t encoded = 0, skipped = 0;
-    failure_stage(failure, DEMO_PHASE_MEASURE, "measure");
-    do
-    {
-        if (cancelled()) { error = EPD_AI_CANCELLED; break; }
-        error = epd_ai_request_measure(state->service, &request, 0, &encoded);
-        if (error != EPD_AI_LIMIT || request.message_count <= 1) break;
-        request.messages += 2; request.message_count -= 2; skipped += 2;
-    } while (true);
-    epd_ai_result_t result = {0};
-    if (error == EPD_AI_OK && !cancelled()) {
-        failure_stage(failure, DEMO_PHASE_PERFORM, "perform");
-        error = epd_ai_perform(state->service, &request, &state->cancel, on_event, NULL, &result);
-        failure->http_status = result.http_status >= 100 && result.http_status <= 599 ? result.http_status : 0;
-        failure->detail = result.detail; failure->tls_verify_flags = result.tls_verify_flags;
-        char stage[DEMO_FAILURE_STAGE_SIZE];
-        failure_token(stage, sizeof(stage), result.stage, sizeof(result.stage));
-        if (stage[0]) memcpy(failure->stage, stage, strlen(stage) + 1);
-        failure_token(failure->error_code, sizeof(failure->error_code), result.error_code, sizeof(result.error_code));
+    if (!save_current()) {
+        free_tool_rounds(rounds, DEMO_MAX_TOOL_ROUNDS);
+        epd_app_free(instructions); epd_app_free(input);
+        return EPD_AI_STORAGE;
     }
-    if (cancelled()) error = EPD_AI_CANCELLED;
-    lock(); state->view.searching = false; changed(); unlock();
+
+    bool use_tools = (model->capabilities & EPD_AI_CAP_TOOLS) != 0;
+    size_t tool_def_count = 0;
+    const epd_ai_tool_t *tool_defs = use_tools ? chat_tools_definitions(&tool_def_count) : NULL;
+    size_t instr_len = chat_tools_build_instructions(instructions, CHAT_INSTRUCTIONS_MAX,
+                                                     locale, use_tools, web_search);
+
+    size_t base_count = request_messages(input, user_index);
+    size_t history_skip = 0;
+    size_t active_tail = 0;
+    size_t round_count = 0;
+    epd_ai_result_t result = {0};
+
+    chat_tool_ctx_t tool_ctx = {
+        .service = state->service,
+        .read_ui_state = tool_read_ui_state,
+        .set_frontlight = tool_set_frontlight,
+        .cancelled = tool_cancelled_cb,
+        .user = NULL
+    };
+
+    for (unsigned round = 0; round <= DEMO_MAX_TOOL_ROUNDS; ++round)
+    {
+        epd_ai_request_t request = {
+            .struct_size = sizeof(request), .version = EPD_AI_VERSION,
+            .profile_id = r->profile, .model = r->model,
+            .instructions = instr_len ? instructions : NULL,
+            .messages = input + history_skip,
+            .message_count = (base_count - history_skip) + active_tail,
+            .tools = use_tools ? tool_defs : NULL,
+            .tool_count = use_tools ? tool_def_count : 0,
+            .max_output_tokens = model->max_output_tokens,
+            .stream = (model->capabilities & EPD_AI_CAP_STREAM) != 0,
+            .format = EPD_AI_FORMAT_TEXT,
+            .web_search = web_search
+        };
+
+        size_t encoded = 0;
+        failure_stage(failure, DEMO_PHASE_MEASURE, "measure");
+        do
+        {
+            if (cancelled()) { error = EPD_AI_CANCELLED; break; }
+            error = epd_ai_request_measure(state->service, &request, 0, &encoded);
+            if (error != EPD_AI_LIMIT || history_skip + 2 > base_count - 1) break;
+            history_skip += 2;
+            request.messages = input + history_skip;
+            request.message_count = (base_count - history_skip) + active_tail;
+        } while (true);
+
+        memset(&result, 0, sizeof(result));
+        if (error == EPD_AI_OK && !cancelled()) {
+            failure_stage(failure, DEMO_PHASE_PERFORM, "perform");
+            error = epd_ai_perform(state->service, &request, &state->cancel, on_event, NULL, &result);
+            failure->http_status = result.http_status >= 100 && result.http_status <= 599 ? result.http_status : 0;
+            failure->detail = result.detail; failure->tls_verify_flags = result.tls_verify_flags;
+            char stage[DEMO_FAILURE_STAGE_SIZE];
+            failure_token(stage, sizeof(stage), result.stage, sizeof(result.stage));
+            if (stage[0]) memcpy(failure->stage, stage, strlen(stage) + 1);
+            failure_token(failure->error_code, sizeof(failure->error_code), result.error_code, sizeof(result.error_code));
+        }
+        if (cancelled()) error = EPD_AI_CANCELLED;
+        lock(); state->view.searching = false; changed(); unlock();
+
+        bool wants_tools = (error == EPD_AI_OK && use_tools && result.complete && result.replayable &&
+                            result.finish == EPD_AI_FINISH_TOOLS && result.tool_count > 0 &&
+                            result.tool_count <= EPD_AI_MAX_TOOLS && result.native && result.native_size);
+        if (!wants_tools) break;
+
+        if (round >= DEMO_MAX_TOOL_ROUNDS) {
+            failure->phase = DEMO_PHASE_RESPONSE;
+            error = EPD_AI_INCOMPLETE;
+            break;
+        }
+
+        /* Preflight request capacity BEFORE running side-effecting local tools. */
+        input[base_count + active_tail] = (epd_ai_message_t){
+            .kind = EPD_AI_NATIVE_ASSISTANT,
+            .native = result.native, .native_size = result.native_size
+        };
+        size_t reserve = result.tool_count * (CHAT_TOOL_ENCODED_BUDGET + 160u);
+        epd_ai_request_t preflight = request;
+        preflight.messages = input + history_skip;
+        preflight.message_count = (base_count - history_skip) + active_tail + 1u;
+        failure_stage(failure, DEMO_PHASE_MEASURE, "tool-preflight");
+        do {
+            if (cancelled()) { error = EPD_AI_CANCELLED; break; }
+            error = epd_ai_request_measure(state->service, &preflight, reserve, &encoded);
+            if (error != EPD_AI_LIMIT || history_skip + 2 > base_count - 1) break;
+            history_skip += 2;
+            preflight.messages = input + history_skip;
+            preflight.message_count = (base_count - history_skip) + active_tail + 1u;
+        } while (true);
+        if (error != EPD_AI_OK) break;
+
+        /* Copy native envelope & call IDs into app PSRAM so epd_ai_result_clear()
+         * frees platform AI pool memory cleanly before the next round. */
+        tool_round_t *tr = &rounds[round_count++];
+        tr->native = worker_alloc(result.native_size + 1u);
+        if (!tr->native) { error = cancelled() ? EPD_AI_CANCELLED : EPD_AI_NO_MEMORY; break; }
+        memcpy(tr->native, result.native, result.native_size);
+        tr->native[result.native_size] = 0;
+        tr->native_size = result.native_size;
+        tr->tool_count = result.tool_count;
+
+        for (size_t k = 0; k < result.tool_count; ++k) {
+            if (cancelled()) { error = EPD_AI_CANCELLED; break; }
+            const epd_ai_tool_call_t *tc = &result.tools[k];
+            size_t id_len = tc->id ? strlen(tc->id) : 0;
+            tr->call_ids[k] = worker_alloc(id_len + 1u);
+            tr->outputs[k] = worker_alloc(CHAT_TOOL_OUTPUT_MAX + 1u);
+            if (!tr->call_ids[k] || !tr->outputs[k]) {
+                error = cancelled() ? EPD_AI_CANCELLED : EPD_AI_NO_MEMORY;
+                break;
+            }
+            if (id_len) memcpy(tr->call_ids[k], tc->id, id_len);
+            tr->call_ids[k][id_len] = 0;
+
+            lock();
+            chat_tools_status_text(tc->name, locale, state->view.tool_status, sizeof(state->view.tool_status));
+            changed();
+            unlock();
+
+            bool tool_err = false;
+            chat_tools_execute(&tool_ctx, tc->name, tc->arguments, tc->arguments_size,
+                               tr->outputs[k], CHAT_TOOL_OUTPUT_MAX + 1u, &tool_err);
+            tr->output_sizes[k] = strlen(tr->outputs[k]);
+            tr->errors[k] = tool_err;
+            rt_kprintf("[ai_demo] tool=%s err=%d out=%uB\n",
+                       tc->name ? tc->name : "?", tool_err ? 1 : 0, (unsigned)tr->output_sizes[k]);
+        }
+        epd_ai_result_clear(&result);
+        if (error != EPD_AI_OK || cancelled()) {
+            if (cancelled()) error = EPD_AI_CANCELLED;
+            break;
+        }
+
+        /* Append assistant tool-call envelope + tool results for next round. */
+        input[base_count + active_tail++] = (epd_ai_message_t){
+            .kind = EPD_AI_NATIVE_ASSISTANT,
+            .native = tr->native, .native_size = tr->native_size
+        };
+        for (size_t k = 0; k < tr->tool_count; ++k) {
+            input[base_count + active_tail++] = (epd_ai_message_t){
+                .kind = EPD_AI_TOOL_RESULT,
+                .call_id = tr->call_ids[k],
+                .text = tr->outputs[k], .text_size = tr->output_sizes[k],
+                .tool_error = tr->errors[k]
+            };
+        }
+
+        /* If the tool-requesting round emitted preamble text, reset the bubble
+         * cleanly so the final answer streams from offset 0 without mixing.
+         * Also transition tool_status to "Analyzing results..." while waiting
+         * for the model's next turn so it never appears stuck on the last tool. */
+        lock();
+        chat_tools_status_text(NULL, locale, state->view.tool_status, sizeof(state->view.tool_status));
+        saved_message_t *am = &r->messages[r->count - 1];
+        bool had_preamble = am->length > 0;
+        if (had_preamble) {
+            am->length = 0;
+            r->used = am->offset + 1;
+            r->text[am->offset] = 0;
+            am->revision = ++state->message_revision;
+            state->read_commands = READ_STOP;
+            state->read_busy_retries = 0;
+            rt_event_send(&state->speech_wakeup, 1);
+            dirty_locked();
+        } else {
+            changed();
+        }
+        unlock();
+        if (had_preamble) {
+            lock(); read_current_locked(); unlock();
+        }
+    }
+
+    lock();
+    if (state->view.tool_status[0]) { state->view.tool_status[0] = 0; changed(); }
+    unlock();
+
     saved_message_t *m = &r->messages[r->count - 1];
-    if (result.text && result.text_size <= EPD_AI_TEXT_LIMIT && result.text_size >= m->length)
+    if (result.text && result.text_size <= EPD_AI_TEXT_LIMIT &&
+        result.text_size < TEXT_BYTES - m->offset && result.text_size >= m->length)
     {
         lock();
         memcpy(r->text + m->offset, result.text, result.text_size);
@@ -786,11 +1526,11 @@ static epd_ai_error_t generate(const char *text, bool retry, demo_failure_t *fai
     }
     if (error == EPD_AI_OK)
     {
-        if (skipped)
+        if (history_skip)
         {
             /* The request starts at a user message after whole completed turns. */
             for (uint32_t i = r->context_start; i <= user_index; ++i)
-                if (r->text + r->messages[i].offset == request.messages[0].text)
+                if (r->text + r->messages[i].offset == input[history_skip].text)
                 { discard_context_before(i); break; }
         }
         for (uint32_t i = r->context_start; result.native_size > NATIVE_BYTES - r->native_used && i < user_index; ++i)
@@ -798,9 +1538,112 @@ static epd_ai_error_t generate(const char *text, bool retry, demo_failure_t *fai
         m->native_offset = r->native_used; m->native_length = (uint32_t)result.native_size;
         memcpy(r->native + r->native_used, result.native, result.native_size);
         r->native_used += (uint32_t)result.native_size;
-        lock(); m->complete = 1; m->revision = ++state->message_revision; dirty_locked(); unlock();
+        lock(); m->complete = 1; m->revision = ++state->message_revision; dirty_locked(); speech_wake_active_locked(true); unlock();
     }
-    epd_ai_result_clear(&result); epd_app_free(input); return error;
+    epd_ai_result_clear(&result);
+    free_tool_rounds(rounds, DEMO_MAX_TOOL_ROUNDS);
+    epd_app_free(instructions);
+    epd_app_free(input);
+    return error;
+}
+
+static epd_ai_error_t regenerate_message(size_t msg_index, demo_failure_t *failure)
+{
+    lock();
+    demo_record_t *r = state->record;
+    if (!r->id || !r->count || msg_index >= r->count) { unlock(); return EPD_AI_INVALID; }
+    if (!r->profile[0] || !r->model[0]) { unlock(); return EPD_AI_UNAUTHORIZED; }
+    uint32_t user_idx = UINT32_MAX;
+    if (r->messages[msg_index].role == DEMO_ROLE_USER) {
+        user_idx = (uint32_t)msg_index;
+    } else {
+        for (size_t i = msg_index; i > 0; --i) {
+            if (r->messages[i - 1].role == DEMO_ROLE_USER) {
+                user_idx = (uint32_t)(i - 1);
+                break;
+            }
+        }
+    }
+    if (user_idx == UINT32_MAX) { unlock(); return EPD_AI_INVALID; }
+
+    /* Latest turn: replace assistant reply in-place cleanly. */
+    bool is_latest_turn = true;
+    for (uint32_t i = user_idx + 1; i < r->count; ++i) {
+        if (r->messages[i].role == DEMO_ROLE_USER) { is_latest_turn = false; break; }
+    }
+    if (is_latest_turn) {
+        state->read_commands = READ_STOP;
+        state->read_busy_retries = 0;
+        rt_event_send(&state->speech_wakeup, 1);
+        rollback_trailing_assistant_locked(user_idx);
+        r->status = DEMO_READY; r->error = EPD_AI_OK;
+        memset(&r->failure, 0, sizeof(r->failure));
+        dirty_locked();
+        unlock();
+        return generate("", true, failure);
+    }
+
+    /* Earlier turn: re-ask that user prompt as a fresh turn without erasing history. */
+    const saved_message_t *u = &r->messages[user_idx];
+    size_t len = u->length < DEMO_DRAFT_SIZE - 1 ? u->length : utf8_prefix(r->text + u->offset, u->length, DEMO_DRAFT_SIZE - 1);
+    char *prompt = epd_app_alloc(len + 1u, EPD_APP_PSRAM);
+    if (!prompt) { unlock(); return EPD_AI_NO_MEMORY; }
+    memcpy(prompt, r->text + u->offset, len);
+    prompt[len] = 0;
+    unlock();
+
+    epd_ai_error_t err = generate(prompt, false, failure);
+    epd_app_free(prompt);
+    return err;
+}
+
+static epd_ai_error_t save_message_to_note(size_t msg_index)
+{
+    char title[DEMO_TITLE_SIZE] = {0};
+    char locale[16] = "zh_cn";
+    char *content = NULL;
+
+    lock();
+    demo_record_t *r = state->record;
+    if (msg_index < r->count && r->messages[msg_index].length > 0) {
+        const saved_message_t *m = &r->messages[msg_index];
+        content = epd_app_alloc(m->length + 1u, EPD_APP_PSRAM);
+        if (content) {
+            memcpy(content, r->text + m->offset, m->length);
+            content[m->length] = 0;
+        }
+        /* Prefer preceding user prompt as note title; fall back to session title. */
+        for (size_t i = msg_index; i > 0; --i) {
+            if (r->messages[i - 1].role == DEMO_ROLE_USER && r->messages[i - 1].length > 0) {
+                const saved_message_t *u = &r->messages[i - 1];
+                size_t n = utf8_prefix(r->text + u->offset, u->length, sizeof(title) - 1);
+                memcpy(title, r->text + u->offset, n);
+                title[n] = 0;
+                break;
+            }
+        }
+        if (!title[0] && r->title[0]) snprintf(title, sizeof(title), "%s", r->title);
+        if (state->ui_cache.locale[0]) snprintf(locale, sizeof(locale), "%s", state->ui_cache.locale);
+    }
+    unlock();
+
+    if (!content) {
+        lock(); publish_notice_locked(DEMO_NOTICE_NOTE_FAILED, 0); unlock();
+        return EPD_AI_OK;
+    }
+
+    const char *notebook = !strcmp(locale, "en_us") ? "AI Chat" : "AI 对话";
+    char err_code[32] = {0};
+    bool ok = chat_notes_create(title[0] ? title : notebook, content, notebook,
+                                NULL, 0, NULL, err_code, sizeof(err_code));
+    epd_app_free(content);
+
+    lock();
+    if (ok) publish_notice_locked(DEMO_NOTICE_NOTE_SAVED, 1);
+    else if (!strcmp(err_code, "sd_unavailable")) publish_notice_locked(DEMO_NOTICE_NOTE_NO_SD, 0);
+    else publish_notice_locked(DEMO_NOTICE_NOTE_FAILED, 0);
+    unlock();
+    return EPD_AI_OK;
 }
 
 static bool missing_file(const char *path)
@@ -839,7 +1682,8 @@ static void initialize_storage(void)
         if (!slash || (size_t)(slash - path) >= sizeof(state->directory)) state->storage_bound = false;
         else { memcpy(state->directory, path, (size_t)(slash - path)); state->directory[slash - path] = 0; }
     }
-    bool loaded = storage_valid() && load_index(path, &state->index);
+    bool migrated = false;
+    bool loaded = storage_valid() && load_index(path, &state->index, &migrated);
     bool pruned = false;
     if (loaded && !prune_deleted_sessions(&state->index, &pruned)) loaded = false;
     bool missing = storage_valid() && !loaded && missing_file(path);
@@ -847,13 +1691,16 @@ static void initialize_storage(void)
     epd_ai_error_t error = EPD_AI_OK;
     if (loaded && state->index.count)
     {
-        demo_record_t *r = load_record(state->index.current_id);
-        if (r) {
-            install_record(r, &state->index);
-            if (pruned) {
-                lock(); dirty_locked(); unlock();
-                if (!save_current()) error = EPD_AI_STORAGE;
-            }
+        size_t size = 0;
+        char *data = load_record_payload(state->index.current_id, &size);
+        if (data) {
+            lock();
+            bool normalized = unpack_record_locked(state->record, data, size);
+            install_current_locked(&state->index);
+            if (pruned || normalized || migrated) dirty_locked();
+            unlock();
+            epd_app_free(data);
+            if ((pruned || normalized || migrated) && !save_current()) error = EPD_AI_STORAGE;
         } else error = EPD_AI_STORAGE;
     }
     else if (loaded || missing)
@@ -878,7 +1725,11 @@ static epd_ai_error_t execute(const command_t *command, demo_failure_t *failure)
     case CMD_NEW_WITH: return new_session(command->profile, command->model);
     case CMD_OPEN: return open_session(command->id);
     case CMD_DELETE: return delete_session(command->id);
+    case CMD_PRUNE_EMPTY: return prune_empty_sessions();
+    case CMD_CLEAR_ALL: return clear_all_sessions();
     case CMD_RENAME: return rename_session(command->id, command->text);
+    case CMD_SAVE_NOTE: return save_message_to_note(command->id);
+    case CMD_REGENERATE: return regenerate_message(command->id, failure);
     case CMD_SELECT:
     {
         if (state->record->count) return EPD_AI_INVALID;
@@ -895,8 +1746,10 @@ static epd_ai_error_t execute(const command_t *command, demo_failure_t *failure)
     case DEMO_RETRY:
     {
         demo_record_t *r = state->record;
-        if (r->count && r->messages[r->count - 1].role == DEMO_ROLE_ASSISTANT &&
-            !r->messages[r->count - 1].complete) return generate("", true, failure);
+        if (r->count && ((r->messages[r->count - 1].role == DEMO_ROLE_ASSISTANT &&
+                          !r->messages[r->count - 1].complete) ||
+                         r->messages[r->count - 1].role == DEMO_ROLE_USER))
+            return generate("", true, failure);
         char draft[DEMO_DRAFT_SIZE];
         lock(); strcpy(draft, state->view.draft); unlock();
         return draft[0] ? generate(draft, false, failure) : generate("", true, failure);
@@ -916,7 +1769,8 @@ static bool worker_step(void)
     if (!queued && !flushing && !draft_due) return false;
     if (queued)
     {
-        bool generation = state->command.kind == CMD_SEND || state->command.kind == DEMO_RETRY;
+        bool generation = state->command.kind == CMD_SEND || state->command.kind == DEMO_RETRY ||
+                          state->command.kind == CMD_REGENERATE;
         if (generation) { epd_ai_cancel_init(&state->cancel); status(DEMO_RUNNING, EPD_AI_OK); }
         demo_failure_t failure = {0};
         epd_ai_error_t error = execute(&state->command, &failure);
@@ -933,17 +1787,24 @@ static bool worker_step(void)
             state->record->error = error;
             state->record->failure = failure;
             restore_status_locked();
-            dirty_locked(); unlock();
+            dirty_locked();
+            speech_wake_active_locked(true);
+            unlock();
         }
         else if (error != EPD_AI_OK) status(DEMO_FAILED, error);
-        else if (state->command.kind == DEMO_REFRESH || state->command.kind == CMD_SELECT || state->command.kind == DEMO_SAVE)
+        else if (state->command.kind == DEMO_REFRESH || state->command.kind == CMD_SELECT ||
+                 state->command.kind == DEMO_SAVE || state->command.kind == CMD_SAVE_NOTE ||
+                 state->command.kind == CMD_PRUNE_EMPTY || state->command.kind == CMD_CLEAR_ALL)
         {
             lock(); restore_status_locked(); changed(); unlock();
         }
     }
     save_current();
     lock();
-    if (queued) state->busy = state->view.busy = false;
+    if (queued) {
+        state->busy = state->view.busy = false;
+        speech_wake_active_locked(true);
+    }
     if (flushing || state->flush_pending) state->flush_pending = false;
     changed(); unlock();
     return true;
@@ -965,6 +1826,11 @@ static bool speech_source(void *user, uint32_t chat, uint32_t message, char *tex
     }
     unlock(); return valid;
 }
+static bool speech_state_stopping(epd_speech_state_t s)
+{
+    return s == EPD_SPEECH_STOPPING || s == EPD_SPEECH_COMPLETED ||
+           s == EPD_SPEECH_STOPPED || s == EPD_SPEECH_FAILED;
+}
 static bool speech_step(void)
 {
     lock();
@@ -975,26 +1841,76 @@ static bool speech_step(void)
     uint32_t commands = state->read_commands;
     bool was_active = commands || state->view.speech.output_active;
     uint32_t chat = state->read_chat, message = state->read_message;
-    state->read_commands &= ~READ_STOP;
-    bool start = (commands & READ_START) && !speech->view.output_active;
-    if (start) state->read_commands &= ~READ_START;
+    bool automatic = state->read_automatic;
+    state->read_commands &= ~(READ_STOP | READ_PAUSE_TOGGLE);
+    bool active = speech->view.output_active;
+    bool stopping = active && speech_state_stopping(speech->view.output.state);
+    bool same_target = active && speech->chat == chat && speech->message == message;
+    bool already_reading = (commands & READ_START) && !(commands & READ_STOP) &&
+                           same_target && !stopping;
+    bool stop = (commands & READ_STOP) ||
+                ((commands & READ_START) && active && !same_target && !stopping);
+    bool start = (commands & READ_START) && !active;
+    if (start || already_reading) state->read_commands &= ~READ_START;
+    if ((commands & READ_STOP) && !(commands & READ_START)) state->read_busy_retries = 0;
     unlock();
-    if ((commands & READ_STOP) ||
-        ((commands & READ_START) && speech->view.output_active && !speech->finishing))
+    if (stop)
         chat_speech_stop_reading(speech);
-    if (start) chat_speech_read(speech, chat, message, true);
+    else if (commands & READ_PAUSE_TOGGLE)
+        chat_speech_pause_toggle(speech);
+    bool busy_retry = false;
+    if (start) {
+        chat_speech_read(speech, chat, message, automatic);
+        busy_retry = !speech->view.output_active && speech->view.output_error == EPD_SPEECH_BUSY;
+    }
     chat_speech_step(speech);
     chat_speech_view_t view = speech->view;
+    uint32_t active_chat = view.output_active ? speech->chat : 0;
+    uint32_t active_msg = view.output_active ? speech->message : 0;
     lock();
+    epd_service_t *owner = state->service;
+    bool reap_wake = false;
+    if (busy_retry) {
+        if (!state->idle_stopping && owner && !epd_service_cancelled(owner) &&
+            !(state->read_commands & (READ_STOP | READ_START)) &&
+            state->read_chat == chat && state->read_message == message &&
+            state->read_automatic == automatic &&
+            state->read_busy_retries < READ_BUSY_RETRY_MAX) {
+            ++state->read_busy_retries;
+            state->read_commands |= READ_START;
+            speech->view.output_error = EPD_SPEECH_OK;
+            view.output_error = EPD_SPEECH_OK;
+            reap_wake = true;
+        } else {
+            state->read_busy_retries = 0;
+            if (state->read_commands & (READ_STOP | READ_START)) {
+                speech->view.output_error = EPD_SPEECH_OK;
+                view.output_error = EPD_SPEECH_OK;
+            }
+        }
+    } else if (start) {
+        state->read_busy_retries = 0;
+    }
     /* Speech controls/notices have their own UI comparison, separate from the
      * conversation revision that triggers message layout. */
+    bool ui_changed =
+        state->view.speech.output_active != view.output_active ||
+        state->view.speech.output_error != view.output_error ||
+        state->view.speech.output.session != view.output.session ||
+        state->view.speech.output.state != view.output.state ||
+        state->view.speech.output.error != view.output.error ||
+        state->view.speech.output.reason != view.output.reason ||
+        state->view.speech_chat != active_chat ||
+        state->view.speech_message != active_msg;
     state->view.speech = view;
+    state->view.speech_chat = active_chat;
+    state->view.speech_message = active_msg;
     state->speech_busy = false;
     settle_work_locked();
     bool pending = view.output_active || state->read_commands != 0;
     bool finished = was_active && !pending;
-    epd_service_t *owner = state->service;
     unlock();
+    if ((ui_changed || reap_wake || finished) && owner) epd_service_ui_request(owner, 0);
     if (finished && owner) epd_service_wake(owner);
     return pending;
 }
@@ -1021,7 +1937,7 @@ static bool speech_start_worker(epd_service_t *service)
     state->speech_stack = epd_app_alloc(SPEECH_STACK_BYTES, EPD_APP_PSRAM);
     if (!state->speech_stack) return false;
     int result = rt_thread_init(&state->speech_thread, "ai_read", speech_run, service,
-                               state->speech_stack, SPEECH_STACK_BYTES, 25, 10);
+                               state->speech_stack, SPEECH_STACK_BYTES, 21, 10);
     if (result == RT_EOK) {
         state->speech_done = false;
         state->speech_thread.cleanup = speech_cleanup;
@@ -1109,6 +2025,7 @@ static bool ui_process(epd_service_t *service, bool stopping)
     if (!stopping) {
         epd_service_ui_watch(service, EPD_SERVICE_UI_DISPLAY | EPD_SERVICE_UI_SETTINGS);
         if (!state) return false;
+        ui_device_sync_on_ui_thread();
         if (demo_ui_present()) { demo_ui_process(); return false; }
         if (rt_mutex_take(state->lock, 0) != RT_EOK) {
             epd_service_ui_request(service, 100); return false;
@@ -1116,14 +2033,23 @@ static bool ui_process(epd_service_t *service, bool stopping)
         bool idle = state->ready && !state->busy && !state->queued &&
             !state->dirty && state->save_ok && !state->draft_pending &&
             !state->flush_pending && (!state->speech_started || !state->read_commands) &&
-            !state->speech_busy && !state->view.speech.output_active;
+            !state->speech_busy && !state->view.speech.output_active && !state->ui_op_pending;
         if (idle) { state->idle_stopping = true; state->ready = false; }
         unlock();
         if (idle) app_service_stop("ai_demo");
         return false;
     }
     if (!state || !state->idle_stopping) demo_ui_release();
-    if (state) { lock(); state->service = NULL; state->retired = true; unlock(); }
+    if (state) {
+        lock();
+        if (state->ui_op_pending) {
+            state->ui_op_pending = false;
+            state->ui_op_ok = false;
+            rt_event_send(&state->ui_op_done, 1);
+        }
+        state->service = NULL; state->retired = true;
+        unlock();
+    }
     return true;
 }
 const epd_background_t epd_app_background = {
@@ -1139,9 +2065,13 @@ void demo_init(void)
     state->record = epd_app_alloc(sizeof(*state->record), EPD_APP_PSRAM);
     state->speech = epd_app_alloc(sizeof(*state->speech), EPD_APP_PSRAM);
     state->lock = rt_mutex_create("ai_demo", RT_IPC_FLAG_PRIO);
-    if (!state->record || !state->lock || !state->speech ||
-        rt_event_init(&state->speech_wakeup, "ai_read", RT_IPC_FLAG_FIFO) != RT_EOK)
+    bool speech_ev = state->record && state->lock && state->speech &&
+        rt_event_init(&state->speech_wakeup, "ai_read", RT_IPC_FLAG_FIFO) == RT_EOK;
+    bool ui_ev = speech_ev &&
+        rt_event_init(&state->ui_op_done, "ai_uiop", RT_IPC_FLAG_FIFO) == RT_EOK;
+    if (!ui_ev)
     {
+        if (speech_ev) rt_event_detach(&state->speech_wakeup);
         epd_app_free(state->record);
         epd_app_free(state->speech);
         if (state->lock) rt_mutex_delete(state->lock);
@@ -1150,6 +2080,8 @@ void demo_init(void)
     memset(state->record, 0, sizeof(*state->record));
     state->record->status = DEMO_READY; state->view.status = DEMO_LOADING;
     state->save_ok = true; state->index.next_id = 1;
+    state->ui_cache.battery_percent = -1;
+    strcpy(state->ui_cache.locale, "zh_cn");
     chat_speech_hooks_t hooks = {speech_source, NULL};
     chat_speech_init(state->speech, NULL, &hooks);
     epd_ai_cancel_init(&state->cancel);
@@ -1158,6 +2090,7 @@ void demo_deinit(void)
 {
     if (!state) return;
     chat_speech_dispose(state->speech); epd_app_free(state->speech);
+    rt_event_detach(&state->ui_op_done);
     rt_event_detach(&state->speech_wakeup);
     rt_mutex_delete(state->lock); epd_app_free(state->record); epd_app_free(state); state = NULL;
 }
@@ -1189,7 +2122,7 @@ static bool enqueue(int kind, demo_id_t id, const char *text, const char *profil
 {
     if (!state || (text && strlen(text) >= DEMO_DRAFT_SIZE) ||
         (profile && strlen(profile) >= EPD_AI_ID_SIZE) || (model && strlen(model) >= EPD_AI_MODEL_SIZE) ||
-        rt_mutex_take(state->lock, 0) != RT_EOK) return false;
+        rt_mutex_take(state->lock, rt_tick_from_millisecond(20)) != RT_EOK) return false;
     bool accepted = state->ready && state->service && !state->busy && !state->queued &&
         !state->flush_pending && !state->readonly && !epd_service_cancelled(state->service);
     if (accepted && kind == CMD_SELECT && state->record->count)
@@ -1199,10 +2132,11 @@ static bool enqueue(int kind, demo_id_t id, const char *text, const char *profil
     if (accepted && !app_work_acquire(&state->work, state->service)) accepted = false;
     if (accepted)
     {
-        if (kind == DEMO_NEW || kind == CMD_NEW_WITH ||
+        if (kind == DEMO_NEW || kind == CMD_NEW_WITH || kind == CMD_CLEAR_ALL ||
             (kind == CMD_OPEN && id != state->record->id) ||
             (kind == CMD_DELETE && id == state->record->id)) {
             state->read_commands = READ_STOP;
+            state->read_busy_retries = 0;
             rt_event_send(&state->speech_wakeup, 1);
         }
         memset(&state->command, 0, sizeof(state->command));
@@ -1231,9 +2165,71 @@ bool demo_submit(demo_command_t command)
 bool demo_send(const char *text) { return has_text(text) && enqueue(CMD_SEND, 0, text, NULL, NULL); }
 bool demo_open(demo_id_t id) { return id && enqueue(CMD_OPEN, id, NULL, NULL, NULL); }
 bool demo_delete(demo_id_t id) { return id && enqueue(CMD_DELETE, id, NULL, NULL, NULL); }
+bool demo_prune_empty(void) { return enqueue(CMD_PRUNE_EMPTY, 0, NULL, NULL, NULL); }
+bool demo_clear_all(void) { return enqueue(CMD_CLEAR_ALL, 0, NULL, NULL, NULL); }
 bool demo_rename(demo_id_t id, const char *title)
 {
     return id && has_text(title) && strlen(title) < DEMO_TITLE_SIZE && enqueue(CMD_RENAME, id, title, NULL, NULL);
+}
+bool demo_regenerate(size_t message_index)
+{
+    return message_index < DEMO_MAX_MESSAGES && enqueue(CMD_REGENERATE, (demo_id_t)message_index, NULL, NULL, NULL);
+}
+bool demo_save_note(size_t message_index)
+{
+    return message_index < DEMO_MAX_MESSAGES && enqueue(CMD_SAVE_NOTE, (demo_id_t)message_index, NULL, NULL, NULL);
+}
+bool demo_read_message(size_t message_index)
+{
+    if (!state || rt_mutex_take(state->lock, rt_tick_from_millisecond(20)) != RT_EOK) return false;
+    bool ok = state->ready && !state->speech_unavailable && state->service &&
+              !epd_service_cancelled(state->service) &&
+              message_index < state->record->count &&
+              state->record->messages[message_index].role == DEMO_ROLE_ASSISTANT &&
+              state->record->messages[message_index].length > 0;
+    if (ok) {
+        bool stopping = (state->read_commands & READ_STOP) != 0 ||
+                        speech_state_stopping(state->view.speech.output.state);
+        bool same_active = state->view.speech.output_active && !stopping &&
+                           !(state->read_commands & READ_START) &&
+                           state->view.speech_chat == state->record->id &&
+                           state->view.speech_message == (uint32_t)message_index;
+        if (same_active) {
+            state->read_commands |= READ_PAUSE_TOGGLE;
+        } else {
+            if (!app_work_acquire(&state->work, state->service)) {
+                unlock(); return false;
+            }
+            state->read_chat = state->record->id;
+            state->read_message = (uint32_t)message_index;
+            state->read_automatic = false;
+            uint32_t pending_stop = (state->read_commands & READ_STOP) |
+                                    ((state->view.speech.output_active && !stopping) ? READ_STOP : 0u);
+            state->read_commands = pending_stop | READ_START;
+            state->read_busy_retries = 0;
+            state->speech_wake_valid = false;
+        }
+        rt_event_send(&state->speech_wakeup, 1);
+    }
+    unlock();
+    return ok;
+}
+void demo_speech_pause_toggle(void)
+{
+    if (!state || rt_mutex_take(state->lock, rt_tick_from_millisecond(20)) != RT_EOK) return;
+    if (state->view.speech.output_active) {
+        state->read_commands |= READ_PAUSE_TOGGLE;
+        rt_event_send(&state->speech_wakeup, 1);
+    }
+    unlock();
+}
+void demo_speech_stop(void)
+{
+    if (!state || rt_mutex_take(state->lock, rt_tick_from_millisecond(20)) != RT_EOK) return;
+    state->read_commands = READ_STOP;
+    state->read_busy_retries = 0;
+    rt_event_send(&state->speech_wakeup, 1);
+    unlock();
 }
 bool demo_select(const char *profile, const char *model)
 {
@@ -1248,7 +2244,8 @@ bool demo_set_draft(demo_id_t expected_id, const char *text)
     if (!state || !text || strlen(text) >= DEMO_DRAFT_SIZE || rt_mutex_take(state->lock, 0) != RT_EOK) return false;
     if (!state->ready || state->readonly || !state->record->id || expected_id != state->record->id ||
         state->flush_pending || !state->service ||
-        (state->busy && state->command.kind != CMD_SEND && state->command.kind != DEMO_RETRY) ||
+        (state->busy && state->command.kind != CMD_SEND && state->command.kind != DEMO_RETRY &&
+         state->command.kind != CMD_REGENERATE) ||
         epd_service_cancelled(state->service)) { unlock(); return false; }
     if (!strcmp(state->view.draft, text)) { unlock(); return true; }
     if (!app_work_acquire(&state->work, state->service)) { unlock(); return false; }
@@ -1264,20 +2261,35 @@ bool demo_set_draft(demo_id_t expected_id, const char *text)
 bool demo_set_web_search(bool enabled)
 {
     if (!state || rt_mutex_take(state->lock, 0) != RT_EOK) return false;
-    bool ok = state->ready && !state->busy && (!enabled || state->view.search_available);
-    if (ok) { state->view.web_search = enabled; state->view.search_failed = false; changed(); }
-    unlock(); return ok;
+    if (!state->ready || state->busy || state->readonly || !state->service || state->flush_pending ||
+        (enabled && !state->view.search_available)) { unlock(); return false; }
+    if (state->view.web_search == enabled && (state->index.web_search != 0) == enabled) {
+        unlock(); return true;
+    }
+    if (!app_work_acquire(&state->work, state->service)) { unlock(); return false; }
+    state->index.web_search = enabled ? 1u : 0u;
+    state->view.web_search = enabled;
+    state->view.search_failed = false;
+    ++state->draft_revision; state->draft_pending = true;
+    state->draft_deadline = rt_tick_get() + rt_tick_from_millisecond(DRAFT_DELAY_MS);
+    dirty_locked();
+    epd_service_t *owner = state->service;
+    unlock();
+    epd_service_wake(owner);
+    return true;
 }
 bool demo_set_auto_read(bool enabled)
 {
     if (!state || rt_mutex_take(state->lock, 0) != RT_EOK) return false;
     if (state->view.auto_read == enabled) { unlock(); return true; }
     if (!state->ready || state->readonly || !state->service || state->flush_pending ||
-        (state->busy && state->command.kind != CMD_SEND && state->command.kind != DEMO_RETRY) ||
+        (state->busy && state->command.kind != CMD_SEND && state->command.kind != DEMO_RETRY &&
+         state->command.kind != CMD_REGENERATE) ||
         !app_work_acquire(&state->work, state->service)) { unlock(); return false; }
     state->view.auto_read = enabled; state->index.auto_read = enabled;
     if (!enabled) {
         state->read_commands = READ_STOP;
+        state->read_busy_retries = 0;
         rt_event_send(&state->speech_wakeup, 1);
     } else read_current_locked();
     ++state->draft_revision; state->draft_pending = true;
@@ -1289,6 +2301,7 @@ void demo_cancel(void)
 {
     if (!state) return;
     lock(); state->cancelled = true; state->read_commands = READ_STOP;
+    state->read_busy_retries = 0;
     rt_event_send(&state->speech_wakeup, 1);
     epd_service_t *service = state->service; unlock();
     epd_ai_cancel(&state->cancel);
@@ -1298,7 +2311,9 @@ bool demo_snapshot(demo_view_t *view)
 {
     if (!state || !view || rt_mutex_take(state->lock, 0) != RT_EOK) return false;
     *view = state->view;
-    view->generating = state->busy && (state->command.kind == CMD_SEND || state->command.kind == DEMO_RETRY);
+    view->generating = state->busy && (state->command.kind == CMD_SEND ||
+                                       state->command.kind == DEMO_RETRY ||
+                                       state->command.kind == CMD_REGENERATE);
     unlock(); return true;
 }
 bool demo_message(size_t index, demo_message_meta_t *meta, size_t offset, char *text, size_t capacity)

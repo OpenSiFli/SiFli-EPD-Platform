@@ -8,6 +8,7 @@
 #define DEMO_MAX_MESSAGES 128u
 #define DEMO_TITLE_SIZE 96u
 #define DEMO_DRAFT_SIZE 2049u
+#define DEMO_TOOL_STATUS_SIZE 96u
 
 typedef uint32_t demo_id_t;
 /* NEW retains the selection. RETRY retries the last incomplete question and
@@ -21,6 +22,15 @@ typedef enum {
     DEMO_PHASE_NONE, DEMO_PHASE_PRECHECK, DEMO_PHASE_SAVE, DEMO_PHASE_MEASURE,
     DEMO_PHASE_PERFORM, DEMO_PHASE_RESPONSE, DEMO_PHASE_RESTORE
 } demo_failure_phase_t;
+typedef enum {
+    DEMO_NOTICE_NONE = 0,
+    DEMO_NOTICE_NOTE_SAVED,
+    DEMO_NOTICE_NOTE_NO_SD,
+    DEMO_NOTICE_NOTE_FAILED,
+    DEMO_NOTICE_PRUNED_EMPTY,
+    DEMO_NOTICE_NO_EMPTY,
+    DEMO_NOTICE_CLEARED_ALL
+} demo_notice_t;
 #define DEMO_FAILURE_STAGE_SIZE 32u
 #define DEMO_FAILURE_CODE_SIZE 96u
 /* Fixed-width persisted diagnostics for the latest generation attempt. status
@@ -38,7 +48,7 @@ typedef struct {
     demo_failure_t failure;
     demo_id_t current_id;
     bool busy, saved;
-    bool generating; /* A queued or running send/retry can be cancelled. */
+    bool generating; /* A queued or running send/retry/regenerate can be cancelled. */
     char title[DEMO_TITLE_SIZE];
     char profile_id[EPD_AI_ID_SIZE], profile_name[EPD_AI_NAME_SIZE];
     char model[EPD_AI_MODEL_SIZE];
@@ -46,6 +56,11 @@ typedef struct {
     char draft[DEMO_DRAFT_SIZE];
     bool auto_read;
     bool web_search, search_available, searching, search_failed;
+    bool tools_available;
+    char tool_status[DEMO_TOOL_STATUS_SIZE];
+    uint32_t speech_chat, speech_message;
+    uint32_t notice_seq, notice_count;
+    demo_notice_t notice_code;
     chat_speech_view_t speech;
 } demo_view_t;
 
@@ -55,6 +70,7 @@ typedef struct {
     char profile_id[EPD_AI_ID_SIZE], profile_name[EPD_AI_NAME_SIZE];
     char model[EPD_AI_MODEL_SIZE];
     size_t message_count;
+    int64_t updated_utc;
     bool saved;
 } demo_summary_t;
 
@@ -80,7 +96,17 @@ bool demo_send(const char *text);
 bool demo_open(demo_id_t id);
 /* The caller obtains deletion confirmation before calling delete. */
 bool demo_delete(demo_id_t id);
+bool demo_prune_empty(void);
+bool demo_clear_all(void);
 bool demo_rename(demo_id_t id, const char *title);
+/* Regenerate an assistant reply (in-place for latest turn, fresh turn for earlier). */
+bool demo_regenerate(size_t message_index);
+/* Save an assistant reply as a native NOT1 note in /sdcard/Notes/. */
+bool demo_save_note(size_t message_index);
+/* Start reading one assistant message (or toggle pause/resume if already reading it). */
+bool demo_read_message(size_t message_index);
+void demo_speech_pause_toggle(void);
+void demo_speech_stop(void);
 /* A session with messages cannot change service identity or model. */
 bool demo_select(const char *profile_id, const char *model);
 /* Saves the current session, then creates and selects a new session atomically. */
