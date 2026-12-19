@@ -39,13 +39,13 @@ bool raster_jpeg_extended(raster_decoder_t *decoder, uint8_t *prefix, size_t len
     uint8_t *pixels = NULL;
     bool ok = false;
     if (decoder->file_size > RASTER_JPEG_INPUT_LIMIT)
-    { strcpy(decoder->error, "扩展 JPEG 压缩数据超过 2 MB"); goto done; }
+    { strcpy(decoder->error, "extended JPEG exceeds 2 MB"); goto done; }
     if (!prefix)
-    { strcpy(decoder->error, "图片内存不足"); goto done; }
+    { strcpy(decoder->error, "out of image memory"); goto done; }
     if (length > decoder->file_size || decoder->position != length)
-    { strcpy(decoder->error, "JPEG 数据不完整"); goto done; }
+    { strcpy(decoder->error, "incomplete JPEG data"); goto done; }
     uint8_t *data = extended_realloc(prefix, decoder->file_size);
-    if (!data) { strcpy(decoder->error, "图片内存不足"); goto done; }
+    if (!data) { strcpy(decoder->error, "out of image memory"); goto done; }
     prefix = data;
     if (!raster_read(decoder, prefix + length, decoder->file_size - length) ||
         raster_cancelled(decoder)) goto done;
@@ -53,14 +53,14 @@ bool raster_jpeg_extended(raster_decoder_t *decoder, uint8_t *prefix, size_t len
      * for a truncated scan. JPEG permits bytes following the end marker. */
     size_t end = decoder->file_size;
     while (end > 1 && !(prefix[end - 2] == 0xff && prefix[end - 1] == 0xd9)) --end;
-    if (end < 2) { strcpy(decoder->error, "JPEG 数据不完整"); goto done; }
+    if (end < 2) { strcpy(decoder->error, "incomplete JPEG data"); goto done; }
     int width, height, components;
     if (!stbi_info_from_memory(prefix, (int)end, &width, &height, &components))
-    { strcpy(decoder->error, "无法读取 JPEG 图像信息"); goto done; }
+    { strcpy(decoder->error, "unable to read JPEG header"); goto done; }
     if (width <= 0 || height <= 0 || (unsigned)width > 1048576u / (unsigned)height)
-    { strcpy(decoder->error, "扩展 JPEG 图像超过 1048576 像素"); goto done; }
+    { strcpy(decoder->error, "extended JPEG exceeds 1048576 pixels"); goto done; }
     pixels = stbi_load_from_memory(prefix, (int)end, &width, &height, &components, 1);
-    if (!pixels) { strcpy(decoder->error, "JPEG 解码失败或图片内存不足"); goto done; }
+    if (!pixels) { strcpy(decoder->error, "JPEG decode failed or out of memory"); goto done; }
     epd_app_free(prefix);
     prefix = NULL;
     if (raster_cancelled(decoder)) goto done;

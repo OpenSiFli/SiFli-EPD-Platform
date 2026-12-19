@@ -8,6 +8,6 @@
   "localized_names": {"zh_cn": "笔记", "en_us": "Notes"},
   "background": false,
   "widgets": [
-    {"id": "pin", "title": "置顶笔记", "template": "list", "sizes": ["2x2", "4x2"]}
+    {"id": "pin", "title": "置顶笔记", "localized_titles": {"zh_cn": "置顶笔记", "en_us": "Pinned Notes"}, "template": "list", "sizes": ["2x2", "4x2"]}
   ]
 }

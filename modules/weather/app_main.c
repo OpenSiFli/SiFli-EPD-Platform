@@ -36,7 +36,11 @@ void weather_locale_update(void)
         translated = text_update(current->texts[i].label, LV_EXT_STR_GET(current->texts[i].id)) && translated;
     weather_data_update();
     if (current->id == UI_PAGE_WEATHER) translated = weather_time_update() && translated;
-    else if (current->id == UI_PAGE_WEATHER_SETTINGS) translated = weather_settings_render() && translated;
+    else if (current->id == UI_PAGE_WEATHER_SETTINGS)
+    {
+        translated = weather_settings_render() && translated;
+        weather_settings_layout();
+    }
     else if (current->id == UI_PAGE_CITY_INPUT)
     {
         if (current->city_keyboard) epd_keyboard_refresh(current->city_keyboard);
@@ -281,6 +285,7 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
     }
     case GUI_APP_MSG_ONRESUME:
         page->foreground = true;
+        weather_check_shared_config();
         weather_scale_update();
         weather_locale_update();
         epd_app_header_refresh(page->screen);

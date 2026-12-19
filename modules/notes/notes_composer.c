@@ -1,7 +1,16 @@
 #include "notes_composer.h"
 #include "platform/epd_app.h"
+#ifndef NOTES_HOST
+#include "platform/epd_locale.h"
+#endif
 #include <string.h>
 #include <stdio.h>
+
+static const char *composer_tr(const char *zh,const char *en)
+{
+    const char *loc=epd_locale_get();
+    return (loc&&!strcmp(loc,"en_us"))?en:zh;
+}
 
 typedef struct { uint32_t block, begin, end; int32_t x, y, width, height; bool insertion; } text_line_t;
 struct notes_composer {
@@ -150,7 +159,7 @@ static void draw(lv_event_t *event)
     for(size_t i=0;i<e->count;i++){
         text_line_t *line=e->lines+i;int y=area.y1+line->y;if(y>visible.y2)break;if(y+line->height+epd_ui_px(12)<visible.y1)continue;
         int x=area.x1+line->x;
-        if(line->insertion){text(layer,"添加文字",x+4,y+epd_ui_px(12),e->width,line->height,epd_app_font_role(EPD_FONT_BODY),0x5a5a5a);continue;}
+        if(line->insertion){text(layer,composer_tr("添加文字","Add text"),x+4,y+epd_ui_px(12),e->width,line->height,epd_app_font_role(EPD_FONT_BODY),0x5a5a5a);continue;}
         note_block_t *b=e->note->blocks+line->block;
         if(attachment(b)){
             if(b->kind==NOTE_RULE){rect(layer,x,y+epd_ui_px(14),e->width,1,0x666666,0,0);continue;}
@@ -158,7 +167,16 @@ static void draw(lv_event_t *event)
             if(b->kind==NOTE_AUDIO){int height=epd_ui_px(30);for(int row=0;row<height;++row){int width=(height/2-LV_ABS(row-height/2))*4/3+1;rect(layer,x+epd_ui_px(28),y+epd_ui_px(40)+row,width,1,0x333333,0,0);}}
             else text(layer,"+",x+epd_ui_px(24),y+epd_ui_px(34),epd_ui_px(40),epd_ui_px(48),epd_app_font_role(EPD_FONT_TITLE),0x222222);
             text(layer,b->text,x+epd_ui_px(82),y+epd_ui_px(18),e->width-epd_ui_px(100),epd_ui_px(40),epd_app_font_role(EPD_FONT_BODY),0x222222);
-            char detail[80];snprintf(detail,sizeof(detail),b->kind==NOTE_AUDIO?"%02lu:%02lu  ·  %u 个标记":"图片附件",(unsigned long)(b->milliseconds/60000),(unsigned long)(b->milliseconds/1000%60),(unsigned)b->mark_count);
+            char detail[80];
+            if(b->kind==NOTE_AUDIO){
+                unsigned marks=(unsigned)b->mark_count;
+                snprintf(detail,sizeof(detail),
+                    marks==1?composer_tr("%02lu:%02lu  ·  %u 个标记","%02lu:%02lu  ·  %u marker"):
+                             composer_tr("%02lu:%02lu  ·  %u 个标记","%02lu:%02lu  ·  %u markers"),
+                    (unsigned long)(b->milliseconds/60000),(unsigned long)(b->milliseconds/1000%60),marks);
+            }else{
+                snprintf(detail,sizeof(detail),"%s",composer_tr("图片附件","Image attachment"));
+            }
             text(layer,detail,x+epd_ui_px(82),y+epd_ui_px(64),e->width-epd_ui_px(100),epd_ui_px(36),epd_app_font_role(EPD_FONT_SMALL),0x505050);continue;
         }
         if(!line->begin&&b->kind==NOTE_TASK){int n=epd_ui_px(30);rect(layer,area.x1,y+3,n,n,b->checked?0x444444:0xffffff,epd_ui_px(6),1);
@@ -176,7 +194,7 @@ static void draw(lv_event_t *event)
         }
         if(e->editable&&b->id==e->caret.block&&e->caret.start==e->caret.end&&e->caret.cursor==line->end)
             rect(layer,x,y,2,line->height,0x333333,0,0);
-        if(!*b->text)text(layer,e->note->count==1?"开始书写":"添加文字",x+4,y,e->width,epd_ui_px(44),epd_app_font_role(EPD_FONT_BODY),0x5a5a5a);
+        if(!*b->text)text(layer,e->note->count==1?composer_tr("开始书写","Start writing"):composer_tr("添加文字","Add text"),x+4,y,e->width,epd_ui_px(44),epd_app_font_role(EPD_FONT_BODY),0x5a5a5a);
     }
 }
 static void sync_input(notes_composer_t *e)

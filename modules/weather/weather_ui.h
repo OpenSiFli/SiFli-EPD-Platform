@@ -17,9 +17,9 @@
 #define PAGE_TITLE_Y 81
 #define PAGE_BACK_Y 72
 #define PAGE_CONTENT_Y 174
-/* Main page: eight metric captions, forecast heading and refresh button.
- * Settings uses five bindings; city/input/history pages use at most four. */
-#define WEATHER_TEXT_CAPACITY (UI_WEATHER_METRIC_COUNT + 2)
+/* Main page: eight metric captions, forecast heading, refresh button and
+ * three empty-state bindings. Settings uses up to six bindings. */
+#define WEATHER_TEXT_CAPACITY (UI_WEATHER_METRIC_COUNT + 6)
 enum { UI_PAGE_WEATHER, UI_PAGE_WEATHER_SETTINGS, UI_PAGE_CITY, UI_PAGE_CITY_INPUT,
        UI_PAGE_CITY_HISTORY };
 enum { NAV_BACK = -2, CITY_CONFIRM = -4, POPUP_CLOSE = -5, WEATHER_SYNC = -9,
@@ -54,9 +54,10 @@ typedef struct
         lv_obj_t *temp_track[3], *temp_bar[3];
         lv_obj_t *content, *cards[UI_WEATHER_METRIC_COUNT], *captions[UI_WEATHER_METRIC_COUNT];
         lv_obj_t *forecast_title, *lines[3], *refresh;
+        lv_obj_t *empty_card, *empty_icon, *empty_title, *empty_subtitle, *empty_action;
         uint32_t revision, locale_revision;
         int code, forecast_code[3];
-        bool icons_loaded;
+        bool icons_loaded, empty_icon_loaded, empty_mode, mode_initialized;
     } weather_widgets;
     lv_obj_t *city_input, *city_keyboard, *weather_config_label;
     void *history_view;

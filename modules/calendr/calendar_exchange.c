@@ -47,7 +47,7 @@ bool cal_export_file(const cal_book_t *b,const char *path)
     char directory[512];if(strlen(path)>=sizeof(directory))return false;strcpy(directory,path);char *slash=strrchr(directory,'/');if(!slash)return false;*slash=0;if(!storage_mkdirs(directory))return false;
     if(suffix(path,".calbak")){void *bytes=NULL;size_t n;bool ok=cal_encode(b,&bytes,&n);if(ok)ok=storage_record_save(path,BACKUP_MAGIC,1,bytes,n);cal_free(bytes);return ok;}
     if(!suffix(path,".ics"))return false;
-    char *text=NULL;size_t used=0,cap=0;bool ok=append(&text,&used,&cap,"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//SiFli EPD//Calendar//ZH\r\n");
+    char *text=NULL;size_t used=0,cap=0;bool ok=append(&text,&used,&cap,"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//SiFli EPD//Calendar//EN\r\n");
     for(size_t i=0;ok&&i<b->count;++i) {
         const cal_event_t *e=b->events[i];if(e->rule.lunar_month||e->rule.month_end||(e->rule.repeat&&!e->all_day&&e->rule.timezone_minutes)){ok=false;break;}
         char value[256],date[32];snprintf(value,sizeof(value),"%s",e->uid);

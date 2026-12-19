@@ -59,7 +59,26 @@ bool note_mark(note_t *note, uint32_t id, uint32_t milliseconds, const char *lab
 bool note_empty(const note_t *note);
 size_t note_text_bytes(const note_t *note);
 size_t note_word_count(const note_t *note);
+void note_raw_title(const note_t *note, char *out, size_t size);
 void note_display_title(const note_t *note, char *out, size_t size);
+#ifndef NOTES_HOST
+#include "platform/epd_locale.h"
+#include <string.h>
+static inline bool notes_locale_is_en(void)
+{
+    const char *loc = epd_locale_get();
+    return loc && strcmp(loc, "en_us") == 0;
+}
+#else
+static inline bool notes_locale_is_en(void)
+{
+    return false;
+}
+#endif
+static inline const char *notes_locale_tr(const char *zh, const char *en)
+{
+    return notes_locale_is_en() ? en : zh;
+}
 void note_buffer_clear(note_buffer_t *buffer);
 bool note_buffer_append(note_buffer_t *buffer, const void *data, size_t bytes);
 bool note_encode(const note_t *note, note_buffer_t *buffer);

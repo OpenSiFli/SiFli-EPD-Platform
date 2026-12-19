@@ -194,23 +194,23 @@
     },
     "music_mode_sequence": {
       "zh_cn": "顺序播放",
-      "en_us": "sequential"
+      "en_us": "Sequential"
     },
     "music_mode_list": {
       "zh_cn": "列表循环",
-      "en_us": "repeat all"
+      "en_us": "Repeat all"
     },
     "music_mode_one": {
       "zh_cn": "单曲循环",
-      "en_us": "repeat one"
+      "en_us": "Repeat one"
     },
     "music_mode_shuffle": {
       "zh_cn": "随机播放",
-      "en_us": "shuffle"
+      "en_us": "Shuffle"
     },
     "music_timer_off": {
       "zh_cn": "关闭",
-      "en_us": "off"
+      "en_us": "Off"
     },
     "music_timer_15": {
       "zh_cn": "15 分钟",
@@ -226,7 +226,7 @@
     },
     "music_timer_track": {
       "zh_cn": "本曲结束",
-      "en_us": "end of track"
+      "en_us": "End of track"
     },
     "music_err_memory": {
       "zh_cn": "内存不足",
@@ -295,6 +295,30 @@
     "music_lyrics_tap": {
       "zh_cn": "轻点查看歌词",
       "en_us": "Tap for lyrics"
+    },
+    "music_set_cover": {
+      "zh_cn": "设为休眠封面",
+      "en_us": "Set as sleep cover"
+    },
+    "music_cover_eyebrow": {
+      "zh_cn": "正在播放",
+      "en_us": "NOW PLAYING"
+    },
+    "music_cover_artist_fallback": {
+      "zh_cn": "正在播放",
+      "en_us": "Bloom Audio Player"
+    },
+    "music_cover_album_fallback": {
+      "zh_cn": "音乐播放休眠封面",
+      "en_us": "Music Sleep Cover"
+    },
+    "music_cover_saved": {
+      "zh_cn": "已设为音乐休眠封面",
+      "en_us": "Music set as sleep cover"
+    },
+    "music_cover_failed": {
+      "zh_cn": "休眠封面设置失败",
+      "en_us": "Cover update failed"
     }
   }
 }

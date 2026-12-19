@@ -59,14 +59,14 @@ bool raster_io_open(raster_decoder_t *decoder)
         bool ok = decoder->fd >= 0 && fstat(decoder->fd, &st) == 0 &&
                   S_ISREG(st.st_mode) && st.st_size >= 8;
         storage_unlock();
-        if (!ok) { strcpy(decoder->error, "无法打开图片"); return false; }
+        if (!ok) { strcpy(decoder->error, "unable to open image"); return false; }
         decoder->file_size = st.st_size;
     }
-    if (decoder->file_size < 8) { strcpy(decoder->error, "图片文件不完整"); return false; }
+    if (decoder->file_size < 8) { strcpy(decoder->error, "incomplete image file"); return false; }
     const size_t read_bytes = READ_BYTES + 31;
     decoder->read_memory = raster_reserve(EPD_MEMORY_REGION_HCPU_PSRAM, &read_bytes, 1) ?
                            epd_app_alloc(read_bytes, EPD_APP_PSRAM) : NULL;
-    if (!decoder->read_memory) { strcpy(decoder->error, "图片内存不足"); return false; }
+    if (!decoder->read_memory) { strcpy(decoder->error, "out of image memory"); return false; }
     decoder->read_buffer = (uint8_t *)RT_ALIGN((uintptr_t)decoder->read_memory, 32);
     return true;
 }

@@ -328,7 +328,7 @@ static void update_row(const note_t *n)
     book_add(n->notebook);
     row->id = n->id; row->revision = n->revision; row->created = n->created; row->updated = n->updated;
     row->deleted = n->deleted; row->pinned = n->pinned; strcpy(row->notebook, n->notebook);
-    note_display_title(n, row->title, sizeof(row->title));
+    note_raw_title(n, row->title, sizeof(row->title));
     for (size_t b = 0; b < n->count; ++b) {
         if (n->blocks[b].kind == NOTE_TASK && !n->blocks[b].checked) ++row->tasks;
         if (!row->summary[0] && n->blocks[b].text[0]) {
@@ -547,8 +547,11 @@ static void record_notification(bool finished)
     size_t len=strlen(title);if(len>=sizeof(notification.title))len=sizeof(notification.title)-1;
     while(len&&((unsigned char)title[len]&0xc0)==0x80)--len;memcpy(notification.title,title,len);
     snprintf(notification.text,sizeof(notification.text),"%s · %02lu:%02lu",
-        finished?((state->view.speech_error||state->view.error||state->view.dirty)?"录音已停止，请查看保存状态":"录音已保存"):
-        state->view.paused?"录音已暂停":"正在录音",
+        finished?((state->view.speech_error||state->view.error||state->view.dirty)?
+            notes_locale_tr("录音已停止，请查看保存状态","Recording stopped; check save status"):
+            notes_locale_tr("录音已保存","Recording saved")):
+        state->view.paused?notes_locale_tr("录音已暂停","Recording paused"):
+            notes_locale_tr("正在录音","Recording"),
         (unsigned long)(state->view.recording_ms/60000),(unsigned long)(state->view.recording_ms/1000%60));
     notification.ongoing=!finished;unlock();epd_notification_publish(state->owner,&notification);
 }
@@ -654,7 +657,7 @@ static notes_error_t query_notes(const char *query, bool tasks_only)
                 }
                 notes_task_t *task = &tasks[task_count++];
                 task->note = n.id; task->block = b->id; task->checked = b->checked;
-                note_display_title(&n, task->title, sizeof(task->title)); utf8_caption(task->text, sizeof(task->text), b->text);
+                note_raw_title(&n, task->title, sizeof(task->title)); utf8_caption(task->text, sizeof(task->text), b->text);
             }
         }
         if (matched) found[matches_count++] = n.id;
@@ -810,14 +813,15 @@ static notes_error_t io_command(job_t *job)
     case N_NEW:
         if (job->argument != 1 && !book_name_valid(job->text)) { e = NOTES_INVALID; break; }
         if(job->argument==1){
+            const char *quick_title=notes_locale_tr("随手待办","Quick Tasks");
             uint32_t id=0;lock();for(size_t i=0;i<state->row_count;++i)
-                if(!state->rows[i].deleted&&!strcmp(state->rows[i].title,"随手待办")){id=state->rows[i].id;break;}
+                if(!state->rows[i].deleted&&(!strcmp(state->rows[i].title,quick_title)||!strcmp(state->rows[i].title,"随手待办")||!strcmp(state->rows[i].title,"Quick Tasks"))){id=state->rows[i].id;break;}
             unlock();if(id)e=notes_store_load(&state->store,id,&n);
             if(id&&!e){if(!note_insert(&n,n.count,NOTE_TASK,""))e=NOTES_NOMEM;else e=notes_store_save(&state->store,&n);
                 if(!e){update_row(&n);install_document(&n);}break;}
         }
         e = notes_store_new(&state->store, &n);
-        if(!e&&job->argument==1)strcpy(n.title,"随手待办");
+        if(!e&&job->argument==1)strcpy(n.title,notes_locale_tr("随手待办","Quick Tasks"));
         if(!e&&job->argument!=1)strcpy(n.notebook,job->text);
         if (!e && !note_insert(&n, 0, job->argument==1 ? NOTE_TASK : NOTE_TEXT, "")) e = NOTES_NOMEM;
         if (!e) e = notes_store_save(&state->store, &n);
@@ -854,7 +858,7 @@ static notes_error_t io_command(job_t *job)
         { const char *ext = strrchr(job->text, '.');
           if (!ext || (extension_compare(ext, ".png") && extension_compare(ext, ".jpg") && extension_compare(ext, ".jpeg"))) { e = NOTES_INVALID; break; } }
         if (!document_snapshot(&n)) { e = NOTES_NOMEM; break; }
-        { note_block_t *b = note_insert(&n, n.count, NOTE_IMAGE, "图片");
+        { note_block_t *b = note_insert(&n, n.count, NOTE_IMAGE, notes_locale_tr("图片", "Image"));
           e = b ? notes_store_attachment(&state->store, &n, b->id, job->text) : NOTES_NOMEM; }
         if (!e) e = notes_store_save(&state->store, &n);
         if (!e) { update_row(&n); install_document(&n); } break;
@@ -873,7 +877,7 @@ static notes_error_t io_command(job_t *job)
     case N_REC_START:
         player_close();
         if (!document_snapshot(&n)) { e = NOTES_NOMEM; break; }
-        { note_block_t *b = note_insert(&n, n.count, NOTE_AUDIO, "录音");
+        { note_block_t *b = note_insert(&n, n.count, NOTE_AUDIO, notes_locale_tr("录音", "Recording"));
           if (!b) { e = NOTES_NOMEM; break; }
           snprintf(b->attachment, sizeof(b->attachment), "attachments/%08lx.wav", (unsigned long)b->id);
           notes_note_path(path, sizeof(path), n.id, b->attachment); state->record_id = b->id; }
@@ -895,7 +899,9 @@ static notes_error_t io_command(job_t *job)
     case N_REC_MARK:
         record_update(); lock();
         {char title[96];note_block_t *audio=note_find(&state->document,state->record_id);
-        snprintf(title,sizeof(title),"重点 %u",(unsigned)(audio?audio->mark_count+1:1));
+        unsigned mark_num=(unsigned)(audio?audio->mark_count+1:1);
+        if(notes_locale_is_en())snprintf(title,sizeof(title),"Marker %u",mark_num);
+        else snprintf(title,sizeof(title),"重点 %u",mark_num);
         if (!note_mark(&state->document, state->record_id, state->view.recording_ms, job->text[0] ? job->text : title)) e = NOTES_NOMEM;
         else dirty(); unlock(); break;
         }
@@ -922,7 +928,7 @@ static notes_error_t io_command(job_t *job)
             player_close(); e = NOTES_IO;
         } else {
             epd_media_t media = {.audio_type=AUDIO_TYPE_LOCAL_MUSIC, .capabilities=EPD_MEDIA_CAN_PAUSE, .playing=true};
-            snprintf(media.title, sizeof(media.title), "%s", "笔记录音");
+            snprintf(media.title, sizeof(media.title), "%s", notes_locale_tr("笔记录音", "Note Recording"));
             epd_media_publish_state(state->owner, &media, ((uint64_t)state->player_note << 32) | job->id, false);
             lock(); state->view.playing = true;state->view.playback_block=job->id;state->view.playback_note=state->player_note;state->view.playback_ms=state->player_seek*1000; changed(); unlock();
         } break;
@@ -1074,7 +1080,7 @@ static void io_run(void *unused)
         if (state->player) {
             if (state->player && state->player_progress && state->player_seek) {
                 uint32_t seek = state->player_seek; state->player_seek = 0;
-                if (mp3ctrl_seek(state->player, seek)) { player_close(); status_error(NOTES_IO, "无法跳转录音"); }
+                if (mp3ctrl_seek(state->player, seek)) { player_close(); status_error(NOTES_IO, notes_locale_tr("无法跳转录音", "Cannot seek recording")); }
             }
             if (state->player_end || stop || flush || !notes_store_valid(&state->store)) {
                 if (state->player_end) state->player_resume = 0;
@@ -1109,13 +1115,13 @@ static void run(epd_service_t *owner)
     }
     state->io_stack = note_alloc(12288);
     if (!state->io_stack || rt_thread_init(&state->io_thread, "notes_io", io_run, NULL, state->io_stack, 12288, 24, 10) != RT_EOK) {
-        status_error(NOTES_NOMEM, "无法启动笔记保存服务"); note_free(state->io_stack); state->io_stack = NULL;
+        status_error(NOTES_NOMEM, notes_locale_tr("无法启动笔记保存服务", "Cannot start notes storage service")); note_free(state->io_stack); state->io_stack = NULL;
         lock(); app_work_release(&state->work); unlock(); epd_service_sleep_release(owner); return;
     }
     state->io_thread.cleanup = io_cleanup; state->io_done = false;
     if (rt_thread_startup(&state->io_thread) != RT_EOK) {
         rt_thread_detach(&state->io_thread); note_free(state->io_stack); state->io_stack = NULL;
-        status_error(NOTES_NOMEM, "无法启动笔记保存服务");
+        status_error(NOTES_NOMEM, notes_locale_tr("无法启动笔记保存服务", "Cannot start notes storage service"));
         lock(); app_work_release(&state->work); unlock(); epd_service_sleep_release(owner); return;
     }
     state->io_started = true;

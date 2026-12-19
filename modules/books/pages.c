@@ -13,6 +13,8 @@
 #include "../common/reader/reader_geometry.h"
 #include "../common/reader/reader_ui_layout.h"
 #include "../common/reader/reader_view_touch_ui.h"
+#include "../common/reader/reader_note_ui.h"
+#include "../common/reader/reader_internal.h"
 
 
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
@@ -537,6 +539,17 @@ static void bookshelf_sheet_close(void)
     current->bookshelf_delete_armed = false;
 }
 
+static bool bookshelf_sheet_key(uint32_t key)
+{
+    if (key != LV_KEY_ESC) return false;
+    if (current && current->foreground && current->bookshelf_sheet && pending_page == NAV_IDLE)
+    {
+        pending_page = BOOKSHELF_SHEET_CLOSE;
+        if (books_service) epd_service_ui_request(books_service, 0);
+    }
+    return true;
+}
+
 static void bookshelf_sheet_open(unsigned book_index)
 {
     if (!current || !current->screen) return;
@@ -553,6 +566,9 @@ static void bookshelf_sheet_open(unsigned book_index)
     lv_obj_add_flag(mask, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK);
     lv_obj_add_event_cb(mask, bookshelf_sheet_outside, LV_EVENT_CLICKED, NULL);
     current->bookshelf_sheet = mask;
+    static const epd_input_ops_t sheet_ops = {.key = bookshelf_sheet_key};
+    lv_group_t *sheet_group = epd_app_input_group(mask);
+    if (sheet_group) epd_input_set_ops(sheet_group, &sheet_ops);
 
     int sw = WIDTH - epd_ui_px(48);
     int pad = epd_ui_px(24), row_h = epd_ui_touch(66), gap = epd_ui_px(10);
@@ -1793,12 +1809,19 @@ static void books_locale_refresh(void)
     else
     {
         const ui_reader_view_t *reading = ui_reader_view();
+        if (reading->error_code != READER_ERROR_NONE)
+        {
+            epd_reader_set_error_code(reading->error_code);
+            reading = ui_reader_view();
+        }
+        bool has_error = reading->error_code != READER_ERROR_NONE || reading->error[0] != '\0';
         updated &= reader_status_render();
         updated &= reader_footer_render();
-        if (!reading->ready && !reading->error[0] && current->reader_loading_shown && !current->reader_has_content)
+        if (epd_reader_note_visible()) reader_note_ui_process();
+        if (!reading->ready && !has_error && current->reader_loading_shown && !current->reader_has_content)
             updated &= text_update(current->reader_body, document_view_active() ?
                         epd_get_str(reader_preparing) : epd_get_str(reader_paginating));
-        else if (!document_view_active() && !reading->error[0] && reading->text && !reading->text[0])
+        else if (!document_view_active() && !has_error && reading->text && !reading->text[0])
             updated &= text_update(current->reader_body, epd_get_str(reader_empty));
         if (current->reader_panel_title)
             updated &= text_update(current->reader_panel_title, current->reader_toc_panel ?

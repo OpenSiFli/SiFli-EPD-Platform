@@ -1,5 +1,6 @@
 #include "ui_weather_data.h"
 #include "weather.h"
+#include "weather_store.h"
 #include "platform/epd_i18n.h"
 #include "platform/epd_widget.h"
 #include <stdio.h>
@@ -7,6 +8,7 @@
 
 static ui_weather_view_t view;
 static bool initialized;
+static bool widget_cleared;
 
 static void value_text(char *buffer, size_t size, int value, const char *unit)
 {
@@ -17,16 +19,28 @@ static void value_text(char *buffer, size_t size, int value, const char *unit)
 bool ui_weather_process(void)
 {
     weather_info_t data;
+    weather_config_t cfg;
     weather_get_info(&data);
+    weather_get_config(&cfg);
+    bool configured = weather_config_valid(&cfg);
+    memset(&cfg, 0, sizeof(cfg));
     uint32_t locale_revision = epd_locale_revision();
-    if (initialized && data.revision == view.revision && locale_revision == view.locale_revision) return false;
+    if (initialized && data.revision == view.revision &&
+        locale_revision == view.locale_revision &&
+        view.configured == configured)
+        return false;
     memset(&view, 0, sizeof(view));
     initialized = true;
     view.revision = data.revision;
     view.locale_revision = locale_revision;
+    view.valid = data.valid;
+    view.configured = configured;
     view.code = data.parts[WEATHER_NOW].valid ? data.code : 999;
-    snprintf(view.city, sizeof(view.city), "%s", data.city[0] ? data.city : epd_get_str(weather_title));
-    snprintf(view.temperature, sizeof(view.temperature), "--℃");
+    snprintf(view.city, sizeof(view.city), "%s",
+             (configured || data.valid) && data.city[0] ? data.city : epd_get_str(weather_title));
+    bool en = !strcmp(epd_locale_get(), "en_us");
+    const char *deg = en ? "°C" : "℃";
+    snprintf(view.temperature, sizeof(view.temperature), "--%s", deg);
     snprintf(view.description, sizeof(view.description), "%s", epd_get_str(weather_no_data));
     snprintf(view.range_wind, sizeof(view.range_wind), "%s", epd_get_str(weather_range_missing));
     EPD_FMT_weather_updated_at(view.update_time, sizeof(view.update_time), "--");
@@ -43,12 +57,20 @@ bool ui_weather_process(void)
         snprintf(f->temperature_range, sizeof(f->temperature_range), "--");
         snprintf(f->wind, sizeof(f->wind), "--");
     }
-    if (!data.valid) return true;
+    if (!data.valid)
+    {
+        if (!configured && !widget_cleared)
+        {
+            if (epd_widget_clear("weather", "current"))
+                widget_cleared = true;
+        }
+        return true;
+    }
     char feels[24], high[24], low[24];
-    value_text(view.temperature, sizeof(view.temperature), data.temperature, "℃");
-    value_text(feels, sizeof(feels), data.feels_like, "℃");
-    value_text(high, sizeof(high), data.high, "℃");
-    value_text(low, sizeof(low), data.low, "℃");
+    value_text(view.temperature, sizeof(view.temperature), data.temperature, deg);
+    value_text(feels, sizeof(feels), data.feels_like, deg);
+    value_text(high, sizeof(high), data.high, deg);
+    value_text(low, sizeof(low), data.low, deg);
     if (data.parts[WEATHER_NOW].valid)
         EPD_FMT_weather_description(view.description, sizeof(view.description), data.text, feels);
     EPD_FMT_weather_range_wind(view.range_wind, sizeof(view.range_wind), high, low,
@@ -86,7 +108,7 @@ bool ui_weather_process(void)
         dst->temp_valid = (src->low != WEATHER_MISSING && src->high != WEATHER_MISSING);
         snprintf(dst->date, sizeof(dst->date), "%s", strlen(src->date) == 10 ? src->date + 5 : src->date);
         snprintf(dst->text, sizeof(dst->text), "%s", src->text);
-        snprintf(dst->temperature_range, sizeof(dst->temperature_range), "%d℃~%d℃", src->low, src->high);
+        snprintf(dst->temperature_range, sizeof(dst->temperature_range), "%d%s~%d%s", src->low, deg, src->high, deg);
         EPD_FMT_weather_forecast_wind(dst->wind, sizeof(dst->wind), src->wind_dir,
                  src->wind_scale_text[0] ? src->wind_scale_text : "--");
     }
@@ -100,7 +122,8 @@ bool ui_weather_process(void)
         snprintf(snap.badge, sizeof(snap.badge), "%d°/%d°", data.low, data.high);
     else if (data.aqi >= 0)
         snprintf(snap.badge, sizeof(snap.badge), "AQI %d", data.aqi);
-    epd_widget_publish("weather", "current", &snap);
+    if (epd_widget_publish("weather", "current", &snap))
+        widget_cleared = false;
     return true;
 }
 

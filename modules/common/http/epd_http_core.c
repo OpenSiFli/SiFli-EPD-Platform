@@ -2,7 +2,9 @@
 #include "epd_http_internal.h"
 #include "epd_memory.h"
 #include "network.h"
+#include "wlan_service.h"
 #include <tls_client.h>
+#include <mbedtls/ecp.h>
 #include <lwip/api.h>
 #include <lwip/sockets.h>
 #include <string.h>
@@ -69,6 +71,42 @@ static void connection_report(connection_diag_t *diag, http_reader_t *reader,
 #define CONNECTION_STAGE(index, name) ((void)0)
 #define CONNECTION_RET(value) (value)
 #endif
+
+static void tls_wait_io(http_reader_t *reader, int ret)
+{
+#if defined(MBEDTLS_CLIENT_H)
+    int fd = reader->tls ? reader->tls->server_fd.fd : -1;
+    if (fd < 0)
+    {
+        rt_thread_mdelay(10);
+        return;
+    }
+    if (ret == MBEDTLS_ERR_SSL_WANT_READ)
+    {
+#if defined(BUILD_DLMODULE)
+        if (reader->tls->ssl.in_offt != RT_NULL && reader->tls->ssl.in_msglen > 0)
+            return;
+#else
+        if (mbedtls_ssl_get_bytes_avail(&reader->tls->ssl) > 0)
+            return;
+#endif
+    }
+    fd_set fds;
+    struct timeval wait = {0, 20000};
+    FD_ZERO(&fds);
+    FD_SET(fd, &fds);
+    int sel = select(fd + 1,
+                     ret == MBEDTLS_ERR_SSL_WANT_READ ? &fds : RT_NULL,
+                     ret == MBEDTLS_ERR_SSL_WANT_WRITE ? &fds : RT_NULL,
+                     RT_NULL, &wait);
+    if (sel < 0 && errno != EINTR)
+        rt_thread_mdelay(10);
+#else
+    (void)reader;
+    (void)ret;
+    rt_thread_mdelay(10);
+#endif
+}
 
 bool epd_http_core_fail(http_reader_t *reader, const char *stage, int detail)
 {
@@ -294,7 +332,7 @@ static int tls_read(http_reader_t *reader, unsigned char *buffer, size_t size)
             reader->response->detail = ret;
             return ret;
         }
-        rt_thread_mdelay(10);
+        tls_wait_io(reader, ret);
     }
     return -1;
 }
@@ -315,7 +353,7 @@ static bool tls_write(http_reader_t *reader, const void *buffer, size_t size)
             size -= (size_t)ret;
         }
         else if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)
-            rt_thread_mdelay(10);
+            tls_wait_io(reader, ret);
         else return fail(reader, "request-write", ret ? ret : -RT_ERROR);
     }
     return !expired(reader);
@@ -470,6 +508,12 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
     int fd = CONNECTION_RET(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (fd < 0) return fail(reader, "tcp-connect", errno);
     reader->tls->server_fd.fd = fd;
+#ifdef TCP_NODELAY
+    {
+        int nodelay = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    }
+#endif
     if (CONNECTION_RET(ioctlsocket(fd, FIONBIO, &nonblocking)) != 0) return fail(reader, "tcp-nonblock", errno);
     if (reader->stream)
     {
@@ -558,7 +602,7 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
         }
         if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE)
             return fail(reader, "tls-handshake", ret);
-        rt_thread_mdelay(10);
+        tls_wait_io(reader, ret);
     }
     return false;
 }
@@ -848,6 +892,9 @@ bool epd_http_core_perform(http_reader_t *reader, char **body, size_t *used, boo
     const epd_http_stream_request_t *stream = reader->stream;
     char *line = NULL;
     bool complete = false;
+#if defined(EPD_WLAN_SERVICE_H)
+    bool low_latency = false;
+#endif
     if (!request) CONNECTION_RETURN(fail(reader, "request-invalid", -RT_EINVAL));
     reader->start = reader->progress = reader->phase_start = rt_tick_get();
     reader->port = stream && stream->port ? stream->port : 443;
@@ -872,6 +919,10 @@ bool epd_http_core_perform(http_reader_t *reader, char **body, size_t *used, boo
     if (expired(reader) || !request_valid(reader)) CONNECTION_RETURN(false);
     line = epd_app_alloc(LINE_SIZE, EPD_APP_PSRAM);
     if (!line) CONNECTION_RETURN(fail(reader, "headers-alloc", -RT_ENOMEM));
+#if defined(EPD_WLAN_SERVICE_H)
+    wlan_service_low_latency_acquire();
+    low_latency = true;
+#endif
     reader->buffer = epd_app_alloc(IO_SLICE, EPD_APP_PSRAM);
     if (!reader->buffer) { fail(reader, "receive-alloc", -RT_ENOMEM); goto finish; }
     reader->tls = epd_app_alloc(sizeof(*reader->tls), EPD_APP_PSRAM);
@@ -901,6 +952,23 @@ bool epd_http_core_perform(http_reader_t *reader, char **body, size_t *used, boo
     diag.last_ret = reader->response->detail;
 #endif
     if (reader->response->detail || expired(reader)) goto finish;
+#if defined(MBEDTLS_ECP_C) && defined(MBEDTLS_ECP_DP_CURVE25519_ENABLED) && defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+    {
+        static const mbedtls_ecp_group_id fast_curves[] = {
+            MBEDTLS_ECP_DP_CURVE25519,
+            MBEDTLS_ECP_DP_SECP256R1,
+#ifdef MBEDTLS_ECP_DP_SECP384R1_ENABLED
+            MBEDTLS_ECP_DP_SECP384R1,
+#endif
+            MBEDTLS_ECP_DP_NONE,
+        };
+#if defined(BUILD_DLMODULE)
+        reader->tls->conf.curve_list = fast_curves;
+#else
+        mbedtls_ssl_conf_curves(&reader->tls->conf, fast_curves);
+#endif
+    }
+#endif
     if (reader->tls->conf.authmode != MBEDTLS_SSL_VERIFY_REQUIRED)
     { fail(reader, "tls-authmode", -RT_ERROR); goto finish; }
     if (!tls_connect(reader CONNECTION_PASS)) goto finish;
@@ -934,6 +1002,9 @@ finish:
      * Release record buffers here before the legacy wrapper allocates gzip. */
     if (reader->tls) mbedtls_client_close(reader->tls);
     reader->tls = NULL;
+#if defined(EPD_WLAN_SERVICE_H)
+    if (low_latency) wlan_service_low_latency_release();
+#endif
     if (stream && complete) complete = !expired(reader);
     if (!complete && !reader->response->detail) reader->response->detail = -RT_ERROR;
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
@@ -986,7 +1057,7 @@ bool epd_http_stream_perform(const epd_http_stream_request_t *request,
     if (request->cancelled && request->cancelled(request->user)) {
         fail(&reader, "cancelled", -RT_EINTR); goto finish;
     }
-    reader.memory_work = epd_activity_work_open(256u * 1024u, 8192u);
+    reader.memory_work = epd_activity_work_open(256u * 1024u, 4096u);
     if (!reader.memory_work) { fail(&reader, "memory-admission", -RT_ENOMEM); goto finish; }
     epd_activity_guard_t memory_guard;
     if (!epd_activity_work_enter(reader.memory_work, &memory_guard)) {

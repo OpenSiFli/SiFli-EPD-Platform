@@ -25,6 +25,7 @@ typedef struct {
     lv_obj_t *previous, *next, *counter, *photos, *albums, *title, *back;
     gallery_entry_t entries[GALLERY_ROWS];
     gallery_result_t *thumbs[GALLERY_ROWS];
+    bool thumb_failed[GALLERY_ROWS];
     char path[STORAGE_PATH_MAX], anchor[STORAGE_PATH_MAX], albums_anchor[STORAGE_PATH_MAX];
     unsigned first, albums_first, count, total, directories, thumb_next, thumb_row;
     uint32_t request, revision, catalog_revision, card_session, locale_revision, scale_revision;
@@ -211,6 +212,12 @@ static void browser_text(browser_t *page)
         lv_obj_set_style_text_color(tabs[i], selected ? lv_color_white() : lv_color_black(), 0);
         lv_obj_set_style_text_color(lv_obj_get_child(tabs[i], 0), selected ? lv_color_white() : lv_color_black(), 0);
     }
+    for (unsigned i = 0; i < page->count && i < GALLERY_ROWS; ++i) {
+        if (page->entries[i].directory && !strcmp(page->entries[i].path, PHOTO_ROOT))
+            epd_app_text(page->labels[i], epd_get_str(gallery_tf_album));
+        else if (!page->entries[i].directory && page->thumb_failed[i])
+            epd_app_text(page->labels[i], epd_get_str(gallery_bad_image));
+    }
     page->locale_revision = epd_locale_revision();
 }
 
@@ -332,6 +339,7 @@ static void browser_scan(browser_t *page)
     page->current = false;
     page->complete = false;
     page->count = page->total = page->directories = page->thumb_next = 0;
+    memset(page->thumb_failed, 0, sizeof(page->thumb_failed));
     for (unsigned i = 0; i < GALLERY_ROWS; ++i) {
         drop_image(page->images[i], &page->thumbs[i]);
         visible(page->rows[i], false);
@@ -400,6 +408,7 @@ static void browser_apply(browser_t *page, const gallery_result_t *result)
     page->catalog_revision = result->catalog_revision;
     page->revision = result->catalog_generation ? result->catalog_generation : browser_revision(page);
     page->thumb_next = 0;
+    memset(page->thumb_failed, 0, sizeof(page->thumb_failed));
     page->current = true;
     browser_show(page);
 }
@@ -458,11 +467,13 @@ static void browser_update(browser_t *page)
         unsigned row = page->thumb_row;
         if (result && !result->error_code) {
             page->thumbs[row] = result;
+            page->thumb_failed[row] = false;
             lv_image_set_src(page->images[row], &result->image);
             visible(page->images[row], true);
             visible(page->labels[row], page->entries[row].directory);
         } else {
             gallery_result_free(result);
+            page->thumb_failed[row] = true;
             if (!page->entries[row].directory)
                 epd_app_text(page->labels[row], epd_get_str(gallery_bad_image));
             visible(page->labels[row], true);
@@ -580,6 +591,25 @@ static void viewer_move(viewer_t *page, bool next)
 }
 
 static bool viewer_en(void) { return !strcmp(epd_locale_get(), "en_us"); }
+
+static void viewer_btn_text(lv_obj_t *btn, const char *txt)
+{
+    if (!btn) return;
+    lv_obj_t *lbl = lv_obj_get_child(btn, 0);
+    if (lbl) epd_app_text(lbl, txt);
+}
+
+static void viewer_bar_retranslate(viewer_t *page)
+{
+    if (!page) return;
+    bool en = viewer_en();
+    viewer_btn_text(page->btn_wall, en ? "Wall" : "设壁纸");
+    viewer_btn_text(page->btn_cover, en ? "Cover" : "设封面");
+    viewer_btn_text(page->btn_rotate, en ? "Rotate" : "旋转");
+    viewer_btn_text(page->btn_refresh, en ? "Clean" : "精刷");
+    viewer_btn_text(page->btn_del, page->del_armed ? (en ? "Confirm?" : "确认删除")
+                                                   : (en ? "Delete" : "删除"));
+}
 
 static void viewer_bar_set(viewer_t *page, bool show)
 {
@@ -769,13 +799,17 @@ static void viewer_touch(lv_event_t *event)
 }
 static void viewer_key(epd_app_key_t key, epd_app_key_event_t event, void *data)
 {
-    if (event == EPD_APP_KEY_CLICKED) viewer_move(data, key == EPD_APP_KEY3);
+    viewer_t *page = data;
+    if (!page || event != EPD_APP_KEY_CLICKED) return;
+    if (page->bar_open || page->del_armed) viewer_bar_set(page, false);
+    viewer_move(page, key == EPD_APP_KEY3);
 }
 static void viewer_update(viewer_t *page)
 {
     if (page->locale_revision != epd_locale_revision()) {
         page->locale_revision = epd_locale_revision();
         viewer_status(page, page->status_code);
+        viewer_bar_retranslate(page);
     }
     bool sd = !strcmp(storage_path_root(page->path), STORAGE_SD_ROOT);
     bool available = !storage_changing() && storage_path_available(page->path);
@@ -928,7 +962,8 @@ static void viewer_message(gui_app_msg_type_t message, void *parameter)
         page->btn_cover = viewer_bar_btn(page->bar, pad + bw + gap, pad, bw, bh, en ? "Cover" : "设封面", viewer_cover_cb, page, false);
         page->btn_rotate = viewer_bar_btn(page->bar, pad + (bw + gap) * 2, pad, bw, bh, en ? "Rotate" : "旋转", viewer_rotate_cb, page, false);
         page->btn_refresh = viewer_bar_btn(page->bar, pad + (bw + gap) * 3, pad, bw, bh, en ? "Clean" : "精刷", viewer_refresh_cb, page, false);
-        page->btn_del = viewer_bar_btn(page->bar, pad + (bw + gap) * 4, pad, bw, bh, en ? "Del" : "删除", viewer_del_cb, page, false);
+        page->btn_del = viewer_bar_btn(page->bar, pad + (bw + gap) * 4, pad, bw, bh, en ? "Delete" : "删除", viewer_del_cb, page, false);
+        page->locale_revision = epd_locale_revision();
         visible(page->bar, false);
     } else if (message == GUI_APP_MSG_ONRESUME) {
         viewer_active = page;

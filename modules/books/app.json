@@ -15,6 +15,10 @@
     {
       "id": "now_reading",
       "title": "继续阅读",
+      "localized_titles": {
+        "zh_cn": "继续阅读",
+        "en_us": "Continue Reading"
+      },
       "template": "progress",
       "sizes": ["4x1", "4x2"]
     }

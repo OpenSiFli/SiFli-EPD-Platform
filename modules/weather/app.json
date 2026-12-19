@@ -4,11 +4,11 @@
   "name": "天气",
   "default_locale": "zh_cn",
   "localized_names": {"zh_cn": "天气", "en_us": "Weather"},
-  "version": 17,
+  "version": 18,
   "data_version": 1,
   "settings": true,
   "background": true,
   "widgets": [
-    {"id": "current", "title": "实时天气", "template": "metric", "sizes": ["2x1", "4x1"]}
+    {"id": "current", "title": "实时天气", "localized_titles": {"zh_cn": "实时天气", "en_us": "Live Weather"}, "template": "metric", "sizes": ["2x1", "4x1"]}
   ]
 }

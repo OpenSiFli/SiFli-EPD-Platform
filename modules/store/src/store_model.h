@@ -88,6 +88,7 @@ typedef struct
     uint32_t revision;
     bool loaded;
     bool from_cache;
+    char locale[EPD_PKG_LOCALE_MAX];
     char etag[48];
     unsigned cat_count;
     store_category_t cats[STORE_MAX_CATS];
@@ -112,10 +113,11 @@ bool store_parse_url(const char *url, store_url_t *out);
 bool store_resolve_url(const char *base_url, const char *ref, store_url_t *out);
 void store_effective_repo_url(char *out, size_t capacity);
 
-/* Catalog JSON parsing, disk cache load/save, and installed-state merge */
+/* Catalog JSON parsing, locale-keyed disk cache load/save, and installed-state merge */
 bool store_catalog_parse_json(const char *json_text, size_t len, store_catalog_t *out);
-bool store_catalog_load_cache(store_catalog_t *out);
-bool store_catalog_save_cache(const char *json_text, size_t len, const char *etag);
+bool store_catalog_load_cache(store_catalog_t *out, const char *locale);
+bool store_catalog_save_cache(const char *json_text, size_t len, const char *etag, const char *locale);
+void store_catalog_clear_cache_files(void);
 void store_catalog_merge_installed(store_catalog_t *cat,
                                    const epd_pkg_installed_t *installed,
                                    size_t installed_count);

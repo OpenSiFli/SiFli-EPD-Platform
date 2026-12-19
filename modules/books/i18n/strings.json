@@ -575,6 +575,90 @@
     "books_badge_pin": {
       "zh_cn": "置顶",
       "en_us": "PIN"
+    },
+    "books_reader_ai_err_invalid": {
+      "zh_cn": "服务或模型设置无效",
+      "en_us": "Invalid service or model settings"
+    },
+    "books_reader_ai_err_unsupported": {
+      "zh_cn": "当前模型不支持此功能",
+      "en_us": "Unsupported by current model"
+    },
+    "books_reader_ai_err_unauthorized": {
+      "zh_cn": "请先选择并授权 AI 服务",
+      "en_us": "Choose and authorize an AI service"
+    },
+    "books_reader_ai_err_busy": {
+      "zh_cn": "请等待当前操作完成",
+      "en_us": "Wait for the current action"
+    },
+    "books_reader_ai_err_memory": {
+      "zh_cn": "内存不足，请稍后重试",
+      "en_us": "Not enough memory. Try again."
+    },
+    "books_reader_ai_err_network": {
+      "zh_cn": "网络不可用，请检查连接",
+      "en_us": "Network unavailable. Check connection."
+    },
+    "books_reader_ai_err_tls": {
+      "zh_cn": "安全连接失败，请稍后重试",
+      "en_us": "Secure connection failed"
+    },
+    "books_reader_ai_err_auth": {
+      "zh_cn": "服务凭证无效，请检查设置",
+      "en_us": "Invalid service credentials"
+    },
+    "books_reader_ai_err_rate_limit": {
+      "zh_cn": "请求过于频繁，请稍后重试",
+      "en_us": "Too many requests. Try again later."
+    },
+    "books_reader_ai_err_server": {
+      "zh_cn": "服务暂时不可用",
+      "en_us": "Service temporarily unavailable"
+    },
+    "books_reader_ai_err_protocol": {
+      "zh_cn": "未能读取服务回复",
+      "en_us": "Could not read the reply"
+    },
+    "books_reader_ai_err_limit": {
+      "zh_cn": "内容过长，请缩短问题",
+      "en_us": "Message too long. Shorten your question."
+    },
+    "books_reader_ai_err_timeout": {
+      "zh_cn": "等待回复超时",
+      "en_us": "The reply timed out"
+    },
+    "books_reader_ai_err_incomplete": {
+      "zh_cn": "回复中断",
+      "en_us": "Response interrupted"
+    },
+    "books_reader_ai_err_storage": {
+      "zh_cn": "存储异常，请稍后重试",
+      "en_us": "Storage error. Try again."
+    },
+    "books_reader_ai_err_not_found": {
+      "zh_cn": "服务或模型已被移除",
+      "en_us": "Service or model not found"
+    },
+    "books_reader_ai_speech_setup": {
+      "zh_cn": "请在系统设置中配置语音服务",
+      "en_us": "Configure speech in Settings"
+    },
+    "books_reader_ai_speech_busy": {
+      "zh_cn": "语音正在使用中，请稍后重试",
+      "en_us": "Speech is busy. Try again later."
+    },
+    "books_reader_ai_speech_quota": {
+      "zh_cn": "语音服务额度不足",
+      "en_us": "Speech quota exhausted"
+    },
+    "books_reader_ai_speech_full": {
+      "zh_cn": "朗读文字过长",
+      "en_us": "Reading text is too long"
+    },
+    "books_reader_ai_speech_failed": {
+      "zh_cn": "语音已中断，请重试",
+      "en_us": "Speech interrupted. Try again."
     }
   }
 }

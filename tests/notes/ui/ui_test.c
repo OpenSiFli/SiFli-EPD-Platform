@@ -113,7 +113,8 @@ static void epd_app_font_destroy(lv_font_t *font){lv_tiny_ttf_destroy(font);}
 #define RTM_EXPORT(name)
 #define epd_get_str(name) host_str_##name
 static const char *host_str_keyboard_voice="语音",*host_str_keyboard_hide="收起",*host_str_keyboard_pinyin="输入拼音";
-static const char *host_str_keyboard_numbers="数字",*host_str_keyboard_chinese="中文拼音";
+static const char *host_str_keyboard_numbers="数字",*host_str_keyboard_chinese="中文拼音",
+    *host_str_keyboard_caps="CAPS",*host_str_keyboard_abc="ABC",*host_str_keyboard_english="English";
 void epd_keyboard_open_voice(lv_obj_t *o);
 static void ui_voice_input_open_for(lv_obj_t *o){(void)o;}
 #include "keyboard_actual.inc"

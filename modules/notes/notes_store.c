@@ -103,7 +103,7 @@ static void summarize(const note_t *n, notes_row_t *row)
 {
     memset(row, 0, sizeof(*row)); row->id=n->id; row->revision=n->revision;
     row->created=n->created; row->updated=n->updated; row->pinned=n->pinned; row->deleted=n->deleted;
-    strcpy(row->notebook,n->notebook); note_display_title(n,row->title,sizeof(row->title));
+    strcpy(row->notebook,n->notebook); note_raw_title(n,row->title,sizeof(row->title));
     for(size_t i=0;i<n->count;++i) {
         if(n->blocks[i].kind==NOTE_TASK&&!n->blocks[i].checked)++row->tasks;
         if(!row->summary[0]&&n->blocks[i].text[0]) {

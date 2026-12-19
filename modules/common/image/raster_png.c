@@ -24,7 +24,7 @@ static png_voidp png_alloc(png_structp png, png_alloc_size_t bytes)
         context->window_reserve = NULL;
     }
     else memory = raster_fast_alloc(context->decoder, bytes);
-    if (!memory) strcpy(context->decoder->error, "图片内存不足");
+    if (!memory) strcpy(context->decoder->error, "out of image memory");
     return memory;
 }
 
@@ -38,7 +38,7 @@ static void png_free_memory(png_structp png, png_voidp pointer)
 static void png_failure(png_structp png, png_const_charp text)
 {
     png_context_t *context = png_get_error_ptr(png);
-    if (!context->decoder->error[0]) strcpy(context->decoder->error, "PNG 解码失败");
+    if (!context->decoder->error[0]) strcpy(context->decoder->error, "PNG decode failed");
     rt_kprintf("[image] PNG: %s\n", text);
     png_longjmp(png, 1);
 }
@@ -57,13 +57,13 @@ bool raster_decode_png(raster_decoder_t *decoder)
     size_t bytes = sizeof(png_context_t);
     png_context_t *context = raster_reserve(EPD_MEMORY_REGION_HCPU_PSRAM, &bytes, 1) ?
         epd_app_alloc(bytes, EPD_APP_PSRAM) : NULL;
-    if (!context) { strcpy(decoder->error, "图片内存不足"); return false; }
+    if (!context) { strcpy(decoder->error, "out of image memory"); return false; }
     memset(context, 0, sizeof(*context));
     context->decoder = decoder;
     bool ok = false;
     /* The repeatedly accessed inflate window gets the first real RAM0 attempt. */
     context->window_reserve = raster_fast_alloc_priority(decoder, 32768);
-    if (!context->window_reserve) { strcpy(decoder->error, "图片内存不足"); goto done; }
+    if (!context->window_reserve) { strcpy(decoder->error, "out of image memory"); goto done; }
     context->png = png_create_read_struct_2(PNG_LIBPNG_VER_STRING, context, png_failure,
                                            png_warning_ignore, context, png_alloc, png_free_memory);
     if (!context->png) goto done;
@@ -116,7 +116,7 @@ bool raster_decode_png(raster_decoder_t *decoder)
                              (channels[format] + sizeof(*decoder->x_map));
     if (row_workspace > RASTER_PNG_ROW_BUDGET)
     {
-        strcpy(decoder->error, "PNG 行缓冲超出预算");
+        strcpy(decoder->error, "PNG row buffer exceeds budget");
         goto done;
     }
     if (!raster_sink_init(decoder, width, height, !interlaced)) goto done;
@@ -128,7 +128,7 @@ bool raster_decode_png(raster_decoder_t *decoder)
         png_get_channels(context->png, context->info) != channels[format])
         png_error(context->png, "unexpected transformed row format");
     context->row = raster_fast_alloc(decoder, row_bytes);
-    if (!context->row) { strcpy(decoder->error, "图片内存不足"); goto done; }
+    if (!context->row) { strcpy(decoder->error, "out of image memory"); goto done; }
     static const unsigned x0[7] = {0, 4, 0, 2, 0, 1, 0}, y0[7] = {0, 0, 4, 0, 2, 0, 1};
     static const unsigned dx[7] = {8, 8, 4, 4, 2, 2, 1}, dy[7] = {8, 8, 8, 4, 4, 2, 2};
     for (unsigned pass = 0; pass < (interlaced ? 7u : 1u); ++pass)

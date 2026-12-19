@@ -18,6 +18,7 @@ typedef struct
 typedef struct
 {
     uint32_t revision, locale_revision;
+    bool valid, configured;
     int code;
     char city[48], source[96], update_time[128], summary[96];
     char temperature[24], description[96], range_wind[128];

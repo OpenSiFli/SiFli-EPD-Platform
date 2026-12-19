@@ -125,7 +125,7 @@ bool epd_http_perform(const epd_http_request_t *request, epd_http_response_t *re
     if (!request) return fail(&reader, "request-invalid", -RT_EINVAL);
     if (request->cancelled && request->cancelled(request->user))
         return fail(&reader, "cancelled", -RT_EINTR);
-    reader.memory_work = epd_activity_work_open(256u * 1024u, 8192u);
+    reader.memory_work = epd_activity_work_open(256u * 1024u, 4096u);
     if (!reader.memory_work) return fail(&reader, "memory-admission", -RT_ENOMEM);
     epd_activity_guard_t memory_guard;
     if (!epd_activity_work_enter(reader.memory_work, &memory_guard)) {

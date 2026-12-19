@@ -4,6 +4,7 @@
 #include "epd_memory.h"
 #include "network.h"
 #include "storage_file.h"
+#include "platform/epd_locale.h"
 #include "platform/epd_system.h"
 #include <dfs_posix.h>
 #include <dlmodule.h>
@@ -45,8 +46,21 @@ static unsigned want_icons_count;
 static uint32_t status_rev;
 static uint32_t icon_rev;
 static uint32_t toast_rev;
+static store_toast_kind_t toast_kind;
+static char toast_app[EPD_PKG_NAME_MAX];
 static char toast_text[128];
 static uint32_t notif_serial;
+
+static bool svc_is_en(void)
+{
+    const char *loc = epd_locale_get();
+    return loc && strcmp(loc, "en_us") == 0;
+}
+
+static const char *svc_tr(const char *zh, const char *en)
+{
+    return svc_is_en() ? en : zh;
+}
 
 static volatile bool tf_release_req;
 static volatile bool tf_io_busy;
@@ -69,7 +83,18 @@ static void notify_ui(uint32_t delay_ms)
 static void push_toast_locked(const char *text)
 {
     ++toast_rev;
+    toast_kind = STORE_TOAST_RAW;
+    toast_app[0] = '\0';
     snprintf(toast_text, sizeof(toast_text), "%s", text ? text : "");
+    ++status_rev;
+}
+
+static void push_toast_event_locked(store_toast_kind_t kind, const char *app_name)
+{
+    ++toast_rev;
+    toast_kind = kind;
+    snprintf(toast_app, sizeof(toast_app), "%s", app_name ? app_name : "");
+    toast_text[0] = '\0';
     ++status_rev;
 }
 
@@ -79,7 +104,7 @@ static void publish_system_notif(epd_service_t *svc, const char *title, const ch
     epd_notification_t n;
     memset(&n, 0, sizeof(n));
     snprintf(n.id, sizeof(n.id), "store_%lu", (unsigned long)++notif_serial);
-    snprintf(n.title, sizeof(n.title), "%s", title ? title : "应用商店");
+    snprintf(n.title, sizeof(n.title), "%s", title ? title : svc_tr("应用商店", "App Store"));
     snprintf(n.text, sizeof(n.text), "%s", text ? text : "");
     n.ongoing = ongoing;
     (void)epd_notification_publish(svc, &n);
@@ -131,20 +156,18 @@ static void handle_clear_cache(void)
     tf_io_busy = true;
     clear_dir_files(STORE_ICON_DIR);
     clear_dir_files(STORE_TMP_DIR);
-    if (storage_card_io_available())
-    {
-        storage_lock();
-        (void)unlink(STORE_CATALOG_PATH);
-        (void)unlink(STORE_ETAG_PATH);
-        storage_unlock();
-    }
+    store_catalog_clear_cache_files();
     tf_io_busy = false;
 
     if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
     {
-        if (shared_catalog) shared_catalog->etag[0] = '\0';
+        if (shared_catalog)
+        {
+            shared_catalog->etag[0] = '\0';
+            shared_catalog->locale[0] = '\0';
+        }
         ++icon_rev;
-        push_toast_locked("缓存已清除");
+        push_toast_event_locked(STORE_TOAST_CACHE_CLEARED, NULL);
         rt_mutex_release(svc_lock);
     }
     notify_ui(0);
@@ -152,8 +175,14 @@ static void handle_clear_cache(void)
 
 static void handle_refresh(epd_service_t *svc, bool force)
 {
+    epd_pkg_env_t env;
+    epd_pkg_get_env(&env);
+    const char *req_locale = env.locale[0] ? env.locale : "zh_cn";
+    bool en = (strcmp(req_locale, "en_us") == 0);
+
     char cached_etag[48] = {0};
     bool need_disk_seed = false;
+    bool locale_mismatch = false;
 
     if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
     {
@@ -162,15 +191,33 @@ static void handle_refresh(epd_service_t *svc, bool force)
         last_error[0] = '\0';
         if (shared_catalog)
         {
+            if (shared_catalog->loaded && strcmp(shared_catalog->locale, req_locale) != 0)
+            {
+                locale_mismatch = true;
+                shared_catalog->loaded = false;
+                shared_catalog->from_cache = false;
+                shared_catalog->etag[0] = '\0';
+                shared_catalog->locale[0] = '\0';
+            }
             need_disk_seed = !shared_catalog->loaded;
-            if (!force) snprintf(cached_etag, sizeof(cached_etag), "%s", shared_catalog->etag);
+            if (!force && !locale_mismatch)
+                snprintf(cached_etag, sizeof(cached_etag), "%s", shared_catalog->etag);
         }
         ++status_rev;
         rt_mutex_release(svc_lock);
     }
     notify_ui(0);
 
-    /* Load offline disk cache immediately on cold boot so UI isn't blank while connecting */
+    if (locale_mismatch && !tf_release_req && storage_card_io_available())
+    {
+        tf_io_busy = true;
+        storage_lock();
+        (void)unlink(STORE_ETAG_PATH);
+        storage_unlock();
+        tf_io_busy = false;
+    }
+
+    /* Load locale-matched offline disk cache immediately so UI isn't blank while connecting */
     if (need_disk_seed && !tf_release_req)
     {
         store_catalog_t *tmp = epd_app_alloc(sizeof(*tmp), EPD_APP_PSRAM);
@@ -178,13 +225,15 @@ static void handle_refresh(epd_service_t *svc, bool force)
         {
             memset(tmp, 0, sizeof(*tmp));
             tf_io_busy = true;
-            bool loaded = store_catalog_load_cache(tmp);
+            bool loaded = store_catalog_load_cache(tmp, req_locale);
             tf_io_busy = false;
             if (loaded && rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
             {
                 if (shared_catalog && !shared_catalog->loaded)
                 {
+                    uint32_t next_rev = shared_catalog->revision + 1u;
                     *shared_catalog = *tmp;
+                    shared_catalog->revision = next_rev;
                     if (!force && !cached_etag[0])
                         snprintf(cached_etag, sizeof(cached_etag), "%s", shared_catalog->etag);
                 }
@@ -196,8 +245,6 @@ static void handle_refresh(epd_service_t *svc, bool force)
         }
     }
 
-    epd_pkg_env_t env;
-    epd_pkg_get_env(&env);
     char base_url[EPD_PKG_URL_MAX];
     store_effective_repo_url(base_url, sizeof(base_url));
 
@@ -207,7 +254,7 @@ static void handle_refresh(epd_service_t *svc, bool force)
     char diag[96] = {0};
 
     store_net_err_t err = store_net_fetch_catalog(
-        base_url, env.target, env.abi, env.locale,
+        base_url, env.target, env.abi, req_locale,
         force ? NULL : cached_etag,
         &json_buf, &json_len, new_etag, sizeof(new_etag),
         worker_cancelled, svc, diag, sizeof(diag));
@@ -221,11 +268,12 @@ static void handle_refresh(epd_service_t *svc, bool force)
             if (store_catalog_parse_json(json_buf, json_len, parsed))
             {
                 parsed->from_cache = false;
+                snprintf(parsed->locale, sizeof(parsed->locale), "%s", req_locale);
                 snprintf(parsed->etag, sizeof(parsed->etag), "%s", new_etag);
                 if (!tf_release_req)
                 {
                     tf_io_busy = true;
-                    (void)store_catalog_save_cache(json_buf, json_len, new_etag);
+                    (void)store_catalog_save_cache(json_buf, json_len, new_etag, req_locale);
                     tf_io_busy = false;
                 }
                 if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
@@ -240,14 +288,15 @@ static void handle_refresh(epd_service_t *svc, bool force)
                     last_error[0] = '\0';
                     rt_mutex_release(svc_lock);
                 }
-                LOG_I("catalog updated: apps=%u etag=%s", parsed->app_count, new_etag);
+                LOG_I("catalog updated: apps=%u locale=%s etag=%s", parsed->app_count, req_locale, new_etag);
             }
             else
             {
                 LOG_W("catalog JSON parse failed");
                 if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
                 {
-                    snprintf(last_error, sizeof(last_error), "目录解析失败");
+                    snprintf(last_error, sizeof(last_error), "%s",
+                             en ? "Catalog parse failed" : "目录解析失败");
                     rt_mutex_release(svc_lock);
                 }
             }
@@ -262,6 +311,7 @@ static void handle_refresh(epd_service_t *svc, bool force)
             if (shared_catalog)
             {
                 shared_catalog->from_cache = false;
+                snprintf(shared_catalog->locale, sizeof(shared_catalog->locale), "%s", req_locale);
                 if (new_etag[0]) snprintf(shared_catalog->etag, sizeof(shared_catalog->etag), "%s", new_etag);
                 ++shared_catalog->revision;
             }
@@ -278,11 +328,19 @@ static void handle_refresh(epd_service_t *svc, bool force)
         {
             last_online = false;
             if (err == STORE_NET_OFFLINE)
-                snprintf(last_error, sizeof(last_error), "未连接网络");
+                snprintf(last_error, sizeof(last_error), "%s",
+                         en ? "No network connection" : "未连接网络");
             else if (err == STORE_NET_TLS_ERROR)
-                snprintf(last_error, sizeof(last_error), "HTTPS 证书校验失败 (%s)", diag);
+            {
+                if (en) snprintf(last_error, sizeof(last_error), "HTTPS certificate error (%s)", diag);
+                else    snprintf(last_error, sizeof(last_error), "HTTPS 证书校验失败 (%s)", diag);
+            }
             else
-                snprintf(last_error, sizeof(last_error), "连接商店失败 (%s)", diag[0] ? diag : "network");
+            {
+                const char *d = diag[0] ? diag : "network";
+                if (en) snprintf(last_error, sizeof(last_error), "Store connection failed (%s)", d);
+                else    snprintf(last_error, sizeof(last_error), "连接商店失败 (%s)", d);
+            }
             rt_mutex_release(svc_lock);
         }
     }
@@ -329,21 +387,38 @@ static void run_install_task(epd_service_t *svc, const store_task_t *task)
 
     if (dl_err != STORE_NET_OK)
     {
+        bool en = svc_is_en();
         char msg[128];
         if (dl_err == STORE_NET_CANCELLED)
-            snprintf(msg, sizeof(msg), "已取消下载 %s", task->app_name);
+        {
+            if (en) snprintf(msg, sizeof(msg), "Download cancelled: %s", task->app_name);
+            else    snprintf(msg, sizeof(msg), "已取消下载 %s", task->app_name);
+        }
         else if (dl_err == STORE_NET_NO_SPACE)
-            snprintf(msg, sizeof(msg), "%s 存储空间不足", task->app_name);
+        {
+            if (en) snprintf(msg, sizeof(msg), "Not enough space for %s", task->app_name);
+            else    snprintf(msg, sizeof(msg), "%s 存储空间不足", task->app_name);
+        }
         else if (dl_err == STORE_NET_VERIFY_FAILED)
-            snprintf(msg, sizeof(msg), "%s 安装包校验失败", task->app_name);
+        {
+            if (en) snprintf(msg, sizeof(msg), "Package verify failed: %s", task->app_name);
+            else    snprintf(msg, sizeof(msg), "%s 安装包校验失败", task->app_name);
+        }
         else if (dl_err == STORE_NET_OFFLINE)
-            snprintf(msg, sizeof(msg), "网络中断，稍后可续传 %s", task->app_name);
+        {
+            if (en) snprintf(msg, sizeof(msg), "Network lost; %s can resume later", task->app_name);
+            else    snprintf(msg, sizeof(msg), "网络中断，稍后可续传 %s", task->app_name);
+        }
         else
-            snprintf(msg, sizeof(msg), "下载 %.32s 失败 (%.48s)", task->app_name, diag[0] ? diag : "net");
+        {
+            const char *d = diag[0] ? diag : "net";
+            if (en) snprintf(msg, sizeof(msg), "Download %.32s failed (%.48s)", task->app_name, d);
+            else    snprintf(msg, sizeof(msg), "下载 %.32s 失败 (%.48s)", task->app_name, d);
+        }
 
         LOG_W("download %s failed err=%d diag=%s", task->app_id, (int)dl_err, diag);
         if (dl_err != STORE_NET_CANCELLED)
-            publish_system_notif(svc, "应用商店", msg, false);
+            publish_system_notif(svc, svc_tr("应用商店", "App Store"), msg, false);
         if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
         {
             push_toast_locked(msg);
@@ -383,9 +458,12 @@ static void run_install_task(epd_service_t *svc, const store_task_t *task)
             storage_unlock();
         }
         char msg[128];
-        snprintf(msg, sizeof(msg), "无法安装 %s (err=%d)", task->app_name, (int)sub_err);
+        if (svc_is_en())
+            snprintf(msg, sizeof(msg), "Cannot install %s (err=%d)", task->app_name, (int)sub_err);
+        else
+            snprintf(msg, sizeof(msg), "无法安装 %s (err=%d)", task->app_name, (int)sub_err);
         LOG_W("install submit %s rejected err=%d", task->app_id, (int)sub_err);
-        publish_system_notif(svc, "应用商店", msg, false);
+        publish_system_notif(svc, svc_tr("应用商店", "App Store"), msg, false);
         if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
         {
             push_toast_locked(msg);
@@ -422,29 +500,44 @@ static void run_install_task(epd_service_t *svc, const store_task_t *task)
 
     if (epd_service_cancelled(svc)) return;
 
+    bool en = svc_is_en();
+    bool is_updated = (strcmp(st.reason_code, "updated") == 0);
     char msg[128];
     if (st.state == EPD_PKG_JOB_DONE)
     {
-        snprintf(msg, sizeof(msg), "%s %s完成",
-                 task->app_name,
-                 strcmp(st.reason_code, "updated") == 0 ? "更新" : "安装");
+        if (en)
+            snprintf(msg, sizeof(msg), "%s %s", task->app_name, is_updated ? "updated" : "installed");
+        else
+            snprintf(msg, sizeof(msg), "%s %s完成", task->app_name, is_updated ? "更新" : "安装");
         LOG_I("install %s done (%s)", task->app_id, st.reason_code);
     }
     else
     {
         if (st.missing_symbol[0])
-            snprintf(msg, sizeof(msg), "%s 不兼容: 缺少 %s", task->app_name, st.missing_symbol);
+        {
+            if (en) snprintf(msg, sizeof(msg), "%s incompatible: missing %s", task->app_name, st.missing_symbol);
+            else    snprintf(msg, sizeof(msg), "%s 不兼容: 缺少 %s", task->app_name, st.missing_symbol);
+        }
         else
-            snprintf(msg, sizeof(msg), "%.32s 安装失败: %.64s",
-                     task->app_name, st.message[0] ? st.message : st.reason_code);
+        {
+            const char *detail = st.message[0] ? st.message : st.reason_code;
+            if (en) snprintf(msg, sizeof(msg), "Install %.32s failed: %.64s", task->app_name, detail);
+            else    snprintf(msg, sizeof(msg), "%.32s 安装失败: %.64s", task->app_name, detail);
+        }
         LOG_W("install %s failed reason=%s sym=%s", task->app_id, st.reason_code, st.missing_symbol);
     }
-    publish_system_notif(svc, "应用商店", msg, false);
+    publish_system_notif(svc, svc_tr("应用商店", "App Store"), msg, false);
     if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
     {
-        if (st.state == EPD_PKG_JOB_DONE && shared_catalog)
-            ++shared_catalog->revision;
-        push_toast_locked(msg);
+        if (st.state == EPD_PKG_JOB_DONE)
+        {
+            if (shared_catalog) ++shared_catalog->revision;
+            push_toast_event_locked(is_updated ? STORE_TOAST_UPDATED : STORE_TOAST_INSTALLED, task->app_name);
+        }
+        else
+        {
+            push_toast_locked(msg);
+        }
         rt_mutex_release(svc_lock);
     }
     notify_ui(0);
@@ -470,7 +563,10 @@ static void run_uninstall_task(epd_service_t *svc, const store_task_t *task)
     if (err != EPD_PKG_OK)
     {
         char msg[128];
-        snprintf(msg, sizeof(msg), "卸载 %s 失败 (%d)", task->app_name, (int)err);
+        if (svc_is_en())
+            snprintf(msg, sizeof(msg), "Remove %s failed (%d)", task->app_name, (int)err);
+        else
+            snprintf(msg, sizeof(msg), "卸载 %s 失败 (%d)", task->app_name, (int)err);
         if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
         {
             push_toast_locked(msg);
@@ -491,18 +587,31 @@ static void run_uninstall_task(epd_service_t *svc, const store_task_t *task)
     }
     if (epd_service_cancelled(svc)) return;
 
+    bool en = svc_is_en();
     char msg[128];
     if (st.state == EPD_PKG_JOB_DONE)
-        snprintf(msg, sizeof(msg), "已卸载 %s", task->app_name);
+    {
+        if (en) snprintf(msg, sizeof(msg), "Removed %s", task->app_name);
+        else    snprintf(msg, sizeof(msg), "已卸载 %s", task->app_name);
+    }
     else
-        snprintf(msg, sizeof(msg), "卸载 %s 失败 (%s)", task->app_name, st.reason_code);
+    {
+        if (en) snprintf(msg, sizeof(msg), "Remove %s failed (%s)", task->app_name, st.reason_code);
+        else    snprintf(msg, sizeof(msg), "卸载 %s 失败 (%s)", task->app_name, st.reason_code);
+    }
 
-    publish_system_notif(svc, "应用商店", msg, false);
+    publish_system_notif(svc, svc_tr("应用商店", "App Store"), msg, false);
     if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
     {
-        if (st.state == EPD_PKG_JOB_DONE && shared_catalog)
-            ++shared_catalog->revision;
-        push_toast_locked(msg);
+        if (st.state == EPD_PKG_JOB_DONE)
+        {
+            if (shared_catalog) ++shared_catalog->revision;
+            push_toast_event_locked(STORE_TOAST_UNINSTALLED, task->app_name);
+        }
+        else
+        {
+            push_toast_locked(msg);
+        }
         rt_mutex_release(svc_lock);
     }
     notify_ui(0);
@@ -847,6 +956,8 @@ void store_service_get_status(store_status_t *out)
     out->status_rev = status_rev;
     out->icon_rev = icon_rev;
     out->toast_rev = toast_rev;
+    out->toast_kind = toast_kind;
+    snprintf(out->toast_app, sizeof(out->toast_app), "%s", toast_app);
     snprintf(out->toast_text, sizeof(out->toast_text), "%s", toast_text);
     rt_mutex_release(svc_lock);
 }
@@ -940,10 +1051,22 @@ unsigned store_service_enqueue_update_all(void)
     return queued;
 }
 
+bool store_service_is_system_app(const char *app_id)
+{
+    static const char *const k_system[] = {
+        "ai_demo", "books", "calendr", "gallery",
+        "music", "notes", "store", "weather"
+    };
+    if (!app_id || !*app_id) return false;
+    for (unsigned i = 0; i < sizeof(k_system) / sizeof(k_system[0]); ++i)
+        if (strcmp(app_id, k_system[i]) == 0) return true;
+    return false;
+}
+
 bool store_service_enqueue_uninstall(const char *app_id, const char *app_name, storage_volume_t volume)
 {
     if (!app_id || !*app_id || !svc_lock) return false;
-    if (strcmp(app_id, "store") == 0) return false;
+    if (store_service_is_system_app(app_id)) return false;
     bool ok = false;
     if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
     {

@@ -3,6 +3,7 @@
 #include "../common/reader/reader.h"
 #include "document/document_view.h"
 #include "platform/epd_keyboard.h"
+#include "platform/epd_locale.h"
 #include "platform/epd_memory.h"
 #include <ctype.h>
 
@@ -13,7 +14,7 @@ static struct {
     lv_obj_t *questions[BOOK_AI_TURNS],*answers[BOOK_AI_TURNS];
     char *scratch,*page_text;
     unsigned count;
-    uint32_t revision,generation,last_update;
+    uint32_t revision,generation,last_update,locale_revision;
     int message_width,kb_x,kb_y,kb_w,kb_max_h;
     bool landscape,keyboard_visible,expanded,scroll_anim_active;
 } ui;
@@ -243,11 +244,52 @@ void books_ai_ui_open(lv_obj_t *parent)
     ui.kb_max_h=LV_MAX(1,bottom-ui.kb_y);
     keyboard_layout(false);ui.revision=UINT32_MAX;books_ai_ui_process();
 }
+static const char *ai_error_text(epd_ai_error_t err)
+{
+    switch(err){
+    case EPD_AI_INVALID: return BR(ai_err_invalid);
+    case EPD_AI_UNSUPPORTED: return BR(ai_err_unsupported);
+    case EPD_AI_UNAUTHORIZED: return BR(ai_err_unauthorized);
+    case EPD_AI_BUSY: return BR(ai_err_busy);
+    case EPD_AI_NO_MEMORY: return BR(ai_err_memory);
+    case EPD_AI_NO_NETWORK: case EPD_AI_DNS: case EPD_AI_CONNECT: return BR(ai_err_network);
+    case EPD_AI_TLS: return BR(ai_err_tls);
+    case EPD_AI_AUTH: return BR(ai_err_auth);
+    case EPD_AI_RATE_LIMIT: return BR(ai_err_rate_limit);
+    case EPD_AI_SERVER: return BR(ai_err_server);
+    case EPD_AI_PROTOCOL: return BR(ai_err_protocol);
+    case EPD_AI_LIMIT: return BR(ai_err_limit);
+    case EPD_AI_TIMEOUT: return BR(ai_err_timeout);
+    case EPD_AI_CANCELLED: return BR(ai_stopped);
+    case EPD_AI_INCOMPLETE: return BR(ai_err_incomplete);
+    case EPD_AI_STORAGE: return BR(ai_err_storage);
+    case EPD_AI_NOT_FOUND: return BR(ai_err_not_found);
+    default: return epd_ai_error_name(err);
+    }
+}
+static const char *speech_error_text(epd_speech_error_t err)
+{
+    switch(err){
+    case EPD_SPEECH_OK: case EPD_SPEECH_CANCELLED: return "";
+    case EPD_SPEECH_NOT_CONFIGURED: return BR(ai_speech_setup);
+    case EPD_SPEECH_BUSY: return BR(ai_speech_busy);
+    case EPD_SPEECH_AUTH: return BR(ai_err_auth);
+    case EPD_SPEECH_QUOTA: return BR(ai_speech_quota);
+    case EPD_SPEECH_NO_NETWORK: case EPD_SPEECH_CONNECT: return BR(ai_err_network);
+    case EPD_SPEECH_TLS: return BR(ai_err_tls);
+    case EPD_SPEECH_NO_MEMORY: return BR(ai_err_memory);
+    case EPD_SPEECH_TEXT_TOO_LONG: return BR(ai_speech_full);
+    case EPD_SPEECH_TIMEOUT: case EPD_SPEECH_OUTPUT_TIMEOUT: return BR(ai_err_timeout);
+    default: return BR(ai_speech_failed);
+    }
+}
 void books_ai_ui_process(void)
 {
     if(!ui.root || !ui.body || !ui.scratch)return;
     book_ai_view_t view;books_ai_view(&view);
-    if(view.revision==ui.revision || (view.busy && lv_tick_elaps(ui.last_update)<550))return;
+    uint32_t locale_rev=epd_locale_revision();
+    bool locale_changed=ui.locale_revision!=locale_rev;
+    if(!locale_changed && (view.revision==ui.revision || (view.busy && lv_tick_elaps(ui.last_update)<550)))return;
     bool following=lv_obj_get_scroll_bottom(ui.body)<64;
     if(view.generation!=ui.generation){
         for(unsigned i=0;i<ui.count;++i){lv_obj_delete(ui.questions[i]);lv_obj_delete(ui.answers[i]);}
@@ -276,16 +318,25 @@ void books_ai_ui_process(void)
     lv_obj_set_style_image_recolor(speaker,view.auto_read?lv_color_white():lv_color_black(),0);
     lv_obj_set_style_image_recolor_opa(speaker,view.auto_read?LV_OPA_COVER:LV_OPA_TRANSP,0);
     lv_image_set_src(lv_obj_get_child(ui.send,0),book_icon_source(view.busy?BOOK_ICON_STOP:BOOK_ICON_SEND));
+    if(locale_changed && ui.input)lv_textarea_set_placeholder_text(ui.input,BR(ai_hint));
+    if(ui.retry)text_update(lv_obj_get_child(ui.retry,0),BR(retry));
     if(view.count && (view.status==BOOK_AI_FAILED || view.status==BOOK_AI_STOPPED))lv_obj_remove_flag(ui.retry,LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(ui.retry,LV_OBJ_FLAG_HIDDEN);
     const char *status=view.status==BOOK_AI_WAITING?BR(ai_wait):view.status==BOOK_AI_STREAMING?BR(ai_stream):view.status==BOOK_AI_STOPPED?BR(ai_stopped):"";
     char error[200];
-    if(view.status==BOOK_AI_FAILED){snprintf(error,sizeof(error),"%s · %s · HTTP %d",BR(ai_failed),epd_ai_error_name(view.error),view.http);status=error;}
-    else if(view.speech_error!=EPD_SPEECH_OK){snprintf(error,sizeof(error),"%s · %s",BR(ai_speech_error),epd_speech_error_name(view.speech_error));status=error;}
+    if(view.status==BOOK_AI_FAILED){
+        if(view.http>0)snprintf(error,sizeof(error),"%s · %s (HTTP %d)",BR(ai_failed),ai_error_text(view.error),view.http);
+        else snprintf(error,sizeof(error),"%s · %s",BR(ai_failed),ai_error_text(view.error));
+        status=error;
+    }
+    else if(view.speech_error!=EPD_SPEECH_OK && view.speech_error!=EPD_SPEECH_CANCELLED){
+        snprintf(error,sizeof(error),"%s · %s",BR(ai_speech_error),speech_error_text(view.speech_error));
+        status=error;
+    }
     text_update(ui.state,status);
     lv_obj_update_layout(ui.body);
     if(following && ui.count)lv_obj_scroll_to_view(ui.answers[ui.count-1],LV_ANIM_OFF);
-    ui.revision=view.revision;ui.last_update=lv_tick_get();
+    ui.revision=view.revision;ui.locale_revision=locale_rev;ui.last_update=lv_tick_get();
 }
 void books_ai_ui_close(void)
 {

@@ -4,9 +4,36 @@
 void weather_pause(void)
 {
     epd_app_image_release(current->weather_widgets.icon);
+    epd_app_image_release(current->weather_widgets.empty_icon);
     for (unsigned i = 0; i < UI_WEATHER_FORECAST_COUNT; ++i)
         epd_app_image_release(current->weather_widgets.forecast_icon[i]);
     current->weather_widgets.icons_loaded = false;
+    current->weather_widgets.empty_icon_loaded = false;
+}
+
+static void weather_set_visible(lv_obj_t *obj, bool visible)
+{
+    if (!obj) return;
+    bool hidden = lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    if (visible && hidden) lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    else if (!visible && !hidden) lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void weather_apply_mode(bool show_empty)
+{
+    weather_set_visible(current->weather_widgets.empty_card, show_empty);
+    weather_set_visible(current->weather_widgets.empty_action, show_empty);
+    weather_set_visible(current->weather_widgets.content, !show_empty);
+    weather_set_visible(current->weather_widgets.refresh, !show_empty);
+    weather_set_visible(current->weather_widgets.symbols[UI_WEATHER_METRIC_COUNT], !show_empty);
+    if (current->page_group)
+    {
+        lv_obj_t *focused = lv_group_get_focused(current->page_group);
+        lv_obj_t *target = show_empty ? current->weather_widgets.empty_action
+                                      : current->weather_widgets.refresh;
+        if (target && (!focused || lv_obj_has_flag(focused, LV_OBJ_FLAG_HIDDEN)))
+            lv_group_focus_obj(target);
+    }
 }
 
 static lv_obj_t *weather_image_create(lv_obj_t *parent, int x, int y, int size)
@@ -23,19 +50,52 @@ bool weather_time_update(void)
 {
     const ui_weather_view_t *data = ui_weather_view();
     if (!current->weather_widgets.city) return true;
-    bool load_icons = !current->weather_widgets.icons_loaded;
-    if (load_icons || current->weather_widgets.code != data->code)
-        ui_weather_icon_set(current->weather_widgets.icon, data->code, true);
-    current->weather_widgets.code = data->code;
-    for (unsigned i = 0; i < UI_WEATHER_FORECAST_COUNT; ++i)
+    bool show_empty = !data->configured && !data->valid;
+    bool mode_changed = !current->weather_widgets.mode_initialized ||
+                        current->weather_widgets.empty_mode != show_empty;
+    if (mode_changed)
     {
-        int code = data->forecast[i].code;
-        if (load_icons || current->weather_widgets.forecast_code[i] != code)
-            ui_weather_icon_set(current->weather_widgets.forecast_icon[i], code, false);
-        current->weather_widgets.forecast_code[i] = code;
+        current->weather_widgets.empty_mode = show_empty;
+        current->weather_widgets.mode_initialized = true;
+        if (show_empty)
+        {
+            epd_app_image_release(current->weather_widgets.icon);
+            for (unsigned i = 0; i < UI_WEATHER_FORECAST_COUNT; ++i)
+                epd_app_image_release(current->weather_widgets.forecast_icon[i]);
+            current->weather_widgets.icons_loaded = false;
+        }
+        else
+        {
+            epd_app_image_release(current->weather_widgets.empty_icon);
+            current->weather_widgets.empty_icon_loaded = false;
+        }
+        weather_apply_mode(show_empty);
     }
-    current->weather_widgets.icons_loaded = true;
-    if (current->weather_widgets.revision == data->revision &&
+    if (show_empty)
+    {
+        if (!current->weather_widgets.empty_icon_loaded)
+        {
+            ui_weather_icon_set(current->weather_widgets.empty_icon, 999, true);
+            current->weather_widgets.empty_icon_loaded = true;
+        }
+    }
+    else
+    {
+        bool load_icons = !current->weather_widgets.icons_loaded;
+        if (load_icons || current->weather_widgets.code != data->code)
+            ui_weather_icon_set(current->weather_widgets.icon, data->code, true);
+        current->weather_widgets.code = data->code;
+        for (unsigned i = 0; i < UI_WEATHER_FORECAST_COUNT; ++i)
+        {
+            int code = data->forecast[i].code;
+            if (load_icons || current->weather_widgets.forecast_code[i] != code)
+                ui_weather_icon_set(current->weather_widgets.forecast_icon[i], code, false);
+            current->weather_widgets.forecast_code[i] = code;
+        }
+        current->weather_widgets.icons_loaded = true;
+    }
+    if (!mode_changed &&
+        current->weather_widgets.revision == data->revision &&
         current->weather_widgets.locale_revision == data->locale_revision) return true;
     bool translated = text_update(current->weather_widgets.city, data->city);
     translated = text_update(current->weather_widgets.time, data->update_time) && translated;
@@ -149,6 +209,37 @@ void weather_create(lv_obj_t *screen)
     current->weather_widgets.revision = data->revision;
     current->weather_widgets.locale_revision = data->locale_revision;
     current->weather_widgets.refresh = weather_button(screen, MARGIN, HEIGHT - MARGIN - 70, CONTENT_WIDTH, 70, weather_refresh, WEATHER_SYNC);
+
+    /* Centered Bloom unconfigured empty-state card (shown when !configured && !valid). */
+    lv_obj_t *empty_card = panel_create(screen, MARGIN, PAGE_CONTENT_Y, CONTENT_WIDTH, 460);
+    lv_obj_remove_flag(empty_card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(empty_card, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(empty_card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(empty_card, lv_color_hex(0x666666), 0);
+    lv_obj_set_style_border_width(empty_card, 1, 0);
+    lv_obj_set_style_radius(empty_card, epd_ui_px(24), 0);
+    lv_obj_set_style_pad_all(empty_card, 0, 0);
+    current->weather_widgets.empty_card = empty_card;
+    current->weather_widgets.empty_icon = weather_image_create(empty_card, 0, 0, 160);
+    current->weather_widgets.empty_title = weather_centered(empty_card, weather_empty_title, 0, 0, CONTENT_WIDTH, ui_font_title());
+    lv_obj_set_style_text_color(current->weather_widgets.empty_title, lv_color_black(), 0);
+    current->weather_widgets.empty_subtitle = weather_centered(empty_card, weather_empty_subtitle, 0, 0, CONTENT_WIDTH, ui_font_small());
+    lv_obj_set_style_text_color(current->weather_widgets.empty_subtitle, lv_color_hex(0x555555), 0);
+    lv_obj_t *empty_btn = weather_button(empty_card, 0, 0, 260, 68, weather_open_settings, UI_PAGE_WEATHER_SETTINGS);
+    lv_obj_set_style_bg_color(empty_btn, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(empty_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(empty_btn, lv_color_black(), 0);
+    lv_obj_set_style_border_width(empty_btn, 1, 0);
+    lv_obj_set_style_radius(empty_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_outline_color(empty_btn, lv_color_white(), LV_STATE_FOCUS_KEY);
+    if (lv_obj_get_child(empty_btn, 0))
+        lv_obj_set_style_text_color(lv_obj_get_child(empty_btn, 0), lv_color_white(), 0);
+    current->weather_widgets.empty_action = empty_btn;
+
+    bool show_empty = !data->configured && !data->valid;
+    current->weather_widgets.empty_mode = show_empty;
+    current->weather_widgets.mode_initialized = true;
+    weather_apply_mode(show_empty);
 }
 
 static int weather_text_height(const char *text, const lv_font_t *font, int width)
@@ -174,9 +265,57 @@ void weather_layout(void)
     int body = ui_font_body()->line_height, small = ui_font_small()->line_height;
     int caption = ui_font_caption()->line_height, temperature = ui_font_temperature()->line_height;
     int height = area.y2 - area.y1 + 1;
+    const ui_weather_view_t *data = ui_weather_view();
+    if (!data->configured && !data->valid)
+    {
+        int title_x = area.x1 + epd_ui_touch(60) + epd_ui_px(16);
+        weather_label_layout(current->weather_widgets.city, title_x, epd_ui_px(PAGE_TITLE_Y),
+                             LV_MAX(epd_ui_px(80), area.x2 - title_x + 1), ui_font_title());
+        int pad_x = epd_ui_px(32);
+        int pad_top = epd_ui_px(48), pad_bot = epd_ui_px(44);
+        int gap_icon = epd_ui_px(24), gap_sub = epd_ui_px(14), gap_btn = epd_ui_px(36);
+        int card_w = width;
+        int inner_w = LV_MAX(epd_ui_px(120), card_w - 2 * pad_x);
+        int title_h = weather_text_height(epd_get_str(weather_empty_title), ui_font_title(), inner_w);
+        int sub_h = weather_text_height(epd_get_str(weather_empty_subtitle), ui_font_small(), inner_w);
+        lv_point_t btn_sz;
+        lv_text_get_size(&btn_sz, epd_get_str(weather_open_settings), ui_font_body(), 0, 0, inner_w, LV_TEXT_FLAG_NONE);
+        int btn_w = LV_MIN(inner_w, LV_MAX(epd_ui_touch(240), btn_sz.x + epd_ui_px(72)));
+        int btn_h = LV_MAX(epd_ui_touch(68), body + epd_ui_px(28));
+        int card_h = pad_top + 160 + gap_icon + title_h + gap_sub + sub_h + gap_btn + btn_h + pad_bot;
+        if (card_h > height)
+        {
+            int trim = (card_h - height + 3) / 4;
+            pad_top = LV_MAX(epd_ui_px(16), pad_top - trim);
+            pad_bot = LV_MAX(epd_ui_px(16), pad_bot - trim);
+            gap_icon = LV_MAX(epd_ui_px(12), gap_icon - trim);
+            gap_btn = LV_MAX(epd_ui_px(16), gap_btn - trim);
+            card_h = pad_top + 160 + gap_icon + title_h + gap_sub + sub_h + gap_btn + btn_h + pad_bot;
+        }
+        int card_y = area.y1 + LV_MAX(0, (height - card_h) * 2 / 5);
+        weather_box(current->weather_widgets.empty_card, area.x1, card_y, card_w, card_h);
+        lv_obj_set_style_radius(current->weather_widgets.empty_card, epd_ui_px(24), 0);
+        int ey = pad_top;
+        weather_box(current->weather_widgets.empty_icon, (card_w - 160) / 2, ey, 160, 160);
+        ey += 160 + gap_icon;
+        weather_wrap(current->weather_widgets.empty_title, pad_x, ey, inner_w, title_h, ui_font_title());
+        lv_obj_set_style_text_align(current->weather_widgets.empty_title, LV_TEXT_ALIGN_CENTER, 0);
+        ey += title_h + gap_sub;
+        weather_wrap(current->weather_widgets.empty_subtitle, pad_x, ey, inner_w, sub_h, ui_font_small());
+        lv_obj_set_style_text_align(current->weather_widgets.empty_subtitle, LV_TEXT_ALIGN_CENTER, 0);
+        ey += sub_h + gap_btn;
+        weather_button_layout(current->weather_widgets.empty_action, (card_w - btn_w) / 2, ey, btn_w, btn_h);
+        lv_obj_set_style_radius(current->weather_widgets.empty_action, LV_RADIUS_CIRCLE, 0);
+        if (lv_obj_get_child(current->weather_widgets.empty_action, 0))
+            lv_obj_set_style_text_color(lv_obj_get_child(current->weather_widgets.empty_action, 0), lv_color_white(), 0);
+        return;
+    }
     weather_box(current->weather_widgets.content, area.x1, area.y1, width, height);
     /* Top-right Bloom header Refresh pill recovers +84px vertical breathing space */
-    int ref_w = epd_ui_touch(112), ref_h = epd_ui_touch(46);
+    lv_point_t ref_sz;
+    lv_text_get_size(&ref_sz, epd_get_str(weather_refresh), ui_font_body(), 0, 0, width, LV_TEXT_FLAG_NONE);
+    int ref_w = LV_MIN(epd_ui_px(184), LV_MAX(epd_ui_touch(112), ref_sz.x + epd_ui_px(48)));
+    int ref_h = epd_ui_touch(46);
     int ref_x = area.x2 + 1 - ref_w;
     int ref_y = epd_ui_px(PAGE_TITLE_Y) + (ui_font_title()->line_height - ref_h) / 2;
     weather_button_layout(current->weather_widgets.refresh, ref_x, ref_y, ref_w, ref_h);
@@ -188,7 +327,6 @@ void weather_layout(void)
     weather_box(current->weather_widgets.symbols[UI_WEATHER_METRIC_COUNT], title_x, epd_ui_px(PAGE_TITLE_Y + 3), 32, 32);
     weather_label_layout(current->weather_widgets.city, title_x + 32 + pad, epd_ui_px(PAGE_TITLE_Y),
                          LV_MAX(epd_ui_px(80), ref_x - epd_ui_px(10) - (title_x + 32 + pad)), ui_font_title());
-    const ui_weather_view_t *data = ui_weather_view();
     int card_width = (width - gap) / 2, card_x = 2 * pad + 32;
     int metric_width = card_width - card_x - pad, metric_text = body;
     for (unsigned i = 0; i < UI_WEATHER_METRIC_COUNT; ++i)
@@ -339,7 +477,8 @@ void weather_ui_process(void)
         if (!current->popup)
         {
             weather_time_update();
-            if (current->id == UI_PAGE_CITY_INPUT) city_input_render();
+            if (current->id == UI_PAGE_WEATHER_SETTINGS) weather_settings_render();
+            else if (current->id == UI_PAGE_CITY_INPUT) city_input_render();
         }
         return;
     }

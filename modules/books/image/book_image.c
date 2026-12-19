@@ -84,7 +84,7 @@ int book_image_decode(book_stream_t *stream, unsigned max_width, unsigned max_he
         decoder.gray = NULL;
     }
     else if (error && error_size)
-        snprintf(error, error_size, "%s", decoder.error[0] ? decoder.error : "图片解码失败");
+        snprintf(error, error_size, "%s", decoder.error[0] ? decoder.error : "image decode failed");
     bool stopped = cancelled(&input);
     raster_decoder_clear(&decoder);
     return ok ? BOOK_OK : stopped ? BOOK_CANCELLED : BOOK_ERROR;

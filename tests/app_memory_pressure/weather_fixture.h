@@ -51,6 +51,7 @@ static bool run_request(const weather_request_t *request)
     app_service_stop("weather"); /* Explicit shutdown after the save finishes. */
     return true;
 }
+static bool weather_sync_locale_locked(void) { return false; }
 #include "weather.inc"
 
 static void weather_queued_save(void)

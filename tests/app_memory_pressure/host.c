@@ -56,6 +56,7 @@ struct dirent { char d_name[RT_NAME_MAX]; };
 typedef struct { char id[RT_NAME_MAX]; bool background, resources_only; } epd_app_entry_t;
 typedef struct { unsigned entry_func, user_data; } app_entity_info;
 static int app_recovery_check_dynamic(void) { return RT_EOK; }
+static bool oobe_blocks_apps(void) { return false; }
 static bool app_installer_busy(void) { return false; }
 static uint32_t app_catalog_revision(void) { return test_catalog_revision; }
 static bool app_installer_volume_ready(int v) { (void)v; return true; }

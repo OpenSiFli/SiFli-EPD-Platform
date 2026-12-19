@@ -2,6 +2,9 @@
 #include "book_internal.h"
 #include "../../common/reader/reader_resource.h"
 #include "book_paragraph_css.h"
+#if defined(BOOK_FORMAT_TARGET) && !defined(BOOK_FORMAT_ACPU)
+#include "platform/epd_locale.h"
+#endif
 
 typedef struct {
     book_picture_style_t style;
@@ -37,7 +40,16 @@ typedef struct markup
     char heading[512], heading_id[BF_PATH];
     int in_css, space, line_start, pending_title, paragraph_start;
     bool body_content;
+    bool english_doc;
 } markup;
+
+static bool markup_footnote_english(const markup *m)
+{
+#if defined(BOOK_FORMAT_TARGET) && !defined(BOOK_FORMAT_ACPU)
+    if (!strcmp(epd_locale_get(), "en_us")) return true;
+#endif
+    return m->english_doc;
+}
 static int markup_text(markup *m, const char *text, size_t size, unsigned style)
 {
     if (!size) return BOOK_OK;
@@ -391,6 +403,17 @@ static int markup_event(void *user, int event, const char *name, const char *ns,
         }
         if (f->skip)
             return BOOK_OK;
+        if ((!strcmp(name, "html") || !strcmp(name, "body")) &&
+            bf_attr(attrs, "lang", NULL, value, sizeof(value)) > 0)
+        {
+            const char *p = value;
+            while (*p && isspace((unsigned char)*p)) ++p;
+            if ((p[0] == 'e' || p[0] == 'E') && (p[1] == 'n' || p[1] == 'N') &&
+                (!p[2] || p[2] == '-' || p[2] == '_' || isspace((unsigned char)p[2])))
+                m->english_doc = true;
+            else if ((p[0] == 'z' || p[0] == 'Z') && (p[1] == 'h' || p[1] == 'H'))
+                m->english_doc = false;
+        }
         if (bf_attr(attrs, "id", NULL, id, sizeof(id)) < 0 ||
             bf_attr(attrs, "class", NULL, classes, sizeof(classes)) < 0)
             return BOOK_UNSUPPORTED;
@@ -553,7 +576,10 @@ static int markup_event(void *user, int event, const char *name, const char *ns,
         {
             /* A publisher icon inside a note link belongs to the text line. */
             if (f->style & BOOK_STYLE_NOTEREF)
-                return markup_text(m, "〔注〕", sizeof("〔注〕") - 1u, f->style);
+            {
+                const char *marker = markup_footnote_english(m) ? "[Note]" : "〔注〕";
+                return markup_text(m, marker, strlen(marker), f->style);
+            }
             for (unsigned i = 0; i < BOOK_PICTURE_LENGTHS; ++i)
                 if (picture.lengths[i] == BOOK_PICTURE_ZERO) return BOOK_OK;
             if (bf_attr(attrs, !strcmp(name, "img") ? "src" : "href", NULL, value, sizeof(value)) <

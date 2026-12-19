@@ -193,6 +193,72 @@ static const char *cat_display_name(unsigned idx)
     }
 }
 
+static const char *volume_short_name(storage_volume_t vol)
+{
+    return vol == STORAGE_FLASH ? epd_get_str(store_vol_short_flash)
+                                : epd_get_str(store_vol_short_sd);
+}
+
+static const char *localize_phase(const store_status_t *st)
+{
+    if (!st) return "...";
+    if (st->phase[0])
+    {
+        if (strcmp(st->phase, "downloading") == 0) return epd_get_str(store_status_downloading);
+        if (strcmp(st->phase, "verifying") == 0) return epd_get_str(store_status_verifying);
+        if (strcmp(st->phase, "installing") == 0) return epd_get_str(store_status_installing);
+        if (strcmp(st->phase, "removing") == 0) return epd_get_str(store_status_uninstalling);
+        if (strcmp(st->phase, "preparing") == 0) return epd_get_str(store_status_preparing);
+        return st->phase;
+    }
+    switch (st->activity)
+    {
+    case STORE_ACT_DOWNLOADING: return epd_get_str(store_status_downloading);
+    case STORE_ACT_VERIFYING:   return epd_get_str(store_status_verifying);
+    case STORE_ACT_INSTALLING:  return epd_get_str(store_status_installing);
+    case STORE_ACT_UNINSTALLING:return epd_get_str(store_status_uninstalling);
+    default: return "...";
+    }
+}
+
+static void show_service_toast(store_page_t *page, const store_status_t *st)
+{
+    if (!page || !st || st->toast_rev == page->last_toast_rev) return;
+    page->last_toast_rev = st->toast_rev;
+
+    char buf[144] = {0};
+    switch (st->toast_kind)
+    {
+    case STORE_TOAST_CACHE_CLEARED:
+        snprintf(buf, sizeof(buf), "%s", epd_get_str(store_toast_cache_cleared));
+        break;
+    case STORE_TOAST_INSTALLED:
+        if (st->toast_app[0])
+            snprintf(buf, sizeof(buf), "%s · %s", st->toast_app, epd_get_str(store_toast_installed));
+        else
+            snprintf(buf, sizeof(buf), "%s", epd_get_str(store_toast_installed));
+        break;
+    case STORE_TOAST_UPDATED:
+        if (st->toast_app[0])
+            snprintf(buf, sizeof(buf), "%s · %s", st->toast_app, epd_get_str(store_toast_updated));
+        else
+            snprintf(buf, sizeof(buf), "%s", epd_get_str(store_toast_updated));
+        break;
+    case STORE_TOAST_UNINSTALLED:
+        if (st->toast_app[0])
+            snprintf(buf, sizeof(buf), "%s · %s", st->toast_app, epd_get_str(store_toast_uninstalled));
+        else
+            snprintf(buf, sizeof(buf), "%s", epd_get_str(store_toast_uninstalled));
+        break;
+    case STORE_TOAST_RAW:
+        snprintf(buf, sizeof(buf), "%s", st->toast_text);
+        break;
+    default:
+        break;
+    }
+    if (buf[0]) epd_app_toast(buf, 2200);
+}
+
 static void sync_catalog_snapshot(store_page_t *page)
 {
     if (!page->cat_snap)
@@ -277,6 +343,7 @@ static void open_vol_modal(store_page_t *page, const store_app_t *app)
     lv_obj_set_style_bg_color(backdrop, lv_color_white(), 0);
     lv_obj_set_style_bg_opa(backdrop, LV_OPA_80, 0);
     page->vol_modal = backdrop;
+    epd_app_input_group(backdrop);
 
     int mw = epd_ui_px(560);
     int mh = epd_ui_px(500);
@@ -347,6 +414,7 @@ static void open_vol_modal(store_page_t *page, const store_app_t *app)
                                          epd_get_str(store_btn_cancel), f_body, false,
                                          vol_choose_cb, page, NULL);
     lv_obj_set_user_data(cancel_btn, (void *)(intptr_t)-1);
+    epd_app_input_back(backdrop, cancel_btn);
 }
 
 /* ---------- Search Overlay with Platform Keyboard ---------- */
@@ -400,6 +468,7 @@ static void open_search_modal(store_page_t *page)
     lv_obj_set_pos(overlay, 0, 0);
     lv_obj_set_size(overlay, lv_obj_get_width(page->screen), lv_obj_get_height(page->screen));
     page->search_modal = overlay;
+    epd_app_input_group(overlay);
 
     lv_area_t area;
     epd_ui_content_area(page->screen, &area);
@@ -409,8 +478,9 @@ static void open_search_modal(store_page_t *page)
     const lv_font_t *f_small = epd_app_font_role(EPD_FONT_SMALL);
 
     epd_app_label(overlay, epd_get_str(store_search_title), area.x1, epd_ui_px(84), w - epd_ui_px(120), f_title);
-    make_pill_btn(overlay, area.x2 - epd_ui_px(108), epd_ui_px(80), epd_ui_px(108), epd_ui_touch(54),
-                  epd_get_str(store_btn_cancel), f_small, false, search_cancel_cb, page, NULL);
+    lv_obj_t *cancel_btn = make_pill_btn(overlay, area.x2 - epd_ui_px(108), epd_ui_px(80), epd_ui_px(108), epd_ui_touch(54),
+                                         epd_get_str(store_btn_cancel), f_small, false, search_cancel_cb, page, NULL);
+    epd_app_input_back(overlay, cancel_btn);
 
     int y = area.y1 + epd_ui_px(20);
     lv_obj_t *ta = lv_textarea_create(overlay);
@@ -446,6 +516,64 @@ static void open_search_modal(store_page_t *page)
         lv_obj_add_event_cb(kb, search_cancel_cb, LV_EVENT_CANCEL, page);
         page->search_kb = kb;
     }
+}
+
+static void sync_locale(store_page_t *page)
+{
+    if (!page) return;
+    uint32_t rev = epd_locale_revision();
+    if (page->last_locale_rev == rev) return;
+    bool switched = (page->last_locale_rev != 0);
+    page->last_locale_rev = rev;
+
+    if (page->kind == STORE_PAGE_HOME)
+    {
+        epd_app_text(page->title_lbl, epd_get_str(store_title));
+        if (page->btn_search) epd_app_text(lv_obj_get_child(page->btn_search, 0), epd_get_str(store_btn_search));
+        if (page->btn_refresh) epd_app_text(lv_obj_get_child(page->btn_refresh, 0), epd_get_str(store_btn_refresh));
+        if (page->btn_settings) epd_app_text(lv_obj_get_child(page->btn_settings, 0), epd_get_str(store_btn_settings));
+        for (unsigned i = 0; i < STORE_CAT_BUTTONS; ++i)
+            if (page->cat_lbls[i]) epd_app_text(page->cat_lbls[i], cat_display_name(i));
+        if (page->btn_update_all) epd_app_text(lv_obj_get_child(page->btn_update_all, 0), epd_get_str(store_btn_update_all));
+        if (page->status_act_btn) epd_app_text(lv_obj_get_child(page->status_act_btn, 0), epd_get_str(store_btn_clear));
+        if (page->btn_prev) epd_app_text(lv_obj_get_child(page->btn_prev, 0), epd_get_str(store_btn_prev));
+        if (page->btn_next) epd_app_text(lv_obj_get_child(page->btn_next, 0), epd_get_str(store_btn_next));
+    }
+    else if (page->kind == STORE_PAGE_DETAIL)
+    {
+        if (page->detail_desc_hdr) epd_app_text(page->detail_desc_hdr, epd_get_str(store_detail_desc));
+        if (page->detail_log_hdr) epd_app_text(page->detail_log_hdr, epd_get_str(store_detail_changelog));
+    }
+    else if (page->kind == STORE_PAGE_SETTINGS)
+    {
+        epd_app_text(page->title_lbl, epd_get_str(store_settings_title));
+        if (page->set_url_hdr) epd_app_text(page->set_url_hdr, epd_get_str(store_settings_url));
+        if (page->set_url_ta) lv_textarea_set_placeholder_text(page->set_url_ta, epd_get_str(store_settings_url_hint));
+        if (page->set_save_btn) epd_app_text(lv_obj_get_child(page->set_save_btn, 0), epd_get_str(store_btn_save));
+        if (page->set_reset_btn) epd_app_text(lv_obj_get_child(page->set_reset_btn, 0), epd_get_str(store_btn_reset));
+        if (page->set_clear_btn) epd_app_text(lv_obj_get_child(page->set_clear_btn, 0), epd_get_str(store_btn_clear_cache));
+        if (page->set_kb) epd_keyboard_refresh(page->set_kb);
+    }
+
+    if (page->vol_modal)
+    {
+        char app_id[EPD_PKG_ID_MAX];
+        snprintf(app_id, sizeof(app_id), "%s", page->vol_app_id);
+        close_vol_modal(page);
+        const store_app_t *app = page->cat_snap ? store_catalog_find(page->cat_snap, app_id) : NULL;
+        if (app) open_vol_modal(page, app);
+    }
+    if (page->search_modal)
+    {
+        char draft[sizeof(page->search_query)] = {0};
+        if (page->search_ta)
+            snprintf(draft, sizeof(draft), "%s", lv_textarea_get_text(page->search_ta));
+        open_search_modal(page);
+        if (page->search_ta) lv_textarea_set_text(page->search_ta, draft);
+    }
+
+    if (switched)
+        store_service_request_refresh(true);
 }
 
 /* ---------- Home Page Event Handlers ---------- */
@@ -765,16 +893,13 @@ static void build_home_ui(store_page_t *page)
 static void render_home(store_page_t *page)
 {
     if (!page || page->kind != STORE_PAGE_HOME) return;
+    sync_locale(page);
     sync_catalog_snapshot(page);
 
     store_status_t st;
     store_service_get_status(&st);
 
-    if (st.toast_rev != page->last_toast_rev && st.toast_text[0])
-    {
-        page->last_toast_rev = st.toast_rev;
-        epd_app_toast(st.toast_text, 2200);
-    }
+    show_service_toast(page, &st);
 
     unsigned upd_cnt = store_catalog_update_count(page->cat_snap);
 
@@ -818,14 +943,15 @@ static void render_home(store_page_t *page)
     bool show_clear_search = (page->search_query[0] != '\0');
     char st_line[144] = {0};
 
-    if (st.activity == STORE_ACT_DOWNLOADING || st.activity == STORE_ACT_INSTALLING ||
-        st.activity == STORE_ACT_UNINSTALLING)
+    if (st.activity == STORE_ACT_DOWNLOADING || st.activity == STORE_ACT_VERIFYING ||
+        st.activity == STORE_ACT_INSTALLING || st.activity == STORE_ACT_UNINSTALLING)
     {
         unsigned pct = (st.total_bytes > 0)
                            ? (unsigned)((st.done_bytes * 100ull) / st.total_bytes)
                            : 0u;
         if (pct > 100u) pct = 100u;
         const char *act_str = st.activity == STORE_ACT_DOWNLOADING ? epd_get_str(store_status_downloading) :
+                              st.activity == STORE_ACT_VERIFYING ? epd_get_str(store_status_verifying) :
                               st.activity == STORE_ACT_INSTALLING ? epd_get_str(store_status_installing) :
                                                                     epd_get_str(store_status_uninstalling);
         if (st.queue_count > 0)
@@ -912,7 +1038,7 @@ static void render_home(store_page_t *page)
         else if (a->installed)
             snprintf(meta, sizeof(meta), "%s · %s · %s",
                      a->version_name[0] ? a->version_name : "v1",
-                     sz, a->installed_volume == STORAGE_FLASH ? "Flash" : "TF");
+                     sz, volume_short_name(a->installed_volume));
         else
             snprintf(meta, sizeof(meta), "%s · %s",
                      a->version_name[0] ? a->version_name : "v1", sz);
@@ -931,6 +1057,8 @@ static void render_home(store_page_t *page)
         {
             if (st.activity == STORE_ACT_DOWNLOADING && st.total_bytes > 0)
                 snprintf(btn_txt, sizeof(btn_txt), "%u%%", (unsigned)((st.done_bytes * 100ull) / st.total_bytes));
+            else if (st.activity == STORE_ACT_VERIFYING)
+                snprintf(btn_txt, sizeof(btn_txt), "%s", epd_get_str(store_status_verifying));
             else if (st.activity == STORE_ACT_INSTALLING)
                 snprintf(btn_txt, sizeof(btn_txt), "%s", epd_get_str(store_status_installing));
             else
@@ -1079,15 +1207,12 @@ static void build_detail_ui(store_page_t *page)
 static void render_detail(store_page_t *page)
 {
     if (!page || page->kind != STORE_PAGE_DETAIL) return;
+    sync_locale(page);
     sync_catalog_snapshot(page);
 
     store_status_t st;
     store_service_get_status(&st);
-    if (st.toast_rev != page->last_toast_rev && st.toast_text[0])
-    {
-        page->last_toast_rev = st.toast_rev;
-        epd_app_toast(st.toast_text, 2200);
-    }
+    show_service_toast(page, &st);
 
     const store_app_t *a = page->cat_snap ? store_catalog_find(page->cat_snap, page->detail_id) : NULL;
     if (!a) return;
@@ -1106,7 +1231,7 @@ static void render_detail(store_page_t *page)
 
     char meta[128], p_sz[24], i_sz[24], sizes[128];
     snprintf(meta, sizeof(meta), "%s · %s · %s",
-             a->author[0] ? a->author : "Community",
+             a->author[0] ? a->author : epd_get_str(store_author_community),
              a->version_name[0] ? a->version_name : "v1",
              a->id);
     epd_app_text(page->detail_meta, meta);
@@ -1116,7 +1241,7 @@ static void render_detail(store_page_t *page)
     if (a->installed)
         snprintf(sizes, sizeof(sizes), "v%lu -> v%lu · %s / %s · %s",
                  (unsigned long)a->installed_version, (unsigned long)a->version,
-                 p_sz, i_sz, a->installed_volume == STORAGE_FLASH ? "Flash" : "TF");
+                 p_sz, i_sz, volume_short_name(a->installed_volume));
     else
         snprintf(sizes, sizeof(sizes), "v%lu · %s / %s",
                  (unsigned long)a->version, p_sz, i_sz);
@@ -1133,6 +1258,8 @@ static void render_detail(store_page_t *page)
     {
         if (st.activity == STORE_ACT_DOWNLOADING)
             snprintf(ptxt, sizeof(ptxt), "%s", epd_get_str(store_btn_cancel));
+        else if (st.activity == STORE_ACT_VERIFYING)
+            snprintf(ptxt, sizeof(ptxt), "%s...", epd_get_str(store_status_verifying));
         else if (st.activity == STORE_ACT_INSTALLING)
             snprintf(ptxt, sizeof(ptxt), "%s...", epd_get_str(store_status_installing));
         else
@@ -1161,11 +1288,18 @@ static void render_detail(store_page_t *page)
                      (is_active && st.activity != STORE_ACT_DOWNLOADING) ||
                      (a->installed && !a->has_update && strcmp(a->id, "store") == 0));
 
-    bool can_remove = a->installed && !a->builtin && strcmp(a->id, "store") != 0 && !is_active && !is_queued;
+    bool can_remove = a->installed && !a->builtin && !store_service_is_system_app(a->id) && !is_active && !is_queued;
+    lv_area_t darea;
+    epd_ui_content_area(page->screen, &darea);
+    int dw = darea.x2 - darea.x1 + 1;
+    lv_obj_set_width(page->detail_primary_btn,
+                     can_remove ? (dw - epd_ui_px(180) - epd_ui_px(14)) : dw);
     if (can_remove)
     {
         lv_obj_remove_flag(page->detail_remove_btn, LV_OBJ_FLAG_HIDDEN);
-        if (!page->uninstall_armed) epd_app_text(page->detail_remove_lbl, epd_get_str(store_btn_uninstall));
+        epd_app_text(page->detail_remove_lbl,
+                     page->uninstall_armed ? epd_get_str(store_confirm_uninstall)
+                                           : epd_get_str(store_btn_uninstall));
     }
     else
     {
@@ -1180,7 +1314,7 @@ static void render_detail(store_page_t *page)
         store_format_bytes(st.done_bytes, d_sz, sizeof(d_sz));
         store_format_bytes(st.total_bytes, t_sz, sizeof(t_sz));
         snprintf(pline, sizeof(pline), "%s %u%% (%s / %s)",
-                 st.phase[0] ? st.phase : "...", pct, d_sz, t_sz);
+                 localize_phase(&st), pct, d_sz, t_sz);
         lv_obj_remove_flag(page->detail_prog_lbl, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(page->detail_prog_bg, LV_OBJ_FLAG_HIDDEN);
         int pw = lv_obj_get_width(page->detail_prog_bg) - 2;
@@ -1195,15 +1329,49 @@ static void render_detail(store_page_t *page)
         lv_obj_add_flag(page->detail_prog_bg, LV_OBJ_FLAG_HIDDEN);
     }
 
-    char caps[128] = {0};
+    char caps[160] = {0};
     int pos = snprintf(caps, sizeof(caps), "%s: ", epd_get_str(store_detail_caps));
+    if (pos < 0) pos = 0;
     bool any_cap = false;
-    if (a->cap_background) { pos += snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%sBG", any_cap ? " · " : ""); any_cap = true; }
-    if (a->cap_settings)   { pos += snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%sSettings", any_cap ? " · " : ""); any_cap = true; }
-    if (a->cap_widgets)    { pos += snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%sWidget x%u", any_cap ? " · " : "", a->cap_widgets); any_cap = true; }
-    if (a->cap_lockscreen) { pos += snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%sLock", any_cap ? " · " : ""); any_cap = true; }
-    if (a->cap_sleep_cover){ pos += snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%sCover", any_cap ? " · " : ""); any_cap = true; }
-    if (!any_cap) snprintf(caps + pos, sizeof(caps) - (size_t)pos, "Standard");
+    if (a->cap_background && (size_t)pos < sizeof(caps))
+    {
+        int n = snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%s%s",
+                         any_cap ? " · " : "", epd_get_str(store_cap_bg));
+        if (n > 0) pos += n;
+        any_cap = true;
+    }
+    if (a->cap_settings && (size_t)pos < sizeof(caps))
+    {
+        int n = snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%s%s",
+                         any_cap ? " · " : "", epd_get_str(store_cap_settings));
+        if (n > 0) pos += n;
+        any_cap = true;
+    }
+    if (a->cap_widgets && (size_t)pos < sizeof(caps))
+    {
+        char wbuf[32];
+        EPD_FMT_store_cap_widgets(wbuf, sizeof(wbuf), (unsigned)a->cap_widgets);
+        int n = snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%s%s",
+                         any_cap ? " · " : "", wbuf);
+        if (n > 0) pos += n;
+        any_cap = true;
+    }
+    if (a->cap_lockscreen && (size_t)pos < sizeof(caps))
+    {
+        int n = snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%s%s",
+                         any_cap ? " · " : "", epd_get_str(store_cap_lock));
+        if (n > 0) pos += n;
+        any_cap = true;
+    }
+    if (a->cap_sleep_cover && (size_t)pos < sizeof(caps))
+    {
+        int n = snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%s%s",
+                         any_cap ? " · " : "", epd_get_str(store_cap_cover));
+        if (n > 0) pos += n;
+        any_cap = true;
+    }
+    if (!any_cap && (size_t)pos < sizeof(caps))
+        snprintf(caps + pos, sizeof(caps) - (size_t)pos, "%s", epd_get_str(store_cap_standard));
     epd_app_text(page->detail_caps_lbl, caps);
 
     epd_app_text(page->detail_desc_lbl, a->description[0] ? a->description : a->summary);
@@ -1325,6 +1493,7 @@ static void build_settings_ui(store_page_t *page)
 static void render_settings(store_page_t *page)
 {
     if (!page || page->kind != STORE_PAGE_SETTINGS) return;
+    sync_locale(page);
     char url[EPD_PKG_URL_MAX];
     store_effective_repo_url(url, sizeof(url));
     if (page->set_url_ta && strcmp(lv_textarea_get_text(page->set_url_ta), url) != 0)
@@ -1335,9 +1504,11 @@ static void render_settings(store_page_t *page)
     char sd_free[24], fl_free[24], info[256];
     store_format_bytes(env.sd_free_bytes, sd_free, sizeof(sd_free));
     store_format_bytes(env.flash_free_bytes, fl_free, sizeof(fl_free));
-    snprintf(info, sizeof(info), "Target: %s\nABI: v%lu · Locale: %s\nTF Free: %s · Flash Free: %s",
-             env.target, (unsigned long)env.abi, env.locale,
-             env.sd_ready ? sd_free : "-", env.flash_ready ? fl_free : "-");
+    EPD_FMT_store_device_info_fmt(info, sizeof(info),
+                                  epd_get_str(store_settings_device),
+                                  env.target, (unsigned long)env.abi, env.locale,
+                                  env.sd_ready ? sd_free : "-",
+                                  env.flash_ready ? fl_free : "-");
     epd_app_text(page->set_info_lbl, info);
 }
 
@@ -1345,9 +1516,10 @@ static void render_settings(store_page_t *page)
 
 static void system_ui_event_cb(uint32_t events, void *user)
 {
-    (void)events;
     store_page_t *page = user;
     if (!page || !page->foreground) return;
+    if (events & EPD_SERVICE_UI_SETTINGS)
+        epd_app_header_refresh(page->screen);
     if (page->kind == STORE_PAGE_HOME) render_home(page);
     else if (page->kind == STORE_PAGE_DETAIL) render_detail(page);
     else if (page->kind == STORE_PAGE_SETTINGS) render_settings(page);
@@ -1403,6 +1575,7 @@ static void store_ui_handle_message(store_page_kind_t kind, gui_app_msg_type_t m
         store_service_set_ui_notify(store_ui_notify_from_service);
         store_service_ensure_started();
 
+        page->last_locale_rev = epd_locale_revision();
         if (kind == STORE_PAGE_HOME)
         {
             build_home_ui(page);

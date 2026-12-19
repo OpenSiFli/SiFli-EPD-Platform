@@ -47,7 +47,7 @@ static bool sink_init(raster_decoder_t *decoder, unsigned width, unsigned height
                       bool ordered, unsigned band_rows)
 {
     if (!width || !height)
-    { strcpy(decoder->error, "图片尺寸无效"); return false; }
+    { strcpy(decoder->error, "invalid image dimensions"); return false; }
     if (!decoder->source_width)
     {
         decoder->source_width = width;
@@ -61,9 +61,9 @@ static bool sink_init(raster_decoder_t *decoder, unsigned width, unsigned height
     raster_target_size(decoder, decoder->source_width, decoder->source_height,
                        &decoder->width, &decoder->height);
     if (!decoder->width || !decoder->height || width < decoder->width || height < decoder->height)
-    { strcpy(decoder->error, "图片尺寸无效"); return false; }
+    { strcpy(decoder->error, "invalid image dimensions"); return false; }
     if (decoder->width - 1u > UINT16_MAX)
-    { strcpy(decoder->error, "图片尺寸计算溢出"); return false; }
+    { strcpy(decoder->error, "image dimension overflow"); return false; }
     /* Keep the normal 32-bit accumulator; use 64 bits only when a downsampled
      * pixel can contain too many source pixels for a rounded 32-bit sum. */
     uint64_t columns = ((uint64_t)width + decoder->width - 1) / decoder->width;
@@ -77,7 +77,7 @@ static bool sink_init(raster_decoder_t *decoder, unsigned width, unsigned height
     uint64_t map_bytes = (uint64_t)width * sizeof(*decoder->x_map);
     if (samples > UINT64_MAX / 256u ||
         pixels > SIZE_MAX || sum_bytes > SIZE_MAX || map_bytes > SIZE_MAX)
-    { strcpy(decoder->error, "图片尺寸计算溢出"); return false; }
+    { strcpy(decoder->error, "image dimension overflow"); return false; }
     decoder->sum = raster_fast_alloc(decoder, sum_bytes);
     decoder->x_map = raster_fast_alloc(decoder, map_bytes);
     if (ordered || band_rows) {
@@ -86,7 +86,7 @@ static bool sink_init(raster_decoder_t *decoder, unsigned width, unsigned height
             decoder->gray = epd_app_alloc(bytes, EPD_APP_PSRAM);
     }
     if (!decoder->sum || !decoder->x_map || ((ordered || band_rows) && !decoder->gray))
-    { strcpy(decoder->error, "图片内存不足"); return false; }
+    { strcpy(decoder->error, "out of image memory"); return false; }
     memset(decoder->sum, 0, sum_bytes);
     unsigned target = 0;
     uint64_t remainder = 0;
@@ -253,7 +253,7 @@ static bool finish_gray(raster_decoder_t *decoder)
         if (raster_reserve(EPD_MEMORY_REGION_HCPU_PSRAM, &bytes, 1))
             decoder->gray = epd_app_alloc(bytes, EPD_APP_PSRAM);
     }
-    if (!decoder->gray) { strcpy(decoder->error, "图片内存不足"); return false; }
+    if (!decoder->gray) { strcpy(decoder->error, "out of image memory"); return false; }
     for (unsigned y = 0; !decoder->ordered_rows && !decoder->banded_rows && y < h; ++y)
     {
         if (raster_cancelled(decoder)) return false;
@@ -291,10 +291,10 @@ bool raster_decode(raster_decoder_t *decoder)
     {
         if (!memcmp(signature, "\x89PNG\r\n\x1a\n", 8)) ok = raster_decode_png(decoder);
         else if (signature[0] == 0xff && signature[1] == 0xd8) ok = raster_decode_jpeg(decoder);
-        else { strcpy(decoder->error, "不支持的图片格式"); ok = false; }
+        else { strcpy(decoder->error, "unsupported image format"); ok = false; }
     }
     if (ok && !raster_cancelled(decoder)) ok = finish_gray(decoder);
     else ok = false;
-    if (decoder->io_error) strcpy(decoder->error, "图片读取中断或文件不完整");
+    if (decoder->io_error) strcpy(decoder->error, "image read interrupted or truncated");
     return ok;
 }

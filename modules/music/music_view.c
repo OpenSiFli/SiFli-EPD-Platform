@@ -3,6 +3,7 @@
 #include "platform/app_content.h"
 #include "platform/epd_keyboard.h"
 #include "platform/epd_locale.h"
+#include "platform/epd_sound.h"
 #include "music_service.h"
 #include "music_cover.h"
 #include "music_icons.h"
@@ -26,7 +27,9 @@
     X(timer_60) X(timer_track) X(err_memory) X(err_storage) X(err_format) \
     X(err_open) X(err_decode) X(err_output) X(err_save) X(err_path) X(err_limit) \
     X(more) X(details) X(choose_playlist) X(clear_confirm) X(volume_title) \
-    X(lyrics) X(lyrics_badge) X(no_lyrics) X(lyrics_tap)
+    X(lyrics) X(lyrics_badge) X(no_lyrics) X(lyrics_tap) \
+    X(set_cover) X(cover_eyebrow) X(cover_artist_fallback) X(cover_album_fallback) \
+    X(cover_saved) X(cover_failed)
 #define TEXT_ENUM(key) T_##key,
 typedef enum { T_none, MUSIC_TEXTS(TEXT_ENUM) } text_id_t;
 #undef TEXT_ENUM
@@ -71,6 +74,9 @@ struct music_page {
     dialog_kind_t dialog_kind;
     text_id_t local_status, input_status;
     uint32_t locale_revision, scale_revision, rendered_revision, rendered_content, rendered_list, rendered_result;
+    uint32_t shown_sound_rev;
+    unsigned sound_volume;
+    bool sound_ready, sound_muted, sound_dirty;
     uint32_t requested_list, request_result, operation_result, progress_tick, seek_id, seek_duration, list_tick;
     uint32_t shown_id, shown_duration, shown_position, layout_track_id;
     uint32_t shown_lyrics_rev, shown_lyrics_track;
@@ -814,10 +820,41 @@ static void request_list(music_page_t *page)
     }
 }
 
+static bool sync_live_volume(music_page_t *page)
+{
+    epd_sound_snapshot_t sound = {0};
+    bool available = epd_sound_read(&sound) && sound.available && sound.output_ready;
+    unsigned volume = available ? (sound.muted ? 0u : (unsigned)sound.volume[EPD_SOUND_MASTER]) : 0u;
+    bool changed = page->shown_sound_rev != sound.revision ||
+                   page->sound_ready != available ||
+                   page->sound_volume != volume ||
+                   page->sound_muted != sound.muted;
+    page->shown_sound_rev = sound.revision;
+    page->sound_ready = available;
+    page->sound_volume = volume;
+    page->sound_muted = sound.muted;
+    page->snapshot.volume_available = available;
+    page->snapshot.volume = volume;
+    if (changed) page->sound_dirty = true;
+    return changed;
+}
+
+static void apply_volume(music_page_t *page, int target)
+{
+    if (target < 0) target = 0;
+    if (target > 100) target = 100;
+    bool ok = epd_sound_set_volume(EPD_SOUND_MASTER, (unsigned)target);
+    if (ok && target > 0 && page->sound_muted) ok = epd_sound_set_muted(false);
+    if (!ok) page->local_status = T_err_save;
+    else if (page->local_status == T_err_save) page->local_status = T_none;
+    sync_live_volume(page);
+    page->sound_dirty = true;
+}
+
 static void list_feedback(lv_timer_t *timer)
 {
     music_page_t *page = lv_timer_get_user_data(timer);
-    lv_timer_pause(timer);
+    if (!page || page->dialog_kind != DIALOG_VOLUME) lv_timer_pause(timer);
     if (page == current_page) music_view_update();
 }
 
@@ -897,6 +934,7 @@ static void dialog_close(music_page_t *page)
     page->dialog_card = page->details = page->volume_slider = page->volume_label = page->volume_rail = NULL;
     page->volume_dragging = false;
     page->dialog_kind = DIALOG_NONE;
+    if (page->timer && !page->list_pending) lv_timer_pause(page->timer);
     page->button_count = page->base_buttons;
     page->input_status = T_none;
     page->force = true;
@@ -953,7 +991,7 @@ static void dialog_open(music_page_t *page, dialog_kind_t kind)
         if (page->view != VIEW_QUEUE && !page->picking_playlist)
             menu_item(page, T_queue, A_VIEW, VIEW_QUEUE, MUSIC_ICON_QUEUE);
         if (page->view == VIEW_NOW) {
-            menu_item(page, T_none, A_COVER, 0, MUSIC_ICON_MUSIC);
+            menu_item(page, T_set_cover, A_COVER, 0, MUSIC_ICON_MUSIC);
             menu_item(page, T_details, A_DETAILS, 0, MUSIC_ICON_INFO);
             menu_item(page, T_stop, A_STOP, 0, MUSIC_ICON_STOP);
         }
@@ -973,6 +1011,11 @@ static void dialog_open(music_page_t *page, dialog_kind_t kind)
     } else if (kind == DIALOG_DETAILS) {
         page->details = label(page->dialog_card, 0, 0, 500, 500);
     } else if (kind == DIALOG_VOLUME) {
+        sync_live_volume(page);
+        if (page->timer) {
+            lv_timer_reset(page->timer);
+            lv_timer_resume(page->timer);
+        }
         page->volume_label = label(page->dialog_card, 0, 0, 500, 60);
         page->volume_rail = surface(page->dialog_card);
         lv_obj_set_style_bg_color(page->volume_rail, lv_color_white(), 0);
@@ -980,7 +1023,7 @@ static void dialog_open(music_page_t *page, dialog_kind_t kind)
         page->volume_slider = lv_slider_create(page->dialog_card);
         epd_app_object_init(page->volume_slider);
         lv_slider_set_range(page->volume_slider, 0, 100);
-        lv_slider_set_value(page->volume_slider, page->snapshot.volume, LV_ANIM_OFF);
+        lv_slider_set_value(page->volume_slider, page->snapshot.volume_available ? page->snapshot.volume : 0, LV_ANIM_OFF);
         lv_obj_set_style_bg_opa(page->volume_slider, LV_OPA_TRANSP, LV_PART_MAIN);
         lv_obj_set_style_bg_color(page->volume_slider, lv_color_black(), LV_PART_INDICATOR);
         lv_obj_set_style_bg_color(page->volume_slider, lv_color_black(), LV_PART_KNOB);
@@ -1107,12 +1150,14 @@ static void volume_event(lv_event_t *event)
     } else if (code == LV_EVENT_RELEASED && page->volume_dragging) {
         page->volume_dragging = false;
         epd_app_animation_end(page->screen);
-        music_command_t command = {.kind = MUSIC_CMD_VOLUME, .value = lv_slider_get_value(page->volume_slider)};
-        submit(page, &command);
+        apply_volume(page, (int)lv_slider_get_value(page->volume_slider));
+        render(page);
     } else if (code == LV_EVENT_PRESS_LOST && page->volume_dragging) {
         page->volume_dragging = false;
         epd_app_animation_end(page->screen);
-        page->force = true;
+        sync_live_volume(page);
+        page->sound_dirty = true;
+        render(page);
     }
 }
 
@@ -1444,15 +1489,13 @@ static void action_event(lv_event_t *event)
         page->picking_playlist = true; show_view(page, VIEW_FILES); break;
     case A_MORE: dialog_open(page, DIALOG_MORE); break;
     case A_COVER: {
-        bool en = !strcmp(epd_locale_get(), "en_us");
         const char *trk = page->snapshot.title[0] ? page->snapshot.title :
                           page->snapshot.current_path[0] ? basename_of(page->snapshot.current_path) : text(T_no_track);
-        const char *art = page->snapshot.artist[0] ? page->snapshot.artist : (en ? "Bloom Audio Player" : "正在播放");
-        const char *alb = page->snapshot.album[0] ? page->snapshot.album : (en ? "Music Sleep Cover" : "音乐播放休眠封面");
-        bool ok = epd_app_publish_cover_poster("music", en ? "NOW PLAYING" : "正在播放", trk, art, alb);
+        const char *art = page->snapshot.artist[0] ? page->snapshot.artist : text(T_cover_artist_fallback);
+        const char *alb = page->snapshot.album[0] ? page->snapshot.album : text(T_cover_album_fallback);
+        bool ok = epd_app_publish_cover_poster("music", text(T_cover_eyebrow), trk, art, alb);
         dialog_close(page);
-        epd_app_toast(ok ? (en ? "Music set as sleep cover" : "已设为音乐休眠封面")
-                         : (en ? "Cover update failed" : "休眠封面设置失败"), 2000);
+        epd_app_toast(text(ok ? T_cover_saved : T_cover_failed), 2000);
         break;
     }
     case A_DETAILS: dialog_open(page, DIALOG_DETAILS); break;
@@ -1503,12 +1546,12 @@ static void action_event(lv_event_t *event)
     case A_SET_MODE: command.kind = MUSIC_CMD_MODE; command.value = value; send = close = true; break;
     case A_SET_TIMER: command.kind = MUSIC_CMD_TIMER; command.value = value; send = close = true; break;
     case A_VOLUME_DOWN: case A_VOLUME_UP:
-        command.kind = MUSIC_CMD_VOLUME;
+        sync_live_volume(page);
         if (page->snapshot.volume_available && page->snapshot.volume <= 100) {
-            unsigned volume = page->snapshot.volume;
-            command.value = action == A_VOLUME_UP ? (volume < 95 ? volume + 5 : 100) :
-                            (volume > 5 ? volume - 5 : 0);
-            send = true;
+            int volume = (int)page->snapshot.volume;
+            int next = action == A_VOLUME_UP ? (volume < 95 ? volume + 5 : 100) :
+                       (volume > 5 ? volume - 5 : 0);
+            apply_volume(page, next);
         }
         break;
     case A_INSERT: case A_APPEND: case A_FAVORITE: case A_REMOVE: case A_UP: case A_DOWN:
@@ -1566,7 +1609,8 @@ static void render(music_page_t *page)
     bool force = page->force || page->text_retry || page->locale_revision != locale ||
                  page->scale_revision != epd_ui_scale_revision();
     bool changed = force || page->rendered_content != snapshot->content_revision ||
-                   page->rendered_list != snapshot->list_revision || page->rendered_result != snapshot->result_revision;
+                   page->rendered_list != snapshot->list_revision ||
+                   page->rendered_result != snapshot->result_revision || page->sound_dirty;
     bool relayout = page->layout_dirty || page->locale_revision != locale ||
                     page->scale_revision != epd_ui_scale_revision() ||
                     page->layout_track_id != snapshot->current_id ||
@@ -1613,7 +1657,6 @@ static void render(music_page_t *page)
             if (item->action == A_LYRICS) lyrics_button_style(item);
             const char *caption = item->action == A_VOLUME_DOWN ? "− 5%" :
                                   item->action == A_VOLUME_UP ? "+ 5%" :
-                                  item->action == A_COVER ? (!strcmp(epd_locale_get(), "en_us") ? "Set as sleep cover" : "设为休眠封面") :
                                   text(title);
             set_text(page, item->label, caption);
             if (item->action == A_PAGE_PREV) available &= !list_busy && page->query.first > 0;
@@ -1748,7 +1791,9 @@ static void render(music_page_t *page)
                     char value[32];
                     snprintf(value, sizeof(value), snapshot->volume_available ? "%u%%" : "--", snapshot->volume);
                     set_text(page, page->volume_label, value);
-                    lv_slider_set_value(page->volume_slider, snapshot->volume_available ? snapshot->volume : 0, LV_ANIM_OFF);
+                    int target = snapshot->volume_available ? (int)snapshot->volume : 0;
+                    if (lv_slider_get_value(page->volume_slider) != target)
+                        lv_slider_set_value(page->volume_slider, target, LV_ANIM_OFF);
                 }
             }
         }
@@ -1797,6 +1842,7 @@ static void render(music_page_t *page)
         page->rendered_content = snapshot->content_revision;
         page->rendered_list = snapshot->list_revision;
         page->rendered_result = snapshot->result_revision;
+        page->sound_dirty = false;
     }
     if (relayout) layout(page);
     page->force = false;
@@ -1808,6 +1854,7 @@ void music_view_update(void)
     if (!page || !page->foreground || page->stopped) return;
     bool was_ready = page->snapshot.ready;
     music_snapshot_read(&page->snapshot);
+    sync_live_volume(page);
     music_snapshot_t *snapshot = &page->snapshot;
     bool restored_folder = restore_folder(page);
     if (snapshot->ready && (restored_folder || !was_ready) && is_list(page->view)) request_list(page);
@@ -1929,6 +1976,7 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
         page->foreground = true;
         page->locale_revision = epd_locale_revision() - 1u;
         music_snapshot_read(&page->snapshot);
+        sync_live_volume(page);
         restore_folder(page);
         music_ui_active(true);
         if (!music_start()) page->local_status = T_unavailable;
@@ -1943,7 +1991,8 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
         epd_app_header_refresh(page->screen);
         if (!page->timer) {
             page->timer = lv_timer_create(list_feedback, 200, page);
-            if (page->timer && !page->list_pending) lv_timer_pause(page->timer);
+            if (page->timer && !page->list_pending && page->dialog_kind != DIALOG_VOLUME)
+                lv_timer_pause(page->timer);
         }
         music_view_update();
     } else if (message == GUI_APP_MSG_ONPAUSE) {

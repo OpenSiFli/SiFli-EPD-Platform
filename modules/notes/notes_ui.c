@@ -40,7 +40,7 @@ typedef struct {
     notes_ai_mode_t ai_mode;
     screen_t mode, return_mode;
     action_t action;
-    uint32_t value, block, revision, scale, pending_document, confirm_id, ai_target;
+    uint32_t value, block, revision, scale, locale, pending_document, confirm_id, ai_target;
     action_t confirm_action;
     binding_t bindings[256]; size_t binding_count;
     size_t offset, total;
@@ -67,9 +67,41 @@ typedef struct {
     char pending_book[96];
     uint32_t grant_ticket, ai_checked, search_due;
     char feedback[192];uint32_t feedback_until;
+    bool keys_listening;
 } notes_page_t;
 static notes_page_t *page;
 static void rebuild(void);
+static void keys(epd_app_key_t key,epd_app_key_event_t event,void *user);
+static bool notes_mode_paginates(const notes_page_t *p)
+{
+    if(!p||p->retired||p->confirm_action||p->keyboard)return false;
+    switch(p->mode){
+    case LIST:
+    case READ:
+    case EDIT:
+    case BOOK_PICK:
+    case MARKS:
+        return true;
+    case SEARCH:
+        return p->search[0]!='\0';
+    default:
+        return false;
+    }
+}
+static void notes_sync_key_listener(notes_page_t *p)
+{
+    if(!p||!p->screen)return;
+    bool want=notes_mode_paginates(p);
+    if(want==p->keys_listening)return;
+#ifndef NOTES_HOST
+    if(want){
+        if(!epd_app_input_listen(p->screen,keys,NULL))return;
+    }else{
+        epd_app_input_unlisten(p->screen);
+    }
+#endif
+    p->keys_listening=want;
+}
 
 static void ui_request(uint32_t delay)
 {
@@ -81,6 +113,14 @@ static const char *ai_error_text(epd_ai_error_t error);
 
 static const char *tr(const char *zh, const char *en)
 { return !strcmp(epd_locale_get(), "en_us") ? en : zh; }
+static uint32_t current_locale_revision(void)
+{
+#ifdef NOTES_HOST
+    return 0;
+#else
+    return epd_locale_revision();
+#endif
+}
 static const char *kind_name(note_kind_t kind)
 {
     static const char *zh[] = {"正文", "标题", "引用", "分隔线", "待办", "图片", "录音", "转写"};
@@ -131,6 +171,7 @@ static void keyboard_close(void)
 {
     if (!page || !page->keyboard) return;
     epd_keyboard_set_textarea(page->keyboard, NULL); lv_obj_delete(page->keyboard); page->keyboard = NULL;
+    if (!page->rebuilding) notes_sync_key_listener(page);
 }
 static void keyboard_event(lv_event_t *e)
 {
@@ -150,6 +191,7 @@ static void keyboard_open(lv_obj_t *input)
     lv_obj_set_pos(page->keyboard, 0, lv_obj_get_height(page->screen)-h);
     lv_obj_set_size(page->keyboard, lv_obj_get_width(page->screen), h);
     design_keyboard_layout();
+    notes_sync_key_listener(page);
 }
 static void input_event(lv_event_t *e)
 {
@@ -313,7 +355,7 @@ static void rebuild(void)
     lv_obj_clean(page->body);page->binding_count=0;
     page->width=lv_obj_get_width(page->screen);page->height=lv_obj_get_height(page->screen);
     lv_obj_set_pos(page->body,0,0);lv_obj_set_size(page->body,page->width,page->height);
-    lv_obj_remove_flag(page->body,LV_OBJ_FLAG_SCROLLABLE);lv_obj_add_flag(page->title,LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(page->body,LV_OBJ_FLAG_SCROLLABLE);epd_app_text(page->title,tr("笔记","Notes"));lv_obj_add_flag(page->title,LV_OBJ_FLAG_HIDDEN);
     /* Reuse shared 7-tier MiSans role fonts instead of allocating private TinyTTF fonts */
     page->heading = page->heading_fallback = NULL;
     page->clock_font = page->clock_fallback = NULL;
@@ -349,8 +391,9 @@ static void rebuild(void)
     design_confirm();
     lv_obj_set_pos(page->notice,epd_ui_px(32),epd_ui_px(130));lv_obj_set_size(page->notice,page->width-epd_ui_px(64),epd_ui_px(30));
     lv_obj_set_style_text_font(page->notice,epd_app_font_role(EPD_FONT_CAPTION),0);lv_obj_set_style_text_color(page->notice,lv_color_hex(0x555555),0);
-    note_free(draft);page->rebuilding=false;page->needs_rebuild=false;page->scale=epd_ui_scale_revision();
+    note_free(draft);page->rebuilding=false;page->needs_rebuild=false;page->scale=epd_ui_scale_revision();page->locale=current_locale_revision();
     if(reopen&&page->input)keyboard_open(page->input);page->keyboard_wanted=false;
+    notes_sync_key_listener(page);
 }
 static void page_previous(void)
 {
@@ -536,15 +579,25 @@ static void ai_authorization_refresh(void)
 static void update_notice(void)
 {
     notes_status_t *s=&page->status;char text[256];text[0]=0;
-    if(s->error){const char *errors[]={"","TF 卡不可用","文件读写失败","文件内容不受支持或已损坏","内存不足","内容超过支持的大小","操作已取消","正文已变化，未覆盖当前内容","正在处理其他操作"};
-        snprintf(text,sizeof(text),"%s",s->error<=NOTES_BUSY?errors[s->error]:"操作失败");}
+    if(s->error){
+        static const char *zh[]={"","TF 卡不可用","文件读写失败","文件内容不受支持或已损坏","内存不足","内容超过支持的大小","操作已取消","正文已变化，未覆盖当前内容","正在处理其他操作"};
+        static const char *en[]={"","TF card unavailable","File read/write failed","Unsupported or corrupted file","Not enough memory","Content exceeds supported size","Operation cancelled","Note changed; current text kept","Another operation is in progress"};
+        snprintf(text,sizeof(text),"%s",s->error<=NOTES_BUSY?tr(zh[s->error],en[s->error]):tr("操作失败","Operation failed"));
+    }
     else if(s->ai_error)snprintf(text,sizeof(text),"%s",ai_error_text(s->ai_error));
     else if(s->speech_error){
-        static const char *errors[]={"","参数无效","音频正在被其他功能使用","内存不足","请先配置平台语音服务","网络未连接",
+        static const char *zh[]={"","参数无效","音频正在被其他功能使用","内存不足","请先配置平台语音服务","网络未连接",
             "语音服务连接失败","语音服务安全连接失败","语音账号验证失败","语音服务额度不足或请求受限","语音服务返回异常",
             "语音服务响应超时","操作已取消","录音文件读写失败","麦克风不可用","录音数据未能及时写入","转写文字超过容量",
             "录音已达到时长限制","音频被其他功能中断","等待音频释放超时","录音不存在","录音格式不受支持"};
-        snprintf(text,sizeof(text),"%s",tr((unsigned)s->speech_error<sizeof(errors)/sizeof(errors[0])?errors[s->speech_error]:"录音或转写失败",epd_speech_error_name(s->speech_error)));
+        static const char *en[]={"","Invalid parameter","Audio is in use by another feature","Not enough memory","Configure speech service in settings first","No network connection",
+            "Cannot connect to speech service","Speech secure connection failed","Speech account authentication failed","Speech quota or rate limit reached","Unexpected speech service response",
+            "Speech service timed out","Operation cancelled","Recording read/write failed","Microphone unavailable","Recording write overrun","Transcript exceeds capacity",
+            "Recording reached duration limit","Audio interrupted by another feature","Timed out waiting for audio","Recording not found","Unsupported recording format"};
+        unsigned code=(unsigned)s->speech_error;
+        const char *fallback_en=epd_speech_error_name(s->speech_error);
+        if(!fallback_en||!*fallback_en)fallback_en="Recording or transcription failed";
+        snprintf(text,sizeof(text),"%s",code<sizeof(zh)/sizeof(zh[0])?tr(zh[code],en[code]):tr("录音或转写失败",fallback_en));
     }
     else if(s->message[0])snprintf(text,sizeof(text),"%s",s->message);
     else if(s->export_path[0])snprintf(text,sizeof(text),tr("已导出到 Notes/Exports","Exported to Notes/Exports"));
@@ -606,7 +659,7 @@ void notes_ui_update(void)
         }
     }
     if(page->composer&&page->mode==EDIT&&(status.recording!=old_recording||status.paused!=old_paused||status.online!=old_online||status.playing!=old_playing)){notes_document(&page->note);page->needs_rebuild=true;}
-    if(page->scale!=epd_ui_scale_revision())page->needs_rebuild=true;
+    if(page->scale!=epd_ui_scale_revision()||page->locale!=current_locale_revision())page->needs_rebuild=true;
     if(page->needs_rebuild)rebuild();update_notice();
     uint32_t now=lv_tick_get();
     int32_t search_remaining=(int32_t)(page->search_due-now);
@@ -627,7 +680,7 @@ static void gesture(lv_event_t *event)
     ui_request(0);
 }
 static void keys(epd_app_key_t key,epd_app_key_event_t event,void *user)
-{(void)user;if(page&&event==EPD_APP_KEY_CLICKED){page->action=key==EPD_APP_KEY2?A_PREV:A_NEXT;ui_request(0);}}
+{(void)user;if(page&&event==EPD_APP_KEY_CLICKED&&notes_mode_paginates(page)){page->action=key==EPD_APP_KEY2?A_PREV:A_NEXT;ui_request(0);}}
 static bool navigation_key(uint32_t key)
 {
     if(key!=LV_KEY_ESC||!page)return false;
@@ -644,7 +697,7 @@ bool notes_ui_present(void) { return page != NULL; }
 
 void notes_ui_retire(void)
 {
-    if(!page)return;epd_file_picker_cancel(page->screen);commit_editor();keyboard_close();if(page->timer)lv_timer_delete(page->timer);page->timer=NULL;page->retired=true;
+    if(!page)return;page->retired=true;epd_file_picker_cancel(page->screen);commit_editor();keyboard_close();notes_sync_key_listener(page);if(page->timer)lv_timer_delete(page->timer);page->timer=NULL;
     lv_obj_clean(page->body);page->composer=NULL;page->input=page->meta_book=page->progress=NULL;page->pending=false;
     message(tr("笔记服务已停止，请返回后重新打开。","Notes stopped. Go back and reopen."));
 }
@@ -662,13 +715,13 @@ static void page_message(gui_app_msg_type_t message_type,void *parameter)
         lv_obj_set_style_text_color(page->title,lv_color_black(),0);
         page->body=lv_obj_create(page->screen);epd_app_object_init(page->body);
         page->notice=label(page->screen,"",0,0,100,true);
-        lv_obj_add_event_cb(page->body,gesture,LV_EVENT_GESTURE,NULL);epd_app_input_listen(page->screen,keys,NULL);
+        lv_obj_add_event_cb(page->body,gesture,LV_EVENT_GESTURE,NULL);notes_sync_key_listener(page);
         bool started=notes_runtime_start();page->timer=lv_timer_create(restart_due,100,NULL);if(page->timer)lv_timer_pause(page->timer);if(started)rebuild();
     }else if(!*slot)return;
-    else if(message_type==GUI_APP_MSG_ONRESUME){page=*slot;epd_app_header_refresh(page->screen);notes_ui_update();}
-    else if(message_type==GUI_APP_MSG_ONPAUSE){page=*slot;commit_editor();notes_save_now();keyboard_close();if(page->timer)lv_timer_pause(page->timer);}
+    else if(message_type==GUI_APP_MSG_ONRESUME){page=*slot;epd_app_header_refresh(page->screen);notes_sync_key_listener(page);notes_ui_update();}
+    else if(message_type==GUI_APP_MSG_ONPAUSE){page=*slot;commit_editor();notes_save_now();if(page->keys_listening){epd_app_input_unlisten(page->screen);page->keys_listening=false;}page->rebuilding=true;keyboard_close();page->rebuilding=false;if(page->timer)lv_timer_pause(page->timer);}
     else if(message_type==GUI_APP_MSG_ONSTOP){
-        page=*slot;epd_file_picker_cancel(page->screen);commit_editor();notes_save_now();keyboard_close();if(page->timer)lv_timer_delete(page->timer);
+        page=*slot;epd_file_picker_cancel(page->screen);commit_editor();notes_save_now();page->retired=true;keyboard_close();notes_sync_key_listener(page);if(page->timer)lv_timer_delete(page->timer);
         if(page->clock_font)epd_app_font_destroy(page->clock_font);if(page->clock_fallback)epd_app_font_destroy(page->clock_fallback);
         lv_obj_clean(page->body);page->composer=NULL;if(page->heading)epd_app_font_destroy(page->heading);if(page->heading_fallback)epd_app_font_destroy(page->heading_fallback);note_clear(&page->note);note_clear(&page->preview);note_clear(&page->original);note_free(page->pixels);note_free(page);page=NULL;*slot=NULL;
         notes_runtime_ui_closed();

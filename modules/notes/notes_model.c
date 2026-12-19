@@ -232,16 +232,29 @@ bool note_empty(const note_t *n)
     }
     return true;
 }
-void note_display_title(const note_t *n, char *out, size_t capacity)
+void note_raw_title(const note_t *n, char *out, size_t capacity)
 {
     if (!capacity) return;
+    out[0] = 0;
     const char *s = n->title;
     if (!*s) for (size_t i = 0; i < n->count; ++i) if (*n->blocks[i].text) { s = n->blocks[i].text; break; }
-    if (!*s) s = "未命名笔记";
+    if (!*s) return;
     size_t length = 0; while(s[length] && s[length]!='\r' && s[length]!='\n')++length;
     if (length >= capacity) length = capacity - 1;
     while (length && !boundary(s, length)) --length;
     memcpy(out, s, length); out[length] = 0;
+}
+void note_display_title(const note_t *n, char *out, size_t capacity)
+{
+    if (!capacity) return;
+    note_raw_title(n, out, capacity);
+    if (!out[0]) {
+        const char *s = notes_locale_tr("未命名笔记", "Untitled Note");
+        size_t length = strlen(s);
+        if (length >= capacity) length = capacity - 1;
+        while (length && !boundary(s, length)) --length;
+        memcpy(out, s, length); out[length] = 0;
+    }
 }
 void note_buffer_clear(note_buffer_t *b) { note_free(b->data); memset(b, 0, sizeof(*b)); }
 bool note_buffer_append(note_buffer_t *b, const void *p, size_t size)

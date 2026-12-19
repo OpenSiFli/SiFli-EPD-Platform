@@ -12,6 +12,6 @@
   "background": false,
   "sleep_cover": true,
   "widgets": [
-    {"id": "today", "title": "今日日程", "template": "list", "sizes": ["2x1", "2x2", "4x2"]}
+    {"id": "today", "title": "今日日程", "localized_titles": {"zh_cn": "今日日程", "en_us": "Today's Schedule"}, "template": "list", "sizes": ["2x1", "2x2", "4x2"]}
   ]
 }

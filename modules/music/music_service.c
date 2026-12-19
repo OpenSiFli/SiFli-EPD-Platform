@@ -1084,7 +1084,7 @@ static void execute(const music_command_t *command)
         break;
     case MUSIC_CMD_VOLUME:
         if (command->value >= 0 && command->value <= 100 &&
-            !epd_sound_set_volume(EPD_SOUND_MEDIA, (unsigned)command->value))
+            !epd_sound_set_volume(EPD_SOUND_MASTER, (unsigned)command->value))
             result(MUSIC_ERR_SAVE, 0, "");
         break;
     case MUSIC_CMD_IMPORT: {
@@ -1152,7 +1152,7 @@ static void update_track(void)
     working.mode = store.queue.mode;
     epd_sound_snapshot_t sound = {0};
     working.volume_available = epd_sound_read(&sound) && sound.available && sound.output_ready;
-    working.volume = sound.volume[EPD_SOUND_MEDIA];
+    working.volume = sound.muted ? 0u : sound.volume[EPD_SOUND_MASTER];
     if (!session_active) {
         lock();
         if (!commands && !has_pending_media) epd_media_intent_settled(worker);

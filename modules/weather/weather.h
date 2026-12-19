@@ -13,6 +13,7 @@
 #define WEATHER_SEARCH_MAX 6
 #define WEATHER_SEARCH_QUERY_MAX 64
 #define WEATHER_CONFIG_FILE "qweather.json"
+#define WEATHER_SHARED_CONFIG_PATH STORAGE_FLASH_ROOT "/config/weather-service.json"
 #define WEATHER_CITY_LOOKUP_URL "https://dev.qweather.com/docs/resource/location-list/"
 
 typedef enum
@@ -88,7 +89,7 @@ typedef enum
 {
     WEATHER_JOB_NONE, WEATHER_JOB_SYNC, WEATHER_JOB_IMPORT, WEATHER_JOB_CITY,
     WEATHER_JOB_HISTORY_CITY, WEATHER_JOB_AUTO_LOCATE, WEATHER_JOB_SELECT_CITY,
-    WEATHER_JOB_SEARCH
+    WEATHER_JOB_SEARCH, WEATHER_JOB_RELOAD, WEATHER_JOB_LOCALE_REFRESH
 } weather_job_t;
 
 typedef struct
@@ -147,5 +148,6 @@ void weather_search_clear(void);
 uint32_t weather_search_revision(void);
 void weather_get_search_state(weather_search_state_t *out);
 rt_err_t weather_select_city_candidate(const weather_city_candidate_t *candidate, uint32_t *ticket);
+void weather_check_shared_config(void);
 
 #endif

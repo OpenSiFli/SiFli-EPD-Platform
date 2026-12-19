@@ -160,11 +160,14 @@ bool store_catalog_parse_json(const char *json_text, size_t len, store_catalog_t
 
     uint32_t prev_rev = out->revision;
     char prev_etag[sizeof(out->etag)];
+    char prev_locale[sizeof(out->locale)];
     snprintf(prev_etag, sizeof(prev_etag), "%s", out->etag);
+    snprintf(prev_locale, sizeof(prev_locale), "%s", out->locale);
 
     memset(out, 0, sizeof(*out));
     out->revision = prev_rev + 1u;
     snprintf(out->etag, sizeof(out->etag), "%s", prev_etag);
+    snprintf(out->locale, sizeof(out->locale), "%s", prev_locale);
 
     const cJSON *cats_arr = cJSON_GetObjectItemCaseSensitive(root, "categories");
     if (cJSON_IsArray(cats_arr))
@@ -231,23 +234,39 @@ bool store_catalog_parse_json(const char *json_text, size_t len, store_catalog_t
     return true;
 }
 
-bool store_catalog_load_cache(store_catalog_t *out)
+static void catalog_cache_paths(const char *locale,
+                                char *cat_path, size_t cat_cap,
+                                char *etag_path, size_t etag_cap)
+{
+    const char *loc = (locale && *locale) ? locale : "zh_cn";
+    if (cat_path && cat_cap)
+        snprintf(cat_path, cat_cap, "%s/catalog_%s.json", STORE_ROOT_DIR, loc);
+    if (etag_path && etag_cap)
+        snprintf(etag_path, etag_cap, "%s/catalog_%s.etag", STORE_ROOT_DIR, loc);
+}
+
+bool store_catalog_load_cache(store_catalog_t *out, const char *locale)
 {
     if (!out || !storage_card_io_available()) return false;
+    const char *loc = (locale && *locale) ? locale : "zh_cn";
+    char cat_path[EPD_PKG_PATH_MAX];
+    char etag_path[EPD_PKG_PATH_MAX];
+    catalog_cache_paths(loc, cat_path, sizeof(cat_path), etag_path, sizeof(etag_path));
+
     struct stat st;
     char *buf = NULL;
     size_t len = 0;
     char etag[sizeof(out->etag)] = {0};
 
     storage_lock();
-    if (storage_file_recover(STORE_CATALOG_PATH) &&
-        stat(STORE_CATALOG_PATH, &st) == 0 && S_ISREG(st.st_mode) &&
+    if (storage_file_recover(cat_path) &&
+        stat(cat_path, &st) == 0 && S_ISREG(st.st_mode) &&
         st.st_size > 2 && st.st_size <= 256 * 1024)
     {
         buf = epd_app_alloc((size_t)st.st_size + 1u, EPD_APP_PSRAM);
         if (buf)
         {
-            int fd = open(STORE_CATALOG_PATH, O_RDONLY, 0);
+            int fd = open(cat_path, O_RDONLY, 0);
             if (fd >= 0)
             {
                 int got = read(fd, buf, (size_t)st.st_size);
@@ -260,9 +279,9 @@ bool store_catalog_load_cache(store_catalog_t *out)
             }
         }
     }
-    if (len > 0 && storage_file_recover(STORE_ETAG_PATH))
+    if (len > 0 && storage_file_recover(etag_path))
     {
-        int efd = open(STORE_ETAG_PATH, O_RDONLY, 0);
+        int efd = open(etag_path, O_RDONLY, 0);
         if (efd >= 0)
         {
             int n = read(efd, etag, sizeof(etag) - 1u);
@@ -287,24 +306,56 @@ bool store_catalog_load_cache(store_catalog_t *out)
     if (ok)
     {
         out->from_cache = true;
+        snprintf(out->locale, sizeof(out->locale), "%s", loc);
         snprintf(out->etag, sizeof(out->etag), "%s", etag);
     }
     return ok;
 }
 
-bool store_catalog_save_cache(const char *json_text, size_t len, const char *etag)
+bool store_catalog_save_cache(const char *json_text, size_t len, const char *etag, const char *locale)
 {
     if (!json_text || !len || !storage_card_io_available()) return false;
+    const char *loc = (locale && *locale) ? locale : "zh_cn";
+    char cat_path[EPD_PKG_PATH_MAX];
+    char etag_path[EPD_PKG_PATH_MAX];
+    catalog_cache_paths(loc, cat_path, sizeof(cat_path), etag_path, sizeof(etag_path));
+
     uint32_t session = storage_card_session();
     storage_lock();
     bool dir_ok = storage_mkdirs(STORE_ROOT_DIR);
     storage_unlock();
     if (!dir_ok) return false;
-    if (!storage_file_replace_session(STORE_CATALOG_PATH, json_text, len, session))
+    if (!storage_file_replace_session(cat_path, json_text, len, session))
         return false;
     if (etag && *etag)
-        (void)storage_file_replace_session(STORE_ETAG_PATH, etag, strlen(etag), session);
+        (void)storage_file_replace_session(etag_path, etag, strlen(etag), session);
     return true;
+}
+
+void store_catalog_clear_cache_files(void)
+{
+    if (!storage_card_io_available()) return;
+    uint32_t session = storage_card_session();
+    storage_lock();
+    if (storage_session_valid(STORAGE_SD, session))
+    {
+        (void)unlink(STORE_CATALOG_PATH);
+        (void)unlink(STORE_ETAG_PATH);
+        DIR *d = opendir(STORE_ROOT_DIR);
+        if (d)
+        {
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL)
+            {
+                if (strncmp(e->d_name, "catalog_", 8) != 0) continue;
+                char full[EPD_PKG_PATH_MAX];
+                int n = snprintf(full, sizeof(full), "%s/%s", STORE_ROOT_DIR, e->d_name);
+                if (n > 0 && (size_t)n < sizeof(full)) (void)unlink(full);
+            }
+            closedir(d);
+        }
+    }
+    storage_unlock();
 }
 
 void store_catalog_merge_installed(store_catalog_t *cat,

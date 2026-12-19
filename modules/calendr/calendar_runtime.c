@@ -8,9 +8,21 @@
 #include "system_time.h"
 #include "calendar_exchange.h"
 #include "calendar_store.h"
+#include "platform/epd_locale.h"
 #include <mod_installer.h>
 #include <stdio.h>
 #include <string.h>
+
+static bool cal_is_en(void)
+{
+    const char *loc = epd_locale_get();
+    return loc && strcmp(loc, "en_us") == 0;
+}
+
+static const char *cal_tr(const char *zh, const char *en)
+{
+    return cal_is_en() ? en : zh;
+}
 
 typedef struct {
     rt_mutex_t mutex;
@@ -100,7 +112,7 @@ static void query_rows(void)
     if(query_allocation_cancelled(&revision)){
         cal_free(rows);cal_free(copy);lock();state->query_running=false;unlock();return;
     }
-    if(!rows||!copy){cal_free(rows);cal_free(copy);lock();state->query_running=false;if(revision==state->query_revision){strcpy(state->status.error,"内存不足，日程查询未完成");++state->status.revision;}unlock();return;}
+    if(!rows||!copy){cal_free(rows);cal_free(copy);lock();state->query_running=false;if(revision==state->query_revision){snprintf(state->status.error,sizeof(state->status.error),"%s",cal_tr("内存不足，日程查询未完成","Not enough memory to load events"));++state->status.revision;}unlock();return;}
     size_t count=(fields&CAL_QUERY_SEARCH)?cal_search(&state->book,search_day,tz,query,kind,rows,CAL_ROWS,offset):cal_query(&state->book,first,last,tz,query,kind,rows,CAL_ROWS,offset);
     epd_date_t date=epd_date_from_day(first);date.day=1;int32_t grid=epd_date_day(date);grid-=(epd_date_weekday(grid)+7-state->book.first_weekday)%7;
     uint64_t mask=(fields&CAL_QUERY_GRID)?month_mask(grid,tz):0;cal_row_t upcoming[3]={0};size_t upcoming_count=0;
@@ -113,7 +125,7 @@ static void query_rows(void)
     }
     if((fields&CAL_QUERY_UPCOMING)&&!future){
         cal_free(rows);cal_free(copy);lock();state->query_running=false;
-        if(revision==state->query_revision){strcpy(state->status.error,"内存不足，日程查询未完成");++state->status.revision;}
+        if(revision==state->query_revision){snprintf(state->status.error,sizeof(state->status.error),"%s",cal_tr("内存不足，日程查询未完成","Not enough memory to load events"));++state->status.revision;}
         unlock();return;
     }
     if(future){size_t total=cal_search(&state->book,first,tz,NULL,-1,future,state->book.count,0);
@@ -168,7 +180,7 @@ static void work(epd_service_t *owner)
                (unsigned)ok,(unsigned)state->book.count,(unsigned)(state->draft.duration_minutes!=0));
     state->has_draft=state->draft.duration_minutes!=0;cal_free(data);lock();state->status.has_draft=state->has_draft;state->status.ready=ok;state->status.busy=false;state->load_finished=true;
     state->status.preferences=state->book;state->status.preferences.events=NULL;state->status.preferences.count=0;
-    if(!ok)strcpy(state->status.error,"日历数据读取失败");++state->status.revision;unlock();
+    if(!ok)snprintf(state->status.error,sizeof(state->status.error),"%s",cal_tr("日历数据读取失败","Failed to load calendar data"));++state->status.revision;unlock();
     epd_service_ui_request(owner,0);
     for(;;) {
         lock();stage_closed_draft();
@@ -210,10 +222,10 @@ static void work(epd_service_t *owner)
             if(ok&&writes){cal_book_t old=state->book;state->book=candidate;candidate=old;++state->book_revision;
                 state->status.preferences=state->book;state->status.preferences.events=NULL;state->status.preferences.count=0;}
             state->status.busy=false;state->status.error[0]=0;state->status.result[0]=0;
-            if(!ok){if(state->command==CAL_PREVIEW)strcpy(state->status.error,"无法导入：文件损坏、超限或包含不支持的日历规则");
-                else if(state->command==CAL_EXPORT&&!cal_ics_supported(&state->book))strcpy(state->status.error,"此日历包含农历或特殊重复规则，请选择完整备份");
-                else strcpy(state->status.error,"操作失败，原日历数据已保留");}
-            else if(state->command==CAL_EXPORT)snprintf(state->status.result,sizeof(state->status.result),"已导出：%.130s",state->path);
+            if(!ok){if(state->command==CAL_PREVIEW)snprintf(state->status.error,sizeof(state->status.error),"%s",cal_tr("无法导入：文件损坏、超限或包含不支持的日历规则","Import failed: corrupted, too large, or unsupported rule"));
+                else if(state->command==CAL_EXPORT&&!cal_ics_supported(&state->book))snprintf(state->status.error,sizeof(state->status.error),"%s",cal_tr("此日历包含农历或特殊重复规则，请选择完整备份","Lunar or custom rules require Full Backup"));
+                else snprintf(state->status.error,sizeof(state->status.error),"%s",cal_tr("操作失败，原日历数据已保留","Operation failed; original data kept"));}
+            else if(state->command==CAL_EXPORT){if(cal_is_en())snprintf(state->status.result,sizeof(state->status.result),"Exported: %.130s",state->path);else snprintf(state->status.result,sizeof(state->status.result),"已导出：%.130s",state->path);}
             if(state->command==CAL_PREVIEW){state->status.preview=ok;state->status.import_new=state->status.import_existing=0;
                 for(size_t i=0;ok&&i<state->imported.count;++i){bool exists=false;for(size_t j=0;j<state->book.count;++j)if(!strcmp(state->imported.events[i]->uid,state->book.events[j]->uid)){exists=true;break;}
                     if(exists)++state->status.import_existing;else ++state->status.import_new;}}
@@ -303,7 +315,7 @@ void cal_runtime_ui_request(void)
 }
 bool cal_runtime_draft_saved(void)
 {if(!state)return false;lock();bool saved=!state->closed_pending&&!state->saving_closed;unlock();return saved;}
-void cal_runtime_status(cal_status_t *out){if(!out)return;if(!state){memset(out,0,sizeof(*out));strcpy(out->error,"日历服务未启动");return;}lock();*out=state->status;unlock();}
+void cal_runtime_status(cal_status_t *out){if(!out)return;if(!state){memset(out,0,sizeof(*out));snprintf(out->error,sizeof(out->error),"%s",cal_tr("日历服务未启动","Calendar service not started"));return;}lock();*out=state->status;unlock();}
 bool cal_runtime_event(uint32_t id,cal_event_t *out){if(!state)return false;lock();cal_event_t *e=state->status.ready?cal_find(&state->book,id):NULL;bool ok=e&&cal_event_copy(out,e);unlock();return ok;}
 static void wake_query(void)
 {

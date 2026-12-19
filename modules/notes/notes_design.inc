@@ -51,6 +51,7 @@ static lv_obj_t *pill(lv_obj_t *p,const char *s,int x,int y,int w,bool chosen,ac
     lv_obj_t *b=button(p,s,x,y,w,epd_ui_touch(56),a,v);lv_obj_set_style_radius(b,epd_ui_px(28),0);lv_obj_set_style_bg_opa(b,255,0);lv_obj_set_style_bg_color(b,lv_color_hex(chosen?0x222222:0xffffff),0);lv_obj_set_style_border_color(b,lv_color_hex(0x555555),0);lv_obj_set_style_border_width(b,chosen?0:1,0);lv_obj_set_style_text_color(lv_obj_get_child(b,0),lv_color_hex(chosen?0xffffff:0x333333),0);return b;
 }
 static void design_background(unsigned color){box(page->body,0,epd_ui_px(64),page->width,page->height-epd_ui_px(64),0,color,0);}
+static const char *row_title(const char *t){return (t&&*t)?t:tr("未命名笔记","Untitled Note");}
 static void design_date(uint32_t stamp,char *out,size_t capacity){struct tm t;if(system_time_local_from_utc(stamp,&t))snprintf(out,capacity,tr("%d月%d日 %02d:%02d","%02d/%02d %02d:%02d"),t.tm_mon+1,t.tm_mday,t.tm_hour,t.tm_min);else snprintf(out,capacity,"--/-- --:--");}
 static void design_topbar(bool edit){
     icon_button(page->body,"back",10,70,A_BACK,0);
@@ -116,12 +117,13 @@ static void design_list(void){
     int ys[2]={0,0},cw=page->grid?(page->width-72)/2:page->width-48;
     for(size_t i=0;i<count;i++){
         int col=page->grid?(ys[0]<=ys[1]?0:1):0;lv_point_t title_size,summary_size;
-        lv_text_get_size(&title_size,rows[i].title,epd_app_font_style(EPD_FONT_BODY,1),0,8,cw-44,LV_TEXT_FLAG_NONE);
+        const char *rt=row_title(rows[i].title);
+        lv_text_get_size(&title_size,rt,epd_app_font_style(EPD_FONT_BODY,1),0,8,cw-44,LV_TEXT_FLAG_NONE);
         lv_text_get_size(&summary_size,rows[i].summary,small_font(),0,8,cw-44,LV_TEXT_FLAG_NONE);
         int th=LV_MIN(title_size.y,body_font()->line_height*2+8),sh=LV_MIN(summary_size.y,small_font()->line_height*(page->grid?5:2)+32);
         int h=LV_MAX(page->grid?244:170,20+th+13+sh+64);h=LV_MIN(h,360);
         lv_obj_t *card=box(list,col*(cw+24),ys[col],cw,h,22,0xffffff,3);clickable(card,page->selecting?A_SELECT:A_OPEN,rows[i].id);
-        lv_obj_t *t=txt(card,rows[i].title,22,20,cw-44,epd_app_font_style(EPD_FONT_BODY,1),0x111111);lv_obj_set_height(t,th);lv_label_set_long_mode(t,LV_LABEL_LONG_DOT);
+        lv_obj_t *t=txt(card,rt,22,20,cw-44,epd_app_font_style(EPD_FONT_BODY,1),0x111111);lv_obj_set_height(t,th);lv_label_set_long_mode(t,LV_LABEL_LONG_DOT);
         lv_obj_t *summary=txt(card,rows[i].summary,22,33+th,cw-44,small_font(),0x444444);lv_obj_set_height(summary,h-th-97);lv_label_set_long_mode(summary,LV_LABEL_LONG_DOT);
         char date[80];design_date(rows[i].updated,date,sizeof(date));txt(card,date,22,h-43,cw-44,caption_font(),0x666666);
         if(page->selecting){lv_obj_t *mark=box(card,cw-36,8,28,28,6,selected(rows[i].id)?0x222222:0xffffff,1);if(selected(rows[i].id))txt(mark,"✓",3,0,24,caption_font(),0xffffff);}
@@ -167,7 +169,7 @@ static void design_list(void){
         snprintf(ws.badge,sizeof(ws.badge),"%u",(unsigned)wtot);
         ws.item_count=(uint8_t)wn;
         for(size_t k=0;k<wn;++k){
-            snprintf(ws.items[k],sizeof(ws.items[0]),"%s",wrows[k].title[0]?wrows[k].title:tr("未命名笔记","Untitled"));
+            snprintf(ws.items[k],sizeof(ws.items[0]),"%s",row_title(wrows[k].title));
             struct tm tm;
             if(system_time_local_from_utc(wrows[k].updated,&tm))
                 snprintf(ws.item_tags[k],sizeof(ws.item_tags[0]),"%02d/%02d",tm.tm_mon+1,tm.tm_mday);
@@ -231,7 +233,7 @@ static void design_note(bool editing){
     int title_height=LV_MIN(lv_obj_get_height(t),heading_font()->line_height*2+lv_obj_get_style_text_line_space(t,0));
     lv_obj_set_height(t,title_height);lv_label_set_long_mode(t,LV_LABEL_LONG_DOT);int meta_y=164+title_height+12;
     size_t words=note_word_count(&page->note);
-    design_date(page->note.updated,date,sizeof(date));snprintf(meta,sizeof(meta),tr("%s  |  %u 字%s%s","%s  |  %u characters%s%s"),date,(unsigned)words,page->note.notebook[0]?"  |  ":"",page->note.notebook);
+    design_date(page->note.updated,date,sizeof(date));snprintf(meta,sizeof(meta),words==1?tr("%s  |  %u 字%s%s","%s  |  %u character%s%s"):tr("%s  |  %u 字%s%s","%s  |  %u characters%s%s"),date,(unsigned)words,page->note.notebook[0]?"  |  ":"",page->note.notebook);
     txt(page->body,meta,32,meta_y,page->width-64,small_font(),0x666666);page->composer_top=meta_y+74;
     int reserve=(page->status.recording||page->status.transcribing||page->status.playing)&&editing?230:150;
     int height=LV_MAX(150,page->height-page->composer_top-reserve);
@@ -287,7 +289,7 @@ static void design_preview(void){
     pill(p,tr("保留原文","Keep original"),24,h-94,(w-64)/2,false,A_DISCARD_AI,0);lv_obj_t *apply=pill(p,tr("采用结果","Apply result"),40+(w-64)/2,h-94,(w-64)/2,true,A_ADOPT,0);if(!page->preview.count||page->adopt_pending)lv_obj_add_state(apply,LV_STATE_DISABLED);
 }
 static void design_insert(void){lv_obj_t *p=design_overlay(14,page->height-360,page->width-28,332);txt(p,tr("插入内容","Insert"),28,24,page->width-120,epd_app_font_role(EPD_FONT_TITLE),0x222222);menu_row(p,tr("图片","Image"),NULL,"clip",90,page->width-28,A_ATTACH,0,false);menu_row(p,tr("正文段落","Paragraph"),NULL,"text",166,page->width-28,A_INSERT,NOTE_TEXT,false);menu_row(p,tr("分隔线","Divider"),NULL,NULL,242,page->width-28,A_INSERT,NOTE_RULE,false);}
-static void design_export(void){lv_obj_t *p=design_overlay(14,page->height-370,page->width-28,342);txt(p,tr("导出笔记","Export note"),28,24,page->width-120,epd_app_font_role(EPD_FONT_TITLE),0x222222);const char *names[]={"TXT","Markdown + 附件 ZIP",tr("完整笔记 ZIP","Complete note ZIP")};for(unsigned i=0;i<3;i++)menu_row(p,names[i],NULL,NULL,90+i*76,page->width-28,A_EXPORT,i,false);}
+static void design_export(void){lv_obj_t *p=design_overlay(14,page->height-370,page->width-28,342);txt(p,tr("导出笔记","Export note"),28,24,page->width-120,epd_app_font_role(EPD_FONT_TITLE),0x222222);const char *names[]={"TXT",tr("Markdown + 附件 ZIP","Markdown + attachments ZIP"),tr("完整笔记 ZIP","Complete note ZIP")};for(unsigned i=0;i<3;i++)menu_row(p,names[i],NULL,NULL,90+i*76,page->width-28,A_EXPORT,i,false);}
 static void design_note_menu(void){
     int w=page->width-170,h=600;lv_obj_t *p=design_overlay(page->width-w-18,80,w,h);lv_obj_t *list=design_scroll(p,0,10,w,h-20);
     const char *names[]={tr("标题和笔记本","Title & notebook"),page->note.pinned?tr("取消置顶","Unpin"):tr("置顶","Pin"),tr("添加内容","Insert content"),tr("导出","Export"),page->hide_completed?tr("显示已完成","Show completed"):tr("隐藏已完成","Hide completed"),tr("恢复 AI 修改前版本","Restore before AI"),page->note.deleted?tr("恢复笔记","Restore note"):tr("移到回收站","Move to trash")};
@@ -302,10 +304,10 @@ static void design_tasks(void){
         notes_task_t items[12];size_t total=notes_tasks_query(items,page->offset,12,completed,page->search),count=total>page->offset?total-page->offset:0;if(count>12)count=12;
         for(size_t i=0;i<count;){size_t end=i+1;while(end<count&&items[end].note==items[i].note)++end;bool group=end-i>1;int h=group?80:0;
             lv_obj_t *card=box(list,0,y,page->width-48,100,24,0xffffff,0);
-            if(group){lv_obj_t *title=txt(card,items[i].title,24,22,page->width-130,epd_app_font_style(EPD_FONT_BODY,1),0x222222);clickable(title,A_TASK_OPEN,(uint32_t)(page->offset+i)|(completed?0x80000000u:0));}
+            if(group){lv_obj_t *title=txt(card,row_title(items[i].title),24,22,page->width-130,epd_app_font_style(EPD_FONT_BODY,1),0x222222);clickable(title,A_TASK_OPEN,(uint32_t)(page->offset+i)|(completed?0x80000000u:0));}
             for(size_t j=i;j<end;j++){uint32_t index=(uint32_t)(page->offset+j)|(completed?0x80000000u:0);lv_obj_t *check=box(card,24,h+22,30,30,6,completed?0x444444:0xffffff,1);clickable(check,A_TASK_CHECK,index);if(completed)txt(check,"✓",3,0,28,caption_font(),0xffffff);
                 lv_obj_t *t=txt(card,items[j].text,72,h+18,page->width-150,body_font(),completed?0x666666:0x222222);clickable(t,A_TASK_OPEN,index);lv_obj_update_layout(t);h+=LV_MAX(62,lv_obj_get_height(t)+30);}
-            if(!group){txt(card,items[i].title,72,h,page->width-150,caption_font(),0x666666);h+=38;}lv_obj_set_height(card,h+20);y+=h+40;i=end;
+            if(!group){txt(card,row_title(items[i].title),72,h,page->width-150,caption_font(),0x666666);h+=38;}lv_obj_set_height(card,h+20);y+=h+40;i=end;
         }
     }
     if(page->offset)pill(list,tr("上一组","Previous"),0,y,180,false,A_PREV,0);if(page->offset+12<page->total)pill(list,tr("下一组","Next"),page->width-240,y,180,false,A_NEXT,0);
@@ -332,7 +334,7 @@ static void design_meta(void){
     lv_obj_t *card=box(page->body,24,250,page->width-48,168,24,0xffffff,0);design_soft_shadow(card);
     txt(card,tr("标题","Title"),24,20,page->width-96,small_font(),0x666666);
     page->input=textarea(page->note.title,48,312,page->width-96,80,true);
-    lv_textarea_set_placeholder_text(page->input,tr("未命名笔记","Untitled note"));lv_obj_set_style_border_width(page->input,0,0);
+    lv_textarea_set_placeholder_text(page->input,tr("未命名笔记","Untitled Note"));lv_obj_set_style_border_width(page->input,0,0);
     lv_obj_set_style_text_font(page->input,epd_app_font_role(EPD_FONT_TITLE),0);
     txt(page->body,tr("所在笔记本","Notebook"),32,460,page->width-64,small_font(),0x666666);
     lv_obj_t *book=box(page->body,24,510,page->width-48,100,24,0xffffff,0);design_soft_shadow(book);clickable(book,A_PICK_BOOK,0);
@@ -346,7 +348,7 @@ static void design_book_picker(void){
     for(size_t i=0;i<count+1;++i){const char *name=i?names[i-1]:"";bool chosen=!page->batch_move&&!strcmp(name,page->note.notebook);
         lv_obj_t *row=box(list,0,(int)i*112,page->width-48,96,24,0xffffff,chosen?2:0);design_soft_shadow(row);clickable(row,A_CHOOSE_BOOK,i?(uint32_t)(page->offset+i):0);
         icon(row,"folder",24,26,0x333333);txt(row,*name?name:tr("未分类","Unfiled"),88,18,page->width-210,body_font(),0x222222);
-        char detail[48];size_t n=notes_rows(NULL,0,0,"",*name?name:"\1",0,0);snprintf(detail,sizeof(detail),tr("%u 篇笔记","%u notes"),(unsigned)n);txt(row,detail,88,57,page->width-210,caption_font(),0x5a5a5a);
+        char detail[48];size_t n=notes_rows(NULL,0,0,"",*name?name:"\1",0,0);snprintf(detail,sizeof(detail),n==1?tr("%u 篇笔记","%u note"):tr("%u 篇笔记","%u notes"),(unsigned)n);txt(row,detail,88,57,page->width-210,caption_font(),0x5a5a5a);
         if(chosen)icon(row,"check",page->width-124,28,0x222222);
     }
     int y=(int)(count+1)*112;if(page->offset)pill(list,tr("上一组","Previous"),8,y,180,false,A_PREV,0);
@@ -373,7 +375,7 @@ static void design_search_page(const char *draft){
     notes_row_t rows[8];size_t total=notes_rows(rows,page->offset,8,page->search,"",0,page->sort),count=total>page->offset?total-page->offset:0;if(count>8)count=8;page->total=total;
     if(!total&&!page->search_waiting){icon(list,"search",(page->width-88)/2,64,0x666666);txt(list,tr("没有找到相关笔记","No matching notes"),28,140,page->width-104,body_font(),0x444444);txt(list,tr("试试其他关键词","Try another keyword"),28,188,page->width-104,small_font(),0x666666);return;}
     for(size_t i=0;i<count;++i){lv_obj_t *card=box(list,0,(int)i*190,page->width-48,174,24,0xffffff,3);clickable(card,A_OPEN,rows[i].id);
-        lv_obj_t *title=txt(card,rows[i].title,22,20,page->width-110,body_font(),0x111111);lv_obj_set_height(title,38);lv_label_set_long_mode(title,LV_LABEL_LONG_DOT);
+        lv_obj_t *title=txt(card,row_title(rows[i].title),22,20,page->width-110,body_font(),0x111111);lv_obj_set_height(title,38);lv_label_set_long_mode(title,LV_LABEL_LONG_DOT);
         lv_obj_t *summary=txt(card,rows[i].summary,22,66,page->width-110,small_font(),0x555555);lv_obj_set_height(summary,34);lv_label_set_long_mode(summary,LV_LABEL_LONG_DOT);
         char date[64];design_date(rows[i].updated,date,sizeof(date));txt(card,date,22,124,page->width-110,caption_font(),0x5a5a5a);
     }

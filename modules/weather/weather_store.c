@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stddef.h>
 #include <ctype.h>
+#include <errno.h>
 
 #define CONFIG_MAGIC 0x57584332u
 #define CACHE_MAGIC 0x57584932u
@@ -42,6 +43,22 @@ typedef struct
 static weather_config_t saved_config;
 static bool saved_valid;
 static weather_cache_t saved_cache;
+
+static void wipe_secret(void *ptr, size_t len)
+{
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len--) *p++ = 0u;
+}
+
+static void wipe_json_strings(cJSON *node)
+{
+    for (; node; node = node->next)
+    {
+        if (cJSON_IsString(node) && node->valuestring)
+            wipe_secret(node->valuestring, strlen(node->valuestring));
+        if (node->child) wipe_json_strings(node->child);
+    }
+}
 
 bool weather_store_retry_save(const weather_config_t *config, const weather_retry_t *states, rt_tick_t last_period)
 {
@@ -106,10 +123,16 @@ bool weather_store_load(weather_config_t *config, weather_info_t *info)
             candidate.longitude = v1.longitude;
             candidate.manual_city = candidate.city_id[0] ? 1u : 0u;
             saved_valid = true;
+            wipe_secret(&v1, sizeof(v1));
         }
     }
-    if (!saved_valid) return false;
+    if (!saved_valid)
+    {
+        wipe_secret(&candidate, sizeof(candidate));
+        return false;
+    }
     *config = saved_config = candidate;
+    wipe_secret(&candidate, sizeof(candidate));
     /* Cache is dispensable. Never combine a city's old snapshot with new config. */
     if (storage_record_load(cache_path, CACHE_MAGIC, CACHE_VERSION, &saved_cache, sizeof(saved_cache)))
     {
@@ -139,6 +162,7 @@ bool weather_config_valid(const weather_config_t *config)
 {
     static const char suffix1[] = ".qweatherapi.com";
     static const char suffix2[] = ".qweather.com";
+    if (!config) return false;
     size_t host_len = strlen(config->api_host), key_len = strlen(config->api_key);
     bool host_ok = (host_len > sizeof(suffix1) - 1 &&
                     !strcmp(config->api_host + host_len - (sizeof(suffix1) - 1), suffix1)) ||
@@ -146,22 +170,171 @@ bool weather_config_valid(const weather_config_t *config)
                     !strcmp(config->api_host + host_len - (sizeof(suffix2) - 1), suffix2));
     if (!host_ok || host_len >= sizeof(config->api_host) ||
         key_len == 0 || key_len >= sizeof(config->api_key)) return false;
+    unsigned char prev = '.';
     for (size_t i = 0; i < host_len; ++i)
-        if (!isalnum((unsigned char)config->api_host[i]) && config->api_host[i] != '-' &&
-            config->api_host[i] != '.') return false;
+    {
+        unsigned char c = (unsigned char)config->api_host[i];
+        bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!alnum && c != '-' && c != '.') return false;
+        if ((c == '.' && (prev == '.' || prev == '-')) || (c == '-' && prev == '.'))
+            return false;
+        prev = c;
+    }
+    if (prev == '.' || prev == '-') return false;
     for (size_t i = 0; i < key_len; ++i)
-        if (!isalnum((unsigned char)config->api_key[i]) && config->api_key[i] != '-' &&
-            config->api_key[i] != '_') return false;
+    {
+        unsigned char c = (unsigned char)config->api_key[i];
+        bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!alnum && c != '-' && c != '_') return false;
+    }
     return true;
+}
+
+static bool starts_with_https(const char *s, size_t n)
+{
+    static const char prefix[] = "https://";
+    if (n < 8u) return false;
+    for (size_t i = 0; i < 8u; ++i)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        if (c != (unsigned char)prefix[i]) return false;
+    }
+    return true;
+}
+
+static bool normalize_host(const char *raw, char *out, size_t cap)
+{
+    if (!raw || !out || cap == 0) return false;
+    const char *text = raw;
+    while (*text == ' ' || (unsigned)((unsigned char)*text - '\t') < 5u) ++text;
+    size_t len = strlen(text);
+    while (len > 0 && (text[len - 1] == ' ' || (unsigned)((unsigned char)text[len - 1] - '\t') < 5u)) --len;
+    if (starts_with_https(text, len)) { text += 8; len -= 8; }
+    while (len > 0 && text[len - 1] == '/') --len;
+    if (len == 0 || len >= cap) return false;
+    for (size_t i = 0; i < len; ++i)
+    {
+        unsigned char c = (unsigned char)text[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        out[i] = (char)c;
+    }
+    out[len] = '\0';
+    return true;
+}
+
+weather_shared_status_t weather_store_shared_load(char *host, size_t host_cap,
+                                                  char *key, size_t key_cap)
+{
+    char json[1025];
+    weather_config_t parsed;
+    int fd = -1, count;
+    struct stat st;
+    cJSON *root = RT_NULL, *ver, *host_item, *key_item;
+    weather_shared_status_t status = WEATHER_SHARED_INVALID;
+
+    if (host && host_cap) host[0] = '\0';
+    if (key && key_cap) key[0] = '\0';
+    memset(&parsed, 0, sizeof(parsed));
+    memset(json, 0, sizeof(json));
+
+    storage_lock();
+    if (!storage_path_available(WEATHER_SHARED_CONFIG_PATH)) goto finish;
+    (void)storage_file_recover(WEATHER_SHARED_CONFIG_PATH);
+    errno = 0;
+    fd = open(WEATHER_SHARED_CONFIG_PATH, O_RDONLY, 0);
+    if (fd < 0)
+    {
+        int err = errno;
+        status = (err == ENOENT || err == -ENOENT) ? WEATHER_SHARED_NOT_FOUND : WEATHER_SHARED_INVALID;
+        goto finish;
+    }
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 1024) goto finish;
+    count = read(fd, json, st.st_size);
+    if (count != st.st_size) goto finish;
+    json[count] = '\0';
+
+    const char *start = json;
+    if (count >= 3 && (unsigned char)json[0] == 0xef &&
+        (unsigned char)json[1] == 0xbb && (unsigned char)json[2] == 0xbf) start += 3;
+    root = cJSON_ParseWithOpts(start, RT_NULL, 1);
+    if (!cJSON_IsObject(root)) goto finish;
+    ver = cJSON_GetObjectItemCaseSensitive(root, "version");
+    if (ver && (!cJSON_IsNumber(ver) || ver->valuedouble != 1.0)) goto finish;
+    host_item = cJSON_GetObjectItemCaseSensitive(root, "api_host");
+    key_item = cJSON_GetObjectItemCaseSensitive(root, "api_key");
+    if (!cJSON_IsString(host_item) || !cJSON_IsString(key_item)) goto finish;
+
+    if (host_item->valuestring[0] == '\0' && key_item->valuestring[0] == '\0')
+    {
+        status = WEATHER_SHARED_CLEARED;
+        goto finish;
+    }
+
+    if (!normalize_host(host_item->valuestring, parsed.api_host, sizeof(parsed.api_host)) ||
+        strlen(key_item->valuestring) >= sizeof(parsed.api_key)) goto finish;
+    rt_snprintf(parsed.api_key, sizeof(parsed.api_key), "%s", key_item->valuestring);
+    if (!weather_config_valid(&parsed)) goto finish;
+    if ((host && strlen(parsed.api_host) >= host_cap) ||
+        (key && strlen(parsed.api_key) >= key_cap)) goto finish;
+    if (host && host_cap) rt_snprintf(host, host_cap, "%s", parsed.api_host);
+    if (key && key_cap) rt_snprintf(key, key_cap, "%s", parsed.api_key);
+    status = WEATHER_SHARED_OK;
+
+finish:
+    if (root)
+    {
+        wipe_json_strings(root);
+        cJSON_Delete(root);
+    }
+    if (fd >= 0) close(fd);
+    wipe_secret(json, sizeof(json));
+    wipe_secret(&parsed, sizeof(parsed));
+    storage_unlock();
+    return status;
+}
+
+bool weather_store_shared_save(const char *host, const char *key)
+{
+    weather_config_t parsed;
+    char buf[384];
+    bool ok = false;
+
+    memset(&parsed, 0, sizeof(parsed));
+    memset(buf, 0, sizeof(buf));
+    if (!host) host = "";
+    if (!key) key = "";
+
+    if (host[0] != '\0' || key[0] != '\0')
+    {
+        if (!normalize_host(host, parsed.api_host, sizeof(parsed.api_host)) ||
+            strlen(key) >= sizeof(parsed.api_key)) goto finish;
+        rt_snprintf(parsed.api_key, sizeof(parsed.api_key), "%s", key);
+        if (!weather_config_valid(&parsed)) goto finish;
+    }
+
+    int n = rt_snprintf(buf, sizeof(buf),
+                        "{\"version\":1,\"api_host\":\"%s\",\"api_key\":\"%s\"}\n",
+                        parsed.api_host, parsed.api_key);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) goto finish;
+    ok = storage_file_replace(WEATHER_SHARED_CONFIG_PATH, buf, (size_t)n);
+
+finish:
+    wipe_secret(buf, sizeof(buf));
+    wipe_secret(&parsed, sizeof(parsed));
+    return ok;
 }
 
 bool weather_store_import(weather_config_t *config, weather_result_code_t *error)
 {
     char path[128], json[1025];
+    weather_config_t parsed;
     int fd = -1, count;
     struct stat st;
-    cJSON *root = RT_NULL, *host, *key;
+    cJSON *root = RT_NULL, *ver, *host, *key;
     bool ok = false;
+    memset(&parsed, 0, sizeof(parsed));
+    memset(json, 0, sizeof(json));
     *error = WEATHER_RESULT_SD_REQUIRED;
     storage_lock();
     if (!storage_available(STORAGE_SD)) goto finish;
@@ -178,24 +351,35 @@ bool weather_store_import(weather_config_t *config, weather_result_code_t *error
     if (count >= 3 && (unsigned char)json[0] == 0xef &&
         (unsigned char)json[1] == 0xbb && (unsigned char)json[2] == 0xbf) start += 3;
     root = cJSON_ParseWithOpts(start, RT_NULL, 1);
-    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != 2) goto finish;
+    if (!cJSON_IsObject(root)) goto finish;
+    ver = cJSON_GetObjectItemCaseSensitive(root, "version");
+    if (ver)
+    {
+        if (cJSON_GetArraySize(root) != 3 || !cJSON_IsNumber(ver) || ver->valuedouble != 1.0) goto finish;
+    }
+    else if (cJSON_GetArraySize(root) != 2) goto finish;
     host = cJSON_GetObjectItemCaseSensitive(root, "api_host");
     key = cJSON_GetObjectItemCaseSensitive(root, "api_key");
     if (!cJSON_IsString(host) || !cJSON_IsString(key) ||
-        strlen(host->valuestring) >= sizeof(config->api_host) ||
-        strlen(key->valuestring) >= sizeof(config->api_key)) goto finish;
-    const char *host_text = host->valuestring;
-    if (!strncmp(host_text, "https://", 8)) host_text += 8;
-    rt_snprintf(config->api_host, sizeof(config->api_host), "%s", host_text);
-    size_t n = strlen(config->api_host);
-    if (n && config->api_host[n - 1] == '/') config->api_host[n - 1] = '\0';
-    rt_snprintf(config->api_key, sizeof(config->api_key), "%s", key->valuestring);
-    ok = weather_config_valid(config);
-    if (ok) *error = WEATHER_RESULT_IMPORT_OK;
+        !normalize_host(host->valuestring, parsed.api_host, sizeof(parsed.api_host)) ||
+        strlen(key->valuestring) >= sizeof(parsed.api_key)) goto finish;
+    rt_snprintf(parsed.api_key, sizeof(parsed.api_key), "%s", key->valuestring);
+    ok = weather_config_valid(&parsed);
+    if (ok)
+    {
+        rt_snprintf(config->api_host, sizeof(config->api_host), "%s", parsed.api_host);
+        rt_snprintf(config->api_key, sizeof(config->api_key), "%s", parsed.api_key);
+        *error = WEATHER_RESULT_IMPORT_OK;
+    }
 finish:
-    if (root) cJSON_Delete(root);
+    if (root)
+    {
+        wipe_json_strings(root);
+        cJSON_Delete(root);
+    }
     if (fd >= 0) close(fd);
-    memset(json, 0, sizeof(json));
+    wipe_secret(json, sizeof(json));
+    wipe_secret(&parsed, sizeof(parsed));
     storage_unlock();
     return ok;
 }

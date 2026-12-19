@@ -31,6 +31,16 @@ typedef struct
     store_app_t app_snapshot;
 } store_task_t;
 
+typedef enum
+{
+    STORE_TOAST_NONE = 0,
+    STORE_TOAST_RAW,
+    STORE_TOAST_CACHE_CLEARED,
+    STORE_TOAST_INSTALLED,
+    STORE_TOAST_UPDATED,
+    STORE_TOAST_UNINSTALLED,
+} store_toast_kind_t;
+
 typedef struct
 {
     store_activity_t activity;
@@ -48,6 +58,8 @@ typedef struct
     uint32_t status_rev;
     uint32_t icon_rev;
     uint32_t toast_rev;
+    store_toast_kind_t toast_kind;
+    char toast_app[EPD_PKG_NAME_MAX];
     char toast_text[128];
 } store_status_t;
 
@@ -66,6 +78,7 @@ void store_service_request_refresh(bool force_ignore_etag);
 void store_service_request_clear_cache(void);
 bool store_service_enqueue_install(const store_app_t *app, storage_volume_t target_volume);
 unsigned store_service_enqueue_update_all(void);
+bool store_service_is_system_app(const char *app_id);
 bool store_service_enqueue_uninstall(const char *app_id, const char *app_name, storage_volume_t volume);
 bool store_service_cancel_task(const char *app_id);
 

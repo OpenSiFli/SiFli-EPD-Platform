@@ -9,6 +9,7 @@
 #include "epd_memory.h"
 #include "network.h"
 #include "app_service.h"
+#include "storage_file.h"
 #include "system_time.h"
 #include "platform/epd_i18n.h"
 #include "services/cloud/epd_cloud.h"
@@ -49,16 +50,58 @@ static weather_failure_t request_failure;
 static weather_retry_t retries[WEATHER_RETRY_COUNT];
 static weather_config_t retry_owner;
 static char user_api_host[128], user_api_key[128];
+static bool legacy_creds_in_config_bin;
 static rt_tick_t last_period;
 static bool retry_initialized, retry_dirty;
-static bool refresh_complete;
+static bool refresh_complete, refresh_config_missing;
 static weather_search_state_t search_state;
 static char search_pending_query[WEATHER_SEARCH_QUERY_MAX];
 static uint32_t search_pending_seq, search_handled_seq;
 static bool search_job_queued;
 static epd_service_t *search_job_service;
+static bool reload_pending, reload_job_queued;
+static epd_service_t *reload_job_service;
+static bool locale_initialized, locale_is_en, locale_dirty, city_locale_stale;
+static bool locale_refresh_pending, locale_refresh_job_queued;
+static epd_service_t *locale_refresh_job_service;
+static uint32_t last_shared_rev;
+static bool shared_rev_initialized;
 static weather_city_candidate_t pending_selected_city;
 static weather_city_candidate_t search_scratch[WEATHER_SEARCH_MAX];
+
+static void weather_sync_locale_locked(void)
+{
+    bool current_en = !strcmp(epd_locale_get(), "en_us");
+    if (locale_initialized && locale_is_en != current_en)
+    {
+        city_locale_stale = true;
+        locale_dirty = true;
+    }
+    locale_is_en = current_en;
+    locale_initialized = true;
+}
+
+static const char *weather_api_lang(void)
+{
+    bool en;
+    if (lock)
+    {
+        rt_mutex_take(lock, RT_WAITING_FOREVER);
+        en = locale_initialized ? locale_is_en : (!strcmp(epd_locale_get(), "en_us"));
+        rt_mutex_release(lock);
+    }
+    else
+    {
+        en = !strcmp(epd_locale_get(), "en_us");
+    }
+    return en ? "en" : "zh";
+}
+
+static void wipe_secret(void *data, size_t size)
+{
+    volatile unsigned char *p = data;
+    while (size--) *p++ = 0;
+}
 
 static void overlay_eval_creds(weather_config_t *cfg, char *fallback_city, size_t fallback_cap)
 {
@@ -73,18 +116,30 @@ static void overlay_eval_creds(weather_config_t *cfg, char *fallback_city, size_
     if (n && cfg->api_host[n - 1] == '/') cfg->api_host[n - 1] = '\0';
     rt_snprintf(cfg->api_key, sizeof(cfg->api_key), "%s", key);
     if (fallback_city && fallback_cap) rt_snprintf(fallback_city, fallback_cap, "%s", fb);
-    memset(key, 0, sizeof(key));
+    wipe_secret(key, sizeof(key));
 }
 
 static bool store_save_safe(const weather_config_t *cfg, const weather_info_t *snap)
 {
-    if (!epd_eval_is_weather_managed())
-        return weather_store_save(cfg, snap);
-    /* Preserve user's original local QWeather credentials on flash while in eval mode. */
-    weather_config_t to_save = *cfg;
-    rt_snprintf(to_save.api_host, sizeof(to_save.api_host), "%s", user_api_host);
-    rt_snprintf(to_save.api_key, sizeof(to_save.api_key), "%s", user_api_key);
-    return weather_store_save(&to_save, snap);
+    /* Never touch /flash/config/weather-service.json on city/cache saves; keep
+     * config.bin credentials empty once migrated (or retain legacy creds only
+     * if unmigrated during eval mode or a failed migration write). */
+    weather_config_t to_save;
+    memset(&to_save, 0, sizeof(to_save));
+    rt_snprintf(to_save.city_id, sizeof(to_save.city_id), "%s", cfg->city_id);
+    rt_snprintf(to_save.city, sizeof(to_save.city), "%s", cfg->city);
+    rt_snprintf(to_save.region, sizeof(to_save.region), "%s", cfg->region);
+    to_save.latitude = cfg->latitude;
+    to_save.longitude = cfg->longitude;
+    to_save.manual_city = cfg->manual_city;
+    if (legacy_creds_in_config_bin)
+    {
+        rt_snprintf(to_save.api_host, sizeof(to_save.api_host), "%s", user_api_host);
+        rt_snprintf(to_save.api_key, sizeof(to_save.api_key), "%s", user_api_key);
+    }
+    bool ok = weather_store_save(&to_save, snap);
+    wipe_secret(to_save.api_key, sizeof(to_save.api_key));
+    return ok;
 }
 
 static bool save_retries(void)
@@ -338,11 +393,13 @@ static bool lookup_city_query(weather_config_t *cfg, const char *location, const
         return false;
     }
     char path[512], returned_id[WEATHER_CITY_ID_MAX];
+    const char *lang = weather_api_lang();
     if (adm && adm[0] && url_encode(adm_enc, sizeof(adm_enc), adm))
-        rt_snprintf(path, sizeof(path), "/geo/v2/city/lookup?location=%s&adm=%s&number=1&lang=zh",
-                    loc_enc, adm_enc);
+        rt_snprintf(path, sizeof(path), "/geo/v2/city/lookup?location=%s&adm=%s&number=1&lang=%s",
+                    loc_enc, adm_enc, lang);
     else
-        rt_snprintf(path, sizeof(path), "/geo/v2/city/lookup?location=%s&number=1&lang=zh", loc_enc);
+        rt_snprintf(path, sizeof(path), "/geo/v2/city/lookup?location=%s&number=1&lang=%s",
+                    loc_enc, lang);
     cJSON *root = get_json(cfg, path);
     cJSON *cities = cJSON_GetObjectItemCaseSensitive(root, "location");
     cJSON *city = cJSON_GetArrayItem(cities, 0);
@@ -446,8 +503,8 @@ static void search_cities_worker(void)
             }
             else
             {
-                rt_snprintf(path, sizeof(path), "/geo/v2/city/lookup?location=%s&number=%u&lang=zh",
-                            loc_enc, (unsigned)WEATHER_SEARCH_MAX);
+                rt_snprintf(path, sizeof(path), "/geo/v2/city/lookup?location=%s&number=%u&lang=%s",
+                            loc_enc, (unsigned)WEATHER_SEARCH_MAX, weather_api_lang());
                 cJSON *root = get_json(&cfg, path);
                 if (!root)
                 {
@@ -587,11 +644,150 @@ static bool restore_city(weather_config_t *cfg, const char *id)
     return true;
 }
 
+static void reload_shared_config_worker(void)
+{
+    while (!weather_cancelled())
+    {
+        rt_mutex_take(lock, RT_WAITING_FOREVER);
+        if (!reload_pending)
+        {
+            reload_job_queued = false;
+            reload_job_service = NULL;
+            rt_mutex_release(lock);
+            return;
+        }
+        reload_pending = false;
+        rt_mutex_release(lock);
+
+        char new_host[128], new_key[128];
+        memset(new_host, 0, sizeof(new_host));
+        memset(new_key, 0, sizeof(new_key));
+        weather_shared_status_t st = weather_store_shared_load(new_host, sizeof(new_host),
+                                                               new_key, sizeof(new_key));
+        if (st == WEATHER_SHARED_INVALID)
+        {
+            LOG_W("shared weather config reload skipped: invalid or unreadable");
+            continue;
+        }
+        if (st != WEATHER_SHARED_OK)
+        {
+            new_host[0] = '\0';
+            new_key[0] = '\0';
+        }
+
+        bool eval_managed = epd_eval_is_weather_managed();
+        weather_config_t prev_eff, active;
+        weather_info_t snap;
+
+        rt_mutex_take(lock, RT_WAITING_FOREVER);
+        prev_eff = config;
+        rt_snprintf(user_api_host, sizeof(user_api_host), "%s", new_host);
+        rt_snprintf(user_api_key, sizeof(user_api_key), "%s", new_key);
+        rt_snprintf(config.api_host, sizeof(config.api_host), "%s", user_api_host);
+        rt_snprintf(config.api_key, sizeof(config.api_key), "%s", user_api_key);
+        active = config;
+        snap = info;
+        rt_mutex_release(lock);
+
+        if (st == WEATHER_SHARED_OK || st == WEATHER_SHARED_CLEARED)
+            legacy_creds_in_config_bin = false;
+
+        overlay_eval_creds(&prev_eff, NULL, 0);
+        overlay_eval_creds(&active, NULL, 0);
+        bool eff_changed = strcmp(prev_eff.api_host, active.api_host) != 0 ||
+                           strcmp(prev_eff.api_key, active.api_key) != 0;
+        bool has_valid = weather_config_valid(&active);
+
+        if (has_valid)
+        {
+            if (eff_changed || (!snap.valid && network_ready()))
+            {
+                memset(retries, 0, sizeof(retries));
+                retry_owner = active;
+                retry_initialized = true;
+                last_period = rt_tick_get();
+                for (unsigned i = 0; i < WEATHER_RETRY_COUNT; ++i)
+                    weather_retry_start(&retries[i], last_period, true);
+                save_retries();
+                publish(&active, &snap);
+                if (network_ready()) (void)refresh(&active);
+            }
+        }
+        else if (!eval_managed && (eff_changed || snap.valid))
+        {
+            memset(retries, 0, sizeof(retries));
+            retry_owner = active;
+            retry_initialized = true;
+            last_period = rt_tick_get();
+            empty_info(&snap, &active);
+            snap.state = WEATHER_STATE_IDLE;
+            publish(&active, &snap);
+            (void)store_save_safe(&active, &snap);
+        }
+
+        wipe_secret(new_key, sizeof(new_key));
+        wipe_secret(active.api_key, sizeof(active.api_key));
+        wipe_secret(prev_eff.api_key, sizeof(prev_eff.api_key));
+    }
+
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    reload_job_queued = false;
+    reload_job_service = NULL;
+    rt_mutex_release(lock);
+}
+
+static void locale_refresh_worker(void)
+{
+    while (!weather_cancelled())
+    {
+        rt_mutex_take(lock, RT_WAITING_FOREVER);
+        if (!locale_refresh_pending)
+        {
+            locale_refresh_job_queued = false;
+            locale_refresh_job_service = NULL;
+            rt_mutex_release(lock);
+            return;
+        }
+        locale_refresh_pending = false;
+        rt_mutex_release(lock);
+
+        weather_config_t active;
+        weather_get_config(&active);
+        if (weather_config_valid(&active))
+        {
+            memset(retries, 0, sizeof(retries));
+            retry_owner = active;
+            retry_initialized = true;
+            last_period = rt_tick_get();
+            for (unsigned i = 0; i < WEATHER_RETRY_COUNT; ++i)
+                weather_retry_start(&retries[i], last_period, true);
+            save_retries();
+            if (network_ready()) (void)refresh(&active);
+        }
+        wipe_secret(active.api_key, sizeof(active.api_key));
+    }
+
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    locale_refresh_job_queued = false;
+    locale_refresh_job_service = NULL;
+    rt_mutex_release(lock);
+}
+
 static bool run_request(const weather_request_t *request)
 {
     if (request->job == WEATHER_JOB_SEARCH)
     {
         search_cities_worker();
+        return true;
+    }
+    if (request->job == WEATHER_JOB_RELOAD)
+    {
+        reload_shared_config_worker();
+        return true;
+    }
+    if (request->job == WEATHER_JOB_LOCALE_REFRESH)
+    {
+        locale_refresh_worker();
         return true;
     }
     weather_config_t candidate;
@@ -606,9 +802,17 @@ static bool run_request(const weather_request_t *request)
     weather_get_info(&snapshot);
     if (request->job == WEATHER_JOB_SYNC)
     {
-        schedule_refresh(true);
-        ok = refresh(&candidate);
-        if (ok) completed.code = refresh_complete ? WEATHER_RESULT_SYNC_OK : WEATHER_RESULT_SYNC_PARTIAL;
+        if (!weather_config_valid(&candidate))
+        {
+            completed.code = WEATHER_RESULT_CONFIG_REQUIRED;
+        }
+        else
+        {
+            schedule_refresh(true);
+            ok = refresh(&candidate);
+            if (ok) completed.code = refresh_complete ? WEATHER_RESULT_SYNC_OK : WEATHER_RESULT_SYNC_PARTIAL;
+            else if (refresh_config_missing) completed.code = WEATHER_RESULT_CONFIG_REQUIRED;
+        }
     }
     else if (request->job == WEATHER_JOB_IMPORT)
     {
@@ -618,15 +822,32 @@ static bool run_request(const weather_request_t *request)
         }
         else if (weather_store_import(&candidate, &completed.code))
         {
-            ok = weather_store_save(&candidate, &snapshot);
-            if (ok)
+            if (weather_store_shared_save(candidate.api_host, candidate.api_key))
             {
+                uint32_t shared_rev = storage_path_revision(WEATHER_SHARED_CONFIG_PATH);
                 rt_mutex_take(lock, RT_WAITING_FOREVER);
-                config = candidate;
-                rt_snprintf(user_api_host, sizeof(user_api_host), "%s", candidate.api_host);
-                rt_snprintf(user_api_key, sizeof(user_api_key), "%s", candidate.api_key);
+                last_shared_rev = shared_rev;
+                shared_rev_initialized = true;
                 rt_mutex_release(lock);
-                completed.code = WEATHER_RESULT_IMPORT_OK;
+                legacy_creds_in_config_bin = false;
+                ok = store_save_safe(&candidate, &snapshot);
+                if (ok)
+                {
+                    rt_mutex_take(lock, RT_WAITING_FOREVER);
+                    config = candidate;
+                    rt_snprintf(user_api_host, sizeof(user_api_host), "%s", candidate.api_host);
+                    rt_snprintf(user_api_key, sizeof(user_api_key), "%s", candidate.api_key);
+                    ++info.revision;
+                    rt_mutex_release(lock);
+                    completed.code = WEATHER_RESULT_IMPORT_OK;
+                }
+                else
+                {
+                    rt_mutex_take(lock, RT_WAITING_FOREVER);
+                    shared_rev_initialized = false;
+                    rt_mutex_release(lock);
+                    completed.code = WEATHER_RESULT_CONFIG_SAVE_FAILED;
+                }
             }
             else completed.code = WEATHER_RESULT_CONFIG_SAVE_FAILED;
         }
@@ -750,6 +971,7 @@ static bool run_request(const weather_request_t *request)
     rt_mutex_take(lock, RT_WAITING_FOREVER);
     result = completed;
     rt_mutex_release(lock);
+    wipe_secret(candidate.api_key, sizeof(candidate.api_key));
     epd_service_ui_request(service, 0);
     return ok;
 }
@@ -854,25 +1076,96 @@ static rt_err_t weather_service_init(void)
     if (!lock) lock = rt_mutex_create("wx_lock", RT_IPC_FLAG_PRIO);
     if (!lock) return -RT_ENOMEM;
     memset(&config, 0, sizeof(config));
+    memset(user_api_host, 0, sizeof(user_api_host));
+    memset(user_api_key, 0, sizeof(user_api_key));
+    legacy_creds_in_config_bin = false;
     empty_info(&info, &config);
-    if (weather_store_load(&config, &info))
+
+    bool have_store = weather_store_load(&config, &info);
+    bool had_legacy_creds = have_store && (config.api_host[0] != '\0' || config.api_key[0] != '\0');
+    bool legacy_valid = have_store && weather_config_valid(&config);
+    uint32_t rev = storage_path_revision(WEATHER_SHARED_CONFIG_PATH);
+
+    char sh_host[128], sh_key[128];
+    memset(sh_host, 0, sizeof(sh_host));
+    memset(sh_key, 0, sizeof(sh_key));
+    weather_shared_status_t shared_st = weather_store_shared_load(sh_host, sizeof(sh_host),
+                                                                  sh_key, sizeof(sh_key));
+    bool eval_managed = epd_eval_is_weather_managed();
+
+    if (shared_st == WEATHER_SHARED_OK)
     {
-        rt_snprintf(user_api_host, sizeof(user_api_host), "%s", config.api_host);
-        rt_snprintf(user_api_key, sizeof(user_api_key), "%s", config.api_key);
+        rt_snprintf(user_api_host, sizeof(user_api_host), "%s", sh_host);
+        rt_snprintf(user_api_key, sizeof(user_api_key), "%s", sh_key);
+        rt_snprintf(config.api_host, sizeof(config.api_host), "%s", sh_host);
+        rt_snprintf(config.api_key, sizeof(config.api_key), "%s", sh_key);
+        if (had_legacy_creds && !eval_managed)
+            (void)store_save_safe(&config, &info);
+    }
+    else if (shared_st == WEATHER_SHARED_CLEARED)
+    {
+        memset(config.api_host, 0, sizeof(config.api_host));
+        memset(config.api_key, 0, sizeof(config.api_key));
+        if ((had_legacy_creds || info.valid) && !eval_managed)
+        {
+            empty_info(&info, &config);
+            (void)store_save_safe(&config, &info);
+        }
+    }
+    else if (shared_st == WEATHER_SHARED_NOT_FOUND)
+    {
+        if (legacy_valid)
+        {
+            rt_snprintf(user_api_host, sizeof(user_api_host), "%s", config.api_host);
+            rt_snprintf(user_api_key, sizeof(user_api_key), "%s", config.api_key);
+            if (!eval_managed)
+            {
+                if (weather_store_shared_save(user_api_host, user_api_key))
+                {
+                    rev = storage_path_revision(WEATHER_SHARED_CONFIG_PATH);
+                    legacy_creds_in_config_bin = false;
+                    (void)store_save_safe(&config, &info);
+                }
+                else
+                {
+                    LOG_W("legacy weather credential migration failed; retaining config.bin");
+                    legacy_creds_in_config_bin = true;
+                }
+            }
+            else
+            {
+                legacy_creds_in_config_bin = true;
+            }
+        }
+        else
+        {
+            memset(config.api_host, 0, sizeof(config.api_host));
+            memset(config.api_key, 0, sizeof(config.api_key));
+        }
+    }
+    else
+    {
+        LOG_W("shared weather config invalid; ignoring stored credentials");
+        memset(config.api_host, 0, sizeof(config.api_host));
+        memset(config.api_key, 0, sizeof(config.api_key));
+    }
+    wipe_secret(sh_key, sizeof(sh_key));
+
+    last_shared_rev = rev;
+    shared_rev_initialized = true;
+
+    {
         weather_config_t eff = config;
         overlay_eval_creds(&eff, NULL, 0);
         if (!weather_config_valid(&eff) || strcmp(info.city_id, config.city_id) ||
             info.forecast_count < 0 || info.forecast_count > WEATHER_FORECAST_MAX)
             empty_info(&info, &config);
         info.state = info.valid ? WEATHER_STATE_CACHED : WEATHER_STATE_IDLE;
-    }
-    info.revision = 1;
-    {
-        weather_config_t eff = config;
-        overlay_eval_creds(&eff, NULL, 0);
         retry_owner = eff;
         retry_initialized = weather_store_retry_load(&eff, retries, &last_period);
+        wipe_secret(eff.api_key, sizeof(eff.api_key));
     }
+    info.revision = 1;
     if (!weather_history_init())
     {
         rt_mutex_delete(lock);
@@ -895,6 +1188,16 @@ static rt_err_t weather_service_init(void)
     search_pending_seq = search_handled_seq = 0;
     search_job_queued = false;
     search_job_service = NULL;
+    reload_pending = false;
+    reload_job_queued = false;
+    reload_job_service = NULL;
+    locale_is_en = !strcmp(epd_locale_get(), "en_us");
+    locale_initialized = true;
+    locale_dirty = false;
+    city_locale_stale = false;
+    locale_refresh_pending = false;
+    locale_refresh_job_queued = false;
+    locale_refresh_job_service = NULL;
     memset(&pending_selected_city, 0, sizeof(pending_selected_city));
     return RT_EOK;
 }
@@ -918,10 +1221,124 @@ static void weather_module_cleanup(void)
     lock = NULL;
     service = NULL;
     summary_published = false;
+    reload_pending = false;
+    reload_job_queued = false;
+    reload_job_service = NULL;
+    locale_initialized = false;
+    locale_is_en = false;
+    locale_dirty = false;
+    city_locale_stale = false;
+    locale_refresh_pending = false;
+    locale_refresh_job_queued = false;
+    locale_refresh_job_service = NULL;
+    shared_rev_initialized = false;
+    last_shared_rev = 0;
+    legacy_creds_in_config_bin = false;
+    wipe_secret(user_api_key, sizeof(user_api_key));
+    wipe_secret(config.api_key, sizeof(config.api_key));
 }
 
 MODULE_INIT_DEF(weather_module_init)
 MODULE_CLEANUP_DEF(weather_module_cleanup)
+
+static rt_err_t weather_request_reload(void)
+{
+    if (!requests || !lock) return -RT_ERROR;
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    if (!requests || !service || weather_cancelled())
+    {
+        rt_mutex_release(lock);
+        return -RT_EBUSY;
+    }
+    rt_err_t ret = RT_EOK;
+    if (!reload_job_queued || reload_job_service != service)
+    {
+        if (!epd_service_reclaim_hold(service))
+        {
+            rt_mutex_release(lock);
+            return -RT_EBUSY;
+        }
+        weather_request_t req = {0};
+        req.job = WEATHER_JOB_RELOAD;
+        ret = rt_mq_send(requests, &req, sizeof(req));
+        if (ret == RT_EOK)
+        {
+            reload_pending = true;
+            reload_job_queued = true;
+            reload_job_service = service;
+            epd_service_wake(service);
+        }
+        else
+        {
+            epd_service_reclaim_release(service);
+        }
+    }
+    else
+    {
+        reload_pending = true;
+        epd_service_wake(service);
+    }
+    rt_mutex_release(lock);
+    return ret;
+}
+
+void weather_check_shared_config(void)
+{
+    if (!requests || !lock) return;
+    uint32_t rev = storage_path_revision(WEATHER_SHARED_CONFIG_PATH);
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    bool unchanged = shared_rev_initialized && rev == last_shared_rev;
+    rt_mutex_release(lock);
+    if (unchanged) return;
+    if (weather_request_reload() == RT_EOK)
+    {
+        rt_mutex_take(lock, RT_WAITING_FOREVER);
+        last_shared_rev = rev;
+        shared_rev_initialized = true;
+        rt_mutex_release(lock);
+    }
+}
+
+static bool weather_request_locale_refresh(void)
+{
+    if (!requests || !lock) return false;
+    rt_mutex_take(lock, RT_WAITING_FOREVER);
+    if (!requests || !service || weather_cancelled())
+    {
+        rt_mutex_release(lock);
+        return false;
+    }
+    rt_err_t ret = RT_EOK;
+    if (!locale_refresh_job_queued || locale_refresh_job_service != service)
+    {
+        if (!epd_service_reclaim_hold(service))
+        {
+            rt_mutex_release(lock);
+            return false;
+        }
+        weather_request_t req = {0};
+        req.job = WEATHER_JOB_LOCALE_REFRESH;
+        ret = rt_mq_send(requests, &req, sizeof(req));
+        if (ret == RT_EOK)
+        {
+            locale_refresh_pending = true;
+            locale_refresh_job_queued = true;
+            locale_refresh_job_service = service;
+            epd_service_wake(service);
+        }
+        else
+        {
+            epd_service_reclaim_release(service);
+        }
+    }
+    else
+    {
+        locale_refresh_pending = true;
+        epd_service_wake(service);
+    }
+    rt_mutex_release(lock);
+    return ret == RT_EOK;
+}
 
 static bool weather_service_ui_process(epd_service_t *context, bool stopping)
 {
@@ -933,13 +1350,42 @@ static bool weather_service_ui_process(epd_service_t *context, bool stopping)
             rt_mutex_take(lock, RT_WAITING_FOREVER);
             search_job_queued = false;
             search_job_service = NULL;
+            reload_pending = false;
+            reload_job_queued = false;
+            reload_job_service = NULL;
+            locale_refresh_pending = false;
+            locale_refresh_job_queued = false;
+            locale_refresh_job_service = NULL;
             rt_mutex_release(lock);
         }
         summary_published = false;
         summary_revision = summary_locale_revision = 0;
         return true;
     }
-    epd_service_ui_watch(context, EPD_SERVICE_UI_DISPLAY | EPD_SERVICE_UI_SETTINGS);
+    epd_service_ui_watch(context, EPD_SERVICE_UI_DISPLAY | EPD_SERVICE_UI_SETTINGS | EPD_SERVICE_UI_FILES);
+    weather_check_shared_config();
+    bool need_locale_refresh = false;
+    if (lock)
+    {
+        rt_mutex_take(lock, RT_WAITING_FOREVER);
+        weather_sync_locale_locked();
+        need_locale_refresh = locale_dirty;
+        rt_mutex_release(lock);
+    }
+    if (need_locale_refresh)
+    {
+        weather_config_t cfg;
+        weather_get_config(&cfg);
+        bool valid = weather_config_valid(&cfg);
+        wipe_secret(cfg.api_key, sizeof(cfg.api_key));
+        if (!valid || weather_request_locale_refresh())
+        {
+            rt_mutex_take(lock, RT_WAITING_FOREVER);
+            locale_dirty = false;
+            rt_mutex_release(lock);
+        }
+    }
+    weather_data_update();
     weather_ui_process();
     weather_info_t snapshot;
     /* The revision belongs to the same copy as the displayed business data. */
@@ -976,6 +1422,7 @@ rt_err_t weather_request_job(weather_job_t job, const char *city_id, uint32_t *t
           job == WEATHER_JOB_SELECT_CITY) &&
          !weather_city_id_valid(city_id))) return -RT_EINVAL;
     rt_mutex_take(lock, RT_WAITING_FOREVER);
+    weather_sync_locale_locked();
     if (!requests || !service || weather_cancelled()) { rt_mutex_release(lock); return -RT_EBUSY; }
     if (result.busy) { rt_mutex_release(lock); return -RT_EBUSY; }
     if (!epd_service_reclaim_hold(service)) { rt_mutex_release(lock); return -RT_EBUSY; }
@@ -1056,6 +1503,7 @@ rt_err_t weather_search_cities(const char *query)
     if (!requests || !lock) return -RT_ERROR;
     if (!query || !query[0]) return -RT_EINVAL;
     rt_mutex_take(lock, RT_WAITING_FOREVER);
+    weather_sync_locale_locked();
     if (!requests || !service || weather_cancelled())
     {
         rt_mutex_release(lock);
@@ -1152,7 +1600,8 @@ static bool fetch_air(const weather_config_t *cfg, weather_info_t *out)
     char path[128], latitude[16], longitude[16];
     coordinate_text(latitude, sizeof(latitude), cfg->latitude);
     coordinate_text(longitude, sizeof(longitude), cfg->longitude);
-    rt_snprintf(path, sizeof(path), "/airquality/v1/current/%s/%s?lang=zh", latitude, longitude);
+    rt_snprintf(path, sizeof(path), "/airquality/v1/current/%s/%s?lang=%s",
+                latitude, longitude, weather_api_lang());
     cJSON *root = get_json(cfg, path);
     bool ok = false;
     if (!root) return false;
@@ -1213,7 +1662,13 @@ static bool refresh(const weather_config_t *cfg_in)
     weather_info_t fresh;
     bool updated = false;
     refresh_complete = false;
-    if (!weather_config_valid(&active) || !wait_network())
+    refresh_config_missing = false;
+    if (!weather_config_valid(&active))
+    {
+        refresh_config_missing = true;
+        return false;
+    }
+    if (!wait_network())
         return false;
     if (!active.manual_city && !weather_city_id_valid(active.city_id))
     {
@@ -1225,6 +1680,29 @@ static bool refresh(const weather_config_t *cfg_in)
             rt_snprintf(fresh.region, sizeof(fresh.region), "%s", active.region);
             publish(&active, &fresh);
             (void)store_save_safe(&active, &fresh);
+        }
+    }
+    else if (weather_city_id_valid(active.city_id))
+    {
+        bool re_lookup = false;
+        rt_mutex_take(lock, RT_WAITING_FOREVER);
+        re_lookup = city_locale_stale;
+        rt_mutex_release(lock);
+        if (re_lookup)
+        {
+            memset(&retries[WEATHER_LOOKUP], 0, sizeof(retries[WEATHER_LOOKUP]));
+            if (lookup_city(&active, active.city_id))
+            {
+                rt_mutex_take(lock, RT_WAITING_FOREVER);
+                city_locale_stale = false;
+                rt_mutex_release(lock);
+                weather_get_info(&fresh);
+                if (strcmp(fresh.city_id, active.city_id)) empty_info(&fresh, &active);
+                rt_snprintf(fresh.city, sizeof(fresh.city), "%s", active.city);
+                rt_snprintf(fresh.region, sizeof(fresh.region), "%s", active.region);
+                publish(&active, &fresh);
+                (void)store_save_safe(&active, &fresh);
+            }
         }
     }
     weather_get_info(&fresh);
@@ -1242,8 +1720,8 @@ static bool refresh(const weather_config_t *cfg_in)
         if (i == WEATHER_AIR) parsed = fetch_air(cfg, &candidate);
         else
         {
-            rt_snprintf(path, sizeof(path), "/v7/weather/%s?location=%s&lang=zh",
-                        i == WEATHER_NOW ? "now" : "7d", cfg->city_id);
+            rt_snprintf(path, sizeof(path), "/v7/weather/%s?location=%s&lang=%s",
+                        i == WEATHER_NOW ? "now" : "7d", cfg->city_id, weather_api_lang());
             cJSON *root = get_json(cfg, path);
             parsed = i == WEATHER_NOW ? parse_now(root, &candidate) : parse_daily(root, &candidate);
             cJSON_Delete(root);

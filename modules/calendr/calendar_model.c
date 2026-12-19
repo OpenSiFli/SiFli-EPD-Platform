@@ -4,6 +4,7 @@
 #include <limits.h>
 #ifndef CAL_HOST
 #include "epd_memory.h"
+#include "platform/epd_locale.h"
 #endif
 void *cal_alloc(size_t n) {
 #ifdef CAL_HOST
@@ -48,7 +49,10 @@ bool cal_event_copy(cal_event_t *to,const cal_event_t *from)
     if(from->notes){n.notes=cal_alloc(strlen(from->notes)+1);if(!n.notes)return false;strcpy(n.notes,from->notes);}
     cal_event_clear(to);*to=n;return true;
 }
-void cal_book_init(cal_book_t *b){memset(b,0,sizeof(*b));b->next_id=1;b->default_duration=60;b->first_weekday=1;b->default_view=1;b->lunar=true;b->festivals=true;}
+void cal_book_init(cal_book_t *b)
+{
+    memset(b,0,sizeof(*b));b->next_id=1;b->default_duration=60;b->first_weekday=1;b->default_view=1;b->lunar=true;b->festivals=true;
+}
 void cal_book_clear(cal_book_t *b){for(size_t i=0;i<b->count;++i){cal_event_clear(b->events[i]);cal_free(b->events[i]);}cal_free(b->events);cal_book_init(b);}
 cal_event_t *cal_find(cal_book_t *b,uint32_t id){for(size_t i=0;i<b->count;++i)if(b->events[i]->id==id)return b->events[i];return NULL;}
 bool cal_put(cal_book_t *b,const cal_event_t *e)

@@ -65,6 +65,9 @@ typedef struct {
 static struct {
     int tab, built_tab;
     unsigned displayed_appearance;
+    uint8_t displayed_light_percent;
+    frontlight_mode_t displayed_light_mode;
+    bool displayed_light_enabled, displayed_light_mode_available;
     unsigned first, font_first, jump, light_restore;
     unsigned mark_first, mark_index, note_first;
     books_mark_t editing;
@@ -928,6 +931,10 @@ static void sync_display(void)
     const books_prefs_t *prefs=books_prefs_get();
     frontlight_snapshot_t light;frontlight_get(&light);
     if(light.committed_percent)menu.light_restore=light.committed_percent;
+    menu.displayed_light_percent=light.committed_percent;
+    menu.displayed_light_mode=light.mode;
+    menu.displayed_light_enabled=light.available && !light.locked;
+    menu.displayed_light_mode_available=light.mode_available;
     unsigned appearance=menu.displayed_appearance=ui_settings_index(UI_SETTING_READER_APPEARANCE);
     bool negative=(appearance & UI_READER_NEGATIVE)!=0;
     bool antialias=(appearance & UI_READER_ANTIALIAS)!=0;
@@ -1554,7 +1561,19 @@ void books_menu_process(void)
         return;
     }
     if(!menu.tab)return;
-    if(menu.tab==DISPLAY && menu.displayed_appearance!=ui_settings_index(UI_SETTING_READER_APPEARANCE))menu.dirty=true;
+    if(menu.tab==DISPLAY){
+        if(menu.displayed_appearance!=ui_settings_index(UI_SETTING_READER_APPEARANCE))menu.dirty=true;
+        if(!menu.dirty && menu.built_tab==DISPLAY &&
+           (!menu.disp_light_slider || !lv_obj_has_state(menu.disp_light_slider,LV_STATE_PRESSED))){
+            frontlight_snapshot_t light;frontlight_get(&light);
+            bool light_enabled=light.available && !light.locked;
+            if(menu.displayed_light_percent!=light.committed_percent ||
+               menu.displayed_light_mode!=light.mode ||
+               menu.displayed_light_enabled!=light_enabled ||
+               menu.displayed_light_mode_available!=light.mode_available)
+                menu.dirty=true;
+        }
+    }
     if(menu.tab==TOC){
         unsigned count=document_view_toc_count();
         bool finished=menu.toc_pending && epd_reader_toc_prepare(true)!=0;

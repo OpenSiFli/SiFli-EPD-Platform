@@ -188,7 +188,7 @@ bool raster_decode_jpeg(raster_decoder_t *decoder)
     {
         raster_fast_free(decoder, jpeg);
         raster_fast_free(decoder, pool);
-        strcpy(decoder->error, "图片内存不足");
+        strcpy(decoder->error, "out of image memory");
         return false;
     }
     jpeg_input_t input = {.decoder = decoder, .preparing = true};
@@ -238,7 +238,7 @@ finished:
 #endif
     if (!ok && !decoder->error[0])
         strcpy(decoder->error, code == JDR_FMT2 || code == JDR_FMT3 ?
-               "不支持此 JPEG 编码" : "JPEG 解码失败");
+               "unsupported JPEG encoding" : "JPEG decode failed");
     raster_fast_free(decoder, jpeg);
     raster_fast_free(decoder, pool);
     return ok;
