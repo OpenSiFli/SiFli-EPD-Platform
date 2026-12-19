@@ -6,6 +6,7 @@
 #include "system_time.h"
 #include "storage_file.h"
 #include "platform/epd_app.h"
+#include "platform/epd_app_font.h"
 #include "platform/epd_keyboard.h"
 #include "platform/epd_locale.h"
 #include <stdio.h>
@@ -32,6 +33,8 @@ typedef struct {
     char built_message[192];uint32_t query_revision,list_revision;
     int list_y;int scroll[6];screen_t built_mode;int built_view;size_t modal_bindings;
     lv_timer_t *timer;
+    lv_font_t *day_hero_font;
+    int day_hero_size;
     cal_status_t status;
     cal_event_t draft,original;
     char *notes_input;
@@ -65,9 +68,41 @@ static const char *month_short_name(int month)
     static const char *const en[]={"","Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
     return (month>=1&&month<=12)?en[month]:"";
 }
+static const char *month_full_name(int month)
+{
+    static const char *const en[]={"","January","February","March","April","May","June","July","August","September","October","November","December"};
+    return (month>=1&&month<=12)?en[month]:"";
+}
+static const char *weekday_full(unsigned day)
+{
+    static const char *const zh[]={"星期日","星期一","星期二","星期三","星期四","星期五","星期六"};
+    static const char *const en[]={"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
+    return day<7u?tr(zh[day],en[day]):"";
+}
 static const char *kind_name(int k){static const char *zh[]={"日程","生日","纪念日","倒数日"},*en[]={"Event","Birthday","Anniversary","Countdown"};return tr(zh[k],en[k]);}
 static int px(int n){return epd_ui_px(n);}
 static const lv_font_t *font(epd_font_role_t role){return epd_app_font_role(role);}
+static const lv_font_t *day_hero_font_get(void)
+{
+    int target = px(124);
+    if (target < 64) target = 64;
+    if (page->day_hero_font && page->day_hero_size == target) return page->day_hero_font;
+    if (page->day_hero_font)
+    {
+        epd_app_font_destroy(page->day_hero_font);
+        page->day_hero_font = NULL;
+        page->day_hero_size = 0;
+    }
+    uint32_t id = 0;
+    lv_font_t *fb = NULL;
+    page->day_hero_font = epd_app_font_create(0, (unsigned)target, 0, &id, &fb);
+    if (page->day_hero_font)
+    {
+        page->day_hero_size = target;
+        return page->day_hero_font;
+    }
+    return font(EPD_FONT_TEMPERATURE);
+}
 static lv_obj_t *box(lv_obj_t *parent,int x,int y,int w,int h,int radius,unsigned color)
 {
     lv_obj_t *o=lv_obj_create(parent);epd_app_object_init(o);lv_obj_set_pos(o,x,y);lv_obj_set_size(o,w,h);
@@ -524,7 +559,63 @@ static void home(void)
     if(page->view==0){int first=page->selected.month<=6?1:7,w=(page->width-px(60))/2;for(int i=0;i<6;++i)mini_month(first+i,px(20)+(i%2)*(w+px(20)),y+(i/2)*px(270),w,px(250));}
     else if(page->view==1){y=month_grid(y,false);char date[96]={0};format_selected_subhead(page->selected,date,sizeof(date));page->lunar_title=text(page->body,date,px(38),y,page->width-px(76),EPD_FONT_BODY,0x333333);render_list(y+px(60),false);}
     else if(page->view==2){y=month_grid(y,true);render_list(y,true);}
-    else {char d[16];snprintf(d,sizeof(d),"%u",page->selected.day);lv_obj_t *card=box(page->body,px(20),y,page->width-px(40),px(210),30,0xffffff);text(card,d,px(28),px(16),px(220),EPD_FONT_TEMPERATURE,0x111111);char lunar[96]={0};format_selected_subhead(page->selected,lunar,sizeof(lunar));text(card,lunar,px(240),px(65),page->width-px(300),EPD_FONT_BODY,0x555555);render_list(y+px(230),false);}
+    else {
+        int card_w = page->width - px(40);
+        int pad_x = px(28), pad_top = px(20), pad_bot = px(22);
+        const lv_font_t *ym_f = font(EPD_FONT_TITLE);
+        const lv_font_t *hero_f = day_hero_font_get();
+        const lv_font_t *meta_f = font(EPD_FONT_TITLE);
+        char ym[16], d[16], sub[96] = {0};
+        snprintf(ym, sizeof(ym), "%04d/%02u", page->selected.year, page->selected.month);
+        snprintf(d, sizeof(d), "%u", page->selected.day);
+        const char *wday = weekday_full(epd_date_weekday(epd_date_day(page->selected)));
+        if (show_lunar()) epd_date_lunar_text(page->selected, sub, sizeof(sub));
+        else if (is_en()) snprintf(sub, sizeof(sub), "%s", month_full_name(page->selected.month));
+
+        lv_point_t day_sz = {0, 0};
+        lv_text_get_size(&day_sz, d, hero_f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (day_sz.y < hero_f->line_height) day_sz.y = hero_f->line_height;
+        int num_y = pad_top + ym_f->line_height + px(8);
+        int meta_x = pad_x + day_sz.x + px(28);
+        int meta_w = LV_MAX(px(120), card_w - meta_x - px(20));
+
+        const lv_font_t *sub_f = is_en() ? font(EPD_FONT_BODY) : meta_f;
+        if (sub[0]) {
+            lv_point_t sub_sz = {0, 0};
+            lv_text_get_size(&sub_sz, sub, sub_f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            if (sub_sz.x > meta_w) sub_f = font(EPD_FONT_BODY);
+        }
+        int meta_gap = px(4);
+        int meta_h = meta_f->line_height + (sub[0] ? (meta_gap + sub_f->line_height) : 0);
+        int row_h = LV_MAX(day_sz.y, meta_h);
+        int card_h = num_y + row_h + pad_bot;
+
+        lv_obj_t *card = box(page->body, px(20), y, card_w, card_h, 28, 0xffffff);
+        outline(card);
+        text(card, ym, pad_x, pad_top, card_w - 2 * pad_x, EPD_FONT_TITLE, 0x111111);
+
+        lv_obj_t *day_lbl = epd_app_label(card, d, pad_x - px(4), num_y + (row_h - day_sz.y) / 2,
+                                          day_sz.x + px(16), hero_f);
+        if (day_lbl) {
+            lv_obj_set_style_text_color(day_lbl, lv_color_hex(0x111111), 0);
+            lv_obj_set_height(day_lbl, LV_SIZE_CONTENT);
+        }
+
+        int desc_shift = (hero_f->base_line > meta_f->base_line) ? (hero_f->base_line - meta_f->base_line) : 0;
+        int meta_y = num_y + LV_MAX(0, (row_h - meta_h - desc_shift) / 2);
+        lv_obj_t *wd_lbl = text(card, wday, meta_x, meta_y, meta_w, EPD_FONT_TITLE, 0x111111);
+        if (wd_lbl) lv_label_set_long_mode(wd_lbl, LV_LABEL_LONG_CLIP);
+        if (sub[0]) {
+            lv_obj_t *lu_lbl = epd_app_label(card, sub, meta_x, meta_y + meta_f->line_height + meta_gap,
+                                             meta_w, sub_f);
+            if (lu_lbl) {
+                lv_obj_set_style_text_color(lu_lbl, lv_color_hex(is_en() ? 0x444444 : 0x222222), 0);
+                lv_label_set_long_mode(lu_lbl, LV_LABEL_LONG_WRAP);
+                lv_obj_set_height(lu_lbl, LV_SIZE_CONTENT);
+            }
+        }
+        render_list(y + card_h + px(16), false);
+    }
 }
 static const char *repeat_name(unsigned r){static const char *zh[]={"不重复","每天","每周","每月","每年"},*en[]={"Never","Daily","Weekly","Monthly","Yearly"};return tr(zh[r],en[r]);}
 static int endpoint_row(lv_obj_t *card,int which,int y,int width)
@@ -829,7 +920,7 @@ static void message(gui_app_msg_type_t msg,void *parameter)
         request_rows();rebuild();page->timer=lv_timer_create(minute_due,60000,NULL);if(page->timer)lv_timer_pause(page->timer);
     }else{page=*slot;if(!page)return;if(msg==GUI_APP_MSG_ONRESUME){epd_app_header_refresh(page->screen);if(page->timer){lv_timer_resume(page->timer);minute_due(page->timer);}else cal_ui_update();}
         else if(msg==GUI_APP_MSG_ONPAUSE){body_scroll_anim_end();cal_ui_flush();if(page->timer)lv_timer_pause(page->timer);}
-        else if(msg==GUI_APP_MSG_ONSTOP){body_scroll_anim_end();bool saved=cal_ui_flush();if(page->input&&!page->retired)field_close();cal_runtime_ui_closed(!page->retired&&!page->waiting&&page->mode==EDIT&&page->dirty&&!saved?&page->draft:NULL,page->occurrence,page->instance);epd_file_picker_cancel(page->screen);modal_close();if(page->timer)lv_timer_delete(page->timer);cal_event_clear(&page->draft);cal_event_clear(&page->original);cal_free(page);*slot=NULL;page=NULL;}}
+        else if(msg==GUI_APP_MSG_ONSTOP){body_scroll_anim_end();bool saved=cal_ui_flush();if(page->input&&!page->retired)field_close();cal_runtime_ui_closed(!page->retired&&!page->waiting&&page->mode==EDIT&&page->dirty&&!saved?&page->draft:NULL,page->occurrence,page->instance);epd_file_picker_cancel(page->screen);modal_close();if(page->root){lv_obj_delete(page->root);page->root=NULL;}if(page->day_hero_font){epd_app_font_destroy(page->day_hero_font);page->day_hero_font=NULL;}if(page->timer)lv_timer_delete(page->timer);cal_event_clear(&page->draft);cal_event_clear(&page->original);cal_free(page);*slot=NULL;page=NULL;}}
 }
 int app_main(intent_t intent)
 {

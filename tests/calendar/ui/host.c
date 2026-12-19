@@ -15,7 +15,7 @@ static void rt_kprintf(const char *format,...){va_list args;va_start(args,format
 enum { W=684,H=1216 };
 typedef enum { EPD_FONT_BODY,EPD_FONT_SMALL,EPD_FONT_TITLE,EPD_FONT_CAPTION,EPD_FONT_TEMPERATURE } epd_font_role_t;
 typedef struct {int16_t timezone_minutes;bool automatic,hour24;} system_time_settings_t;
-static lv_font_t *fonts[5];static lv_style_t epd_style;static unsigned scale=100,scale_revision=1;static bool english,nav;
+static lv_font_t *fonts[5];static const void *host_ttf_data;static long host_ttf_size;static lv_style_t epd_style;static unsigned scale=100,scale_revision=1;static bool english,nav;
 static bool automatic=false,hour24=true;
 static uint8_t frame[W*H*4];static cal_book_t sample;static cal_status_t backend;static unsigned back_count;static lv_obj_t *back_button;
 static unsigned query_calls,query_sequence;static bool defer_query;
@@ -31,6 +31,9 @@ static void system_time_get_settings(system_time_settings_t *s){*s=(system_time_
 static bool system_time_format(int64_t t,const char *locale,bool with_date,char *out,size_t n){int32_t d=epd_date_utc_day(t,480);epd_date_t date=epd_date_from_day(d);int min=(int)((t+28800-(int64_t)d*86400)/60);if(with_date)snprintf(out,n,"%d/%02u/%02u %02d:%02d",date.year,date.month,date.day,min/60,min%60);else snprintf(out,n,"%02d:%02d",min/60,min%60);return true;}
 static void gui_app_goback(void){++back_count;}
 static const lv_font_t *epd_app_font_role(epd_font_role_t r){return fonts[r];}
+static lv_font_t *epd_app_font_create(unsigned family,unsigned size,unsigned weight,uint32_t *identity,lv_font_t **fallback)
+{(void)family;(void)weight;if(identity)*identity=size;if(fallback)*fallback=NULL;return host_ttf_data?lv_tiny_ttf_create_data_ex(host_ttf_data,(size_t)host_ttf_size,size,LV_FONT_KERNING_NONE,256):NULL;}
+static void epd_app_font_destroy(lv_font_t *f){if(f)lv_tiny_ttf_destroy(f);}
 static const lv_font_t *ui_font_body(void){return fonts[0];}
 static lv_group_t *input_group;
 static void epd_input_add_object(lv_obj_t *o){if(!input_group)input_group=lv_group_create();lv_group_add_obj(input_group,o);}
@@ -172,6 +175,7 @@ static void check_view_switches(void)
  puts("calendar view switches: next-loop rendering, persistent header/tabs, unchanged-tab no-op and stale results passed");
 }
 int main(int argc,char**argv){CHECK(argc==3||argc==4);bool partial=argc==4;FILE*f=fopen(argv[1],"rb");CHECK(f);fseek(f,0,SEEK_END);long size=ftell(f);rewind(f);void*data=malloc(size);CHECK(fread(data,1,size,f)==size);fclose(f);
+ host_ttf_data=data;host_ttf_size=size;
  lv_init();int sizes[]={28,24,36,20,64};for(int i=0;i<5;++i){fonts[i]=lv_tiny_ttf_create_data_ex(data,size,sizes[i],LV_FONT_KERNING_NONE,256);CHECK(fonts[i]);}
  lv_style_init(&epd_style);lv_style_set_anim_duration(&epd_style,0);lv_display_t*d=lv_display_create(W,H);lv_color_format_t format=partial?LV_COLOR_FORMAT_RGB565:LV_COLOR_FORMAT_XRGB8888;lv_display_set_color_format(d,format);uint32_t buffer_size=partial?W*40*2:W*H*4;void*buffer=draw_buffer(buffer_size,format),*buffer2=partial?draw_buffer(buffer_size,format):NULL;lv_display_set_buffers(d,buffer,buffer2,buffer_size,partial?LV_DISPLAY_RENDER_MODE_PARTIAL:LV_DISPLAY_RENDER_MODE_FULL);lv_display_set_flush_cb(d,flush);lv_indev_t *touch=lv_indev_create();lv_indev_set_type(touch,LV_INDEV_TYPE_POINTER);lv_indev_set_display(touch,d);lv_indev_set_read_cb(touch,pointer_read);
  if(argc==4&&!strcmp(argv[3],"draft-failures")){draft_input_failures();return 0;}
@@ -209,7 +213,7 @@ int main(int argc,char**argv){CHECK(argc==3||argc==4);bool partial=argc==4;FILE*
  scale=100;for(int i=0;i<5;++i)lv_tiny_ttf_set_size(fonts[i],sizes[i]);++scale_revision;english=false;nav=false;page->mode=EDIT;new_event();page->prefs_loaded=true;page->status=backend;page->hour24=false;hour24=false;click(TIME,1);dp=lv_obj_get_user_data(page->inline_picker);CHECK(dp->wheels[2]);
  lv_roller_set_selected(dp->wheels[0],11,LV_ANIM_OFF);lv_roller_set_selected(dp->wheels[2],0,LV_ANIM_OFF);lv_obj_send_event(dp->wheels[0],LV_EVENT_VALUE_CHANGED,NULL);CHECK(page->draft.rule.minute==0);
  lv_roller_set_selected(dp->wheels[2],1,LV_ANIM_OFF);lv_obj_send_event(dp->wheels[2],LV_EVENT_VALUE_CHANGED,NULL);CHECK(page->draft.rule.minute==720);capture(argv[2],"time-picker-12h");hour24=true;
- lv_obj_delete(page->root);page->root=NULL;lv_obj_clean(page->screen);setting_page.foreground=true;setting_page.id=UI_PAGE_TIME_EDIT;setting_page.screen=page->screen;
+ lv_obj_delete(page->root);page->root=NULL;if(page->day_hero_font){epd_app_font_destroy(page->day_hero_font);page->day_hero_font=NULL;}lv_obj_clean(page->screen);setting_page.foreground=true;setting_page.id=UI_PAGE_TIME_EDIT;setting_page.screen=page->screen;
  settings_time_edit_create(page->screen);time_edit_view_t *sv=setting_page.feature;CHECK(sv->picker&&sv->value.minute==224);capture(argv[2],"system-date");
  dp=lv_obj_get_user_data(sv->picker);lv_obj_send_event(dp->month,LV_EVENT_CLICKED,NULL);CHECK(dp->choosing_month);
  lv_roller_set_selected(dp->wheels[0],2028-2024,LV_ANIM_OFF);lv_roller_set_selected(dp->wheels[1],1,LV_ANIM_OFF);lv_obj_send_event(dp->wheels[0],LV_EVENT_VALUE_CHANGED,NULL);lv_obj_send_event(dp->month,LV_EVENT_CLICKED,NULL);
