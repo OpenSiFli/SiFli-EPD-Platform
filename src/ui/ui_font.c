@@ -183,9 +183,9 @@ static int font_prepare_scale_step(unsigned index)
 {
     static const uint32_t sizes[] = {24, 28, 36, 20, 64, 48, 32};
     static const lv_font_t *fallbacks[] = {
-        &lv_font_montserrat_24, &lv_font_montserrat_28, &lv_font_montserrat_36,
-        &lv_font_montserrat_20, &lv_font_montserrat_36,
-        &lv_font_montserrat_36, &lv_font_montserrat_28
+        &lv_font_montserrat_24, &lv_font_montserrat_28, &lv_font_montserrat_28,
+        &lv_font_montserrat_20, &lv_font_montserrat_28,
+        &lv_font_montserrat_28, &lv_font_montserrat_28
     };
     if (index >= 5) { ui_font_cancel_scale_prepare(); return -1; }
     if (preparing.active && preparing.index != index) ui_font_cancel_scale_prepare();
