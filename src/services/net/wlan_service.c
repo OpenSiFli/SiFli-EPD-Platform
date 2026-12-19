@@ -10,6 +10,7 @@
 #include "ui/ui_app.h"
 #include <string.h>
 #include <rthw.h>
+#include <rtm.h>
 
 bool wlan_network_id_equal(const wlan_network_id_t *a, const wlan_network_id_t *b)
 {
@@ -41,6 +42,7 @@ bool wlan_network_id_equal(const wlan_network_id_t *a, const wlan_network_id_t *
 #define WAKE_COMMAND 2u
 #define WAKE_CFG_IDLE 4u
 #define WAKE_STA_CHANGE 8u
+#define WAKE_LOW_LATENCY 16u
 #define CFG_MAX_BYTES (16u + RT_WLAN_CFG_INFO_MAX * sizeof(struct rt_wlan_cfg_info))
 #define OPEN_RETRY_LIMIT 2u
 #define SLEEP_HANDOFF_RETRY_LIMIT 3u
@@ -120,6 +122,9 @@ static int sleep_powersave = -1;
 static rt_err_t sleep_powersave_error;
 static unsigned sleep_powersave_attempts;
 static rt_tick_t sleep_powersave_retry_at;
+static unsigned low_latency_refs;
+static bool low_latency_active;
+static int low_latency_saved = -1;
 #define POWERSAVE_ATTEMPTS 3u
 static uint32_t operation_epoch;
 static wlan_operation_t active_operation;
@@ -451,6 +456,81 @@ static rt_err_t config_error(void)
         band_result ? band_result : ipv4_load_result;
 }
 
+static unsigned low_latency_refs_get(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    unsigned refs = low_latency_refs;
+    rt_hw_interrupt_enable(level);
+    return refs;
+}
+
+static bool sync_low_latency_powersave(unsigned *attempts)
+{
+    unsigned refs = low_latency_refs_get();
+    take();
+    bool eligible = enabled && !sleep_hold && capabilities.powersave && !hotspot.active;
+    bool has_sleep_ps = sleep_powersave >= 0;
+    give();
+    if (!eligible || reset_held() || system_reset_blocks_apps() || !driver_ready() ||
+        !rt_wlan_is_connected() || rt_wlan_ap_is_active())
+        return false;
+
+    if (refs > 0)
+    {
+        if (low_latency_active || *attempts >= POWERSAVE_ATTEMPTS) return false;
+        int cur = -1;
+        rt_err_t get_res = radio_control(RT_WLAN_CMD_GET_POWERSAVE, &cur);
+        if (get_res == RT_EOK && cur == 0)
+        {
+            *attempts = 0;
+            return false;
+        }
+        if (get_res != RT_EOK && get_res != -RT_ENOSYS)
+            return ++*attempts < POWERSAVE_ATTEMPTS;
+        rt_err_t set_res = rt_wlan_set_powersave(0);
+        if (set_res == RT_EOK)
+        {
+            low_latency_active = true;
+            low_latency_saved = has_sleep_ps ? -1 :
+                (get_res == RT_EOK ? cur : WLAN_STA_POWERSAVE_MAX_LEVEL);
+            *attempts = 0;
+            LOG_D("STA low-latency active (saved=%d)", low_latency_saved);
+            return false;
+        }
+        if (set_res == -RT_ENOSYS)
+        {
+            *attempts = POWERSAVE_ATTEMPTS;
+            return false;
+        }
+        return ++*attempts < POWERSAVE_ATTEMPTS;
+    }
+
+    if (!low_latency_active) return false;
+    if (low_latency_saved < 0)
+    {
+        /* Pre-sleep policy (restore_sleep_powersave) owns restoring the level. */
+        if (!has_sleep_ps)
+        {
+            low_latency_active = false;
+            *attempts = 0;
+        }
+        return false;
+    }
+    if (*attempts >= POWERSAVE_ATTEMPTS) return false;
+    int target = low_latency_saved;
+    rt_err_t set_res = rt_wlan_set_powersave(target);
+    if (set_res == RT_EOK || set_res == -RT_ENOSYS)
+    {
+        low_latency_active = false;
+        low_latency_saved = -1;
+        *attempts = 0;
+        if (set_res == RT_EOK)
+            LOG_D("STA low-latency released (restored=%d)", target);
+        return false;
+    }
+    return ++*attempts < POWERSAVE_ATTEMPTS;
+}
+
 static void restore_sleep_powersave(void)
 {
     take();
@@ -458,6 +538,7 @@ static void restore_sleep_powersave(void)
     uint32_t epoch = operation_epoch;
     bool restore = powersave >= 0 && sleep_powersave_attempts < POWERSAVE_ATTEMPTS &&
         enabled && !sleep_hold && !(hotspot.active && !hotspot.concurrent) &&
+        low_latency_refs_get() == 0 &&
         (!sleep_powersave_attempts ||
          rt_tick_get() - sleep_powersave_retry_at >= rt_tick_from_millisecond(5000));
     give();
@@ -482,6 +563,9 @@ static void enable_connected_powersave(unsigned *attempts)
     bool eligible = enabled && !sleep_hold && capabilities.powersave && !hotspot.active &&
         sleep_powersave < 0 && sleep_powersave_error == RT_EOK;
     give();
+#if defined(RT_USING_WIFI) && defined(AIC8800_USE_RT_WLAN)
+    if (low_latency_refs_get() > 0) return;
+#endif
     if (!eligible || reset_held() || system_reset_blocks_apps() || !driver_ready() ||
         !rt_wlan_is_connected() || rt_wlan_ap_is_active()) return;
 
@@ -872,6 +956,11 @@ static rt_err_t run_command(command_t *command)
     {
         rt_err_t result = rt_wlan_set_powersave(command->level);
         take(); sleep_powersave = -1; sleep_powersave_error = result; give();
+        if (result == RT_EOK)
+        {
+            low_latency_active = false;
+            low_latency_saved = -1;
+        }
         return result;
     }
     if (command->kind == CMD_IPV4)
@@ -900,6 +989,8 @@ static rt_err_t run_command(command_t *command)
             if (result == RT_EOK) result = finish_cfg_jobs();
             if (result == RT_EOK) result = rt_wlan_set_mode(RT_WLAN_DEVICE_STA_NAME, RT_WLAN_NONE);
             if (result != RT_EOK) return result;
+            low_latency_active = false;
+            low_latency_saved = -1;
         }
         else
         {
@@ -1109,7 +1200,7 @@ static void wlan_worker(void *parameter)
     (void)network_register_interface(NETWORK_WIFI, "w0");
     rt_err_t result = RT_EOK;
     bool ready_before = false, held_before = false;
-    unsigned off_retries = 0, powersave_attempts = 0;
+    unsigned off_retries = 0, powersave_attempts = 0, low_latency_attempts = 0;
     unsigned sleep_retries = 0;
     uint32_t sleep_retry_epoch = 0;
     open_retry_t open_retry = {0};
@@ -1120,6 +1211,7 @@ static void wlan_worker(void *parameter)
         bool ready = driver_ready();
         bool connected = ready && rt_wlan_is_connected();
         if (!connected || (received & WAKE_STA_CHANGE)) powersave_attempts = 0;
+        if (!connected || (received & (WAKE_STA_CHANGE | WAKE_LOW_LATENCY))) low_latency_attempts = 0;
         if (!radio_seen)
         {
             struct wlan_control_caps caps = {0};
@@ -1212,7 +1304,8 @@ static void wlan_worker(void *parameter)
                     sleep_capture = false;
                     sleep_reconnect = connected && !manual_disconnect;
                     if (sleep_reconnect) sleep_network = network_from_info(&info).id;
-                    sleep_powersave = powersave;
+                    sleep_powersave = low_latency_active ?
+                        (low_latency_saved >= 0 ? low_latency_saved : sleep_powersave) : powersave;
                     sleep_powersave_attempts = 0;
                 }
                 give();
@@ -1224,6 +1317,8 @@ static void wlan_worker(void *parameter)
             }
             else
             {
+                low_latency_active = false;
+                low_latency_saved = -1;
                 result = radio_control(WLAN_CTRL_PREPARE_DEEP, NULL);
                 if (sleeping && result != RT_EOK)
                     rt_kprintf("wlan: sleep handoff SDIO/power failed (%d)\n", result);
@@ -1270,6 +1365,9 @@ static void wlan_worker(void *parameter)
         if (command.kind == CMD_SCAN) auto_scan_finished();
         if (!apply) restore_sleep_powersave();
         memset(&command, 0, sizeof(command));
+        bool low_latency_retry = false;
+        if (access_result == RT_EOK && !held && !reset && !sleeping)
+            low_latency_retry = sync_low_latency_powersave(&low_latency_attempts);
         rt_err_t ip_result = RT_EOK;
         if (access_result == RT_EOK && ipv4_load_result == RT_EOK && !held && !sleeping)
         {
@@ -1326,11 +1424,12 @@ static void wlan_worker(void *parameter)
         give();
         if (auto_next && !rt_wlan_is_connected()) wake(WAKE_CHANGE);
         received = 0;
-        rt_int32_t wait = poll || retry_off || retry_sleep ? rt_tick_from_millisecond(500) :
+        rt_int32_t wait = poll || retry_off || retry_sleep || low_latency_retry ?
+            rt_tick_from_millisecond(500) :
             sample_radio ? rt_tick_from_millisecond(5000) : RT_WAITING_FOREVER;
         rt_int32_t open_wait = open_retry_wait(&open_retry, rt_tick_get());
         if (open_wait != RT_WAITING_FOREVER && (wait == RT_WAITING_FOREVER || open_wait < wait)) wait = open_wait;
-        (void)rt_event_recv(&wakeup, WAKE_CHANGE | WAKE_COMMAND | WAKE_STA_CHANGE,
+        (void)rt_event_recv(&wakeup, WAKE_CHANGE | WAKE_COMMAND | WAKE_STA_CHANGE | WAKE_LOW_LATENCY,
             RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, wait, &received);
         if (retry_off || retry_sleep)
         {
@@ -1565,6 +1664,29 @@ rt_err_t wlan_service_get_powersave(int *level)
     give(); return result;
 }
 
+void wlan_service_low_latency_acquire(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool edge = low_latency_refs == 0;
+    if (low_latency_refs != ~0u) ++low_latency_refs;
+    rt_hw_interrupt_enable(level);
+    if (edge) wake(WAKE_LOW_LATENCY);
+}
+
+void wlan_service_low_latency_release(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (low_latency_refs == 0)
+    {
+        rt_hw_interrupt_enable(level);
+        return;
+    }
+    --low_latency_refs;
+    bool edge = low_latency_refs == 0;
+    rt_hw_interrupt_enable(level);
+    if (edge) wake(WAKE_LOW_LATENCY);
+}
+
 rt_err_t wlan_service_set_ipv4(const wlan_ipv4_config_t *config)
 {
     if (!config) return -RT_EINVAL;
@@ -1774,6 +1896,8 @@ rt_err_t wlan_service_reset_result(void) { return RT_EOK; }
 bool wlan_service_reset_write_allowed(void) { return false; }
 rt_err_t wlan_service_set_powersave(int level) { (void)level; return -RT_ENOSYS; }
 rt_err_t wlan_service_get_powersave(int *level) { return level ? -RT_ENOSYS : -RT_EINVAL; }
+void wlan_service_low_latency_acquire(void) {}
+void wlan_service_low_latency_release(void) {}
 rt_err_t wlan_service_set_ipv4(const wlan_ipv4_config_t *config) { return config ? -RT_ENOSYS : -RT_EINVAL; }
 rt_err_t wlan_service_get_ipv4(wlan_ipv4_state_t *state)
 { if (!state) return -RT_EINVAL; memset(state, 0, sizeof(*state)); return -RT_ENOSYS; }
@@ -1807,3 +1931,6 @@ void wlan_service_snapshot_free(wlan_snapshot_t *out)
     if (!out) return;
     epd_app_free(out->networks); memset(out, 0, sizeof(*out));
 }
+
+RTM_EXPORT(wlan_service_low_latency_acquire);
+RTM_EXPORT(wlan_service_low_latency_release);

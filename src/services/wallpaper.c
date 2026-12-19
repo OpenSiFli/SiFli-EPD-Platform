@@ -13,6 +13,9 @@
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "src/misc/cache/instance/lv_image_header_cache.h"
 #include "../../modules/common/image/raster.h"
+#define jd_prepare wallpaper_jd_prepare
+#define jd_decomp wallpaper_jd_decomp
+#include "../../modules/common/image/third_party/tjpgd/epd_tjpgd.h"
 #include <dfs_posix.h>
 #include <errno.h>
 #include <string.h>
@@ -26,6 +29,7 @@
 #define FOLDER_MAGIC "EPD-WPF1\n"
 #define WALLPAPER_ELZ4_MAGIC 0x345A4C45u /* "ELZ4" little-endian */
 #define WALLPAPER_ELZ4_WIN 2048u         /* SF32LB57X EZIP sliding window limit */
+#define BUILTIN_JPEG_POOL_BYTES (20u * 1024u)
 _Static_assert(sizeof(WALLPAPER_SERVICE) <= RT_NAME_MAX, "wallpaper service name exceeds RT_NAME_MAX");
 
 typedef enum { JOB_LOAD, JOB_IMPORT, JOB_DEFAULT, JOB_FOLDER, JOB_ROTATE, JOB_PUBLISH_COVER } job_kind_t;
@@ -381,6 +385,149 @@ static bool decompress_record(const wallpaper_image_t *image, wallpaper_record_t
            record_valid(record, *size);
 }
 
+typedef struct
+{
+    const uint8_t *src;
+    size_t len, pos;
+    uint8_t *dst;
+    unsigned stride, width, height;
+} builtin_jpeg_ctx_t;
+
+static size_t builtin_jpeg_input(JDEC *jd, uint8_t *buf, size_t ndata)
+{
+    builtin_jpeg_ctx_t *ctx = (builtin_jpeg_ctx_t *)jd->device;
+    size_t avail = ctx->pos < ctx->len ? (ctx->len - ctx->pos) : 0u;
+    if (ndata > avail) ndata = avail;
+    if (buf && ndata) memcpy(buf, ctx->src + ctx->pos, ndata);
+    ctx->pos += ndata;
+    return ndata;
+}
+
+static int builtin_jpeg_output(JDEC *jd, void *bitmap_mcu, JRECT *rect)
+{
+    builtin_jpeg_ctx_t *ctx = (builtin_jpeg_ctx_t *)jd->device;
+    if (rect->right >= ctx->width || rect->bottom >= ctx->height) return 0;
+    const uint8_t *src = (const uint8_t *)bitmap_mcu;
+    unsigned rw = (unsigned)(rect->right - rect->left + 1u);
+    for (unsigned y = rect->top; y <= rect->bottom; ++y)
+    {
+        memcpy(ctx->dst + (size_t)y * ctx->stride + rect->left, src, rw);
+        src += rw;
+    }
+    return 1;
+}
+
+/* Decode the built-in monochrome baseline JPEG and quantize to exact 16-level
+ * E-Ink L8 (0, 17, ..., 255) via serpentine Floyd-Steinberg error diffusion
+ * reusing the freed TJpgDec pool (zero unsharp grit for silky paper gradients). */
+static bool decode_builtin_wallpaper(uint8_t *data, unsigned width, unsigned height, unsigned stride)
+{
+    size_t scratch_need = (size_t)(width + 2u) * 2u * sizeof(int16_t);
+    size_t pool_bytes = BUILTIN_JPEG_POOL_BYTES >= scratch_need ? BUILTIN_JPEG_POOL_BYTES : scratch_need;
+    JDEC *jdec = epd_app_alloc(sizeof(*jdec), EPD_APP_PSRAM);
+    void *pool = jdec ? epd_app_alloc(pool_bytes, EPD_APP_PSRAM) : NULL;
+    if (!pool)
+    {
+        epd_app_free(jdec);
+        return false;
+    }
+
+    builtin_jpeg_ctx_t ctx = {
+        .src = default_wallpaper_data,
+        .len = sizeof(default_wallpaper_data),
+        .pos = 0u,
+        .dst = data,
+        .stride = stride,
+        .width = width,
+        .height = height
+    };
+    bool ok = jd_prepare(jdec, builtin_jpeg_input, pool, pool_bytes, &ctx) == JDR_OK &&
+              jdec->width == width && jdec->height == height &&
+              jd_decomp(jdec, builtin_jpeg_output, 0) == JDR_OK;
+    epd_app_free(jdec);
+    if (!ok)
+    {
+        epd_app_free(pool);
+        return false;
+    }
+
+    int16_t *err_cur = (int16_t *)pool;
+    int16_t *err_nxt = err_cur + (width + 2u);
+    memset(err_cur, 0, (size_t)(width + 2u) * sizeof(*err_cur));
+    for (unsigned y = 0; y < height; ++y)
+    {
+        uint8_t *row = data + (size_t)y * stride;
+        memset(err_nxt, 0, (size_t)(width + 2u) * sizeof(*err_nxt));
+        if ((y & 1u) == 0u)
+        {
+            for (unsigned x = 0; x < width; ++x)
+            {
+                int px = (int)row[x];
+                if (px >= 254)
+                {
+                    row[x] = 255u;
+                    continue;
+                }
+                if (px <= 1)
+                {
+                    row[x] = 0u;
+                    continue;
+                }
+                int delta = err_cur[x + 1u];
+                int v = px + (delta >= 0 ? (delta + 8) / 16 : (delta - 8) / 16);
+                int vc = v < 0 ? 0 : (v > 255 ? 255 : v);
+                unsigned q = (unsigned)(vc + 8) / 17u;
+                int e = ((vc - (int)(q * 17u)) * 13) >> 4;
+                row[x] = (uint8_t)(q * 17u);
+                if (e)
+                {
+                    err_cur[x + 2u] = (int16_t)(err_cur[x + 2u] + e * 7);
+                    err_nxt[x]      = (int16_t)(err_nxt[x]      + e * 3);
+                    err_nxt[x + 1u] = (int16_t)(err_nxt[x + 1u] + e * 5);
+                    err_nxt[x + 2u] = (int16_t)(err_nxt[x + 2u] + e);
+                }
+            }
+        }
+        else
+        {
+            for (unsigned x = width; x-- > 0u;)
+            {
+                int px = (int)row[x];
+                if (px >= 254)
+                {
+                    row[x] = 255u;
+                    continue;
+                }
+                if (px <= 1)
+                {
+                    row[x] = 0u;
+                    continue;
+                }
+                int delta = err_cur[x + 1u];
+                int v = px + (delta >= 0 ? (delta + 8) / 16 : (delta - 8) / 16);
+                int vc = v < 0 ? 0 : (v > 255 ? 255 : v);
+                unsigned q = (unsigned)(vc + 8) / 17u;
+                int e = ((vc - (int)(q * 17u)) * 13) >> 4;
+                row[x] = (uint8_t)(q * 17u);
+                if (e)
+                {
+                    err_cur[x]      = (int16_t)(err_cur[x]      + e * 7);
+                    err_nxt[x + 2u] = (int16_t)(err_nxt[x + 2u] + e * 3);
+                    err_nxt[x + 1u] = (int16_t)(err_nxt[x + 1u] + e * 5);
+                    err_nxt[x]      = (int16_t)(err_nxt[x]      + e);
+                }
+            }
+        }
+        if (stride > width) memset(row + width, 0xff, stride - width);
+        int16_t *swap = err_cur;
+        err_cur = err_nxt;
+        err_nxt = swap;
+    }
+
+    epd_app_free(pool);
+    return true;
+}
+
 /* Decode only for a visible wallpaper view directly into native L8 (GRAY8)
  * so EPIC can overwrite the display buffer with zero alpha blending. */
 static wallpaper_bitmap_t *bitmap_create(const wallpaper_image_t *image)
@@ -397,40 +544,38 @@ static wallpaper_bitmap_t *bitmap_create(const wallpaper_image_t *image)
     if (!bitmap->allocation) { epd_app_free(bitmap); return NULL; }
     uint8_t *data = (uint8_t *)RT_ALIGN((uintptr_t)bitmap->allocation, 32);
     memset(data, 0xFF, bytes);
-    size_t size;
-    size_t packed = (size_t)(DEFAULT_WALLPAPER_WIDTH / 8u) * DEFAULT_WALLPAPER_HEIGHT;
-    bool decoded = false;
     if (image)
     {
+        size_t size;
         wallpaper_record_t *record = (wallpaper_record_t *)data;
-        decoded = decompress_record(image, record, capacity, &size) && record->custom == 1;
-    }
-    else
-    {
-        decoded = decompress_elz4(default_wallpaper_data, sizeof(default_wallpaper_data),
-                                  data, capacity, &size) && size == packed;
-    }
-    if (!decoded)
-    { epd_app_free(bitmap->allocation); epd_app_free(bitmap); return NULL; }
-    /* Save the first 12 packed bytes (24 pixels) on stack so backwards in-place
-     * expansion from data[12 + index/2] -> data[y * stride + x] never overlaps. */
-    uint8_t head[sizeof(wallpaper_record_t)];
-    if (image) memcpy(head, data + sizeof(wallpaper_record_t), sizeof(head));
-    for (unsigned y = height; y-- > 0;)
-    {
-        uint8_t *row = data + (size_t)y * stride;
-        for (unsigned x = width; x-- > 0;)
+        if (!decompress_record(image, record, capacity, &size) || record->custom != 1)
         {
-            size_t index = (size_t)y * width + x;
-            if (image)
+            epd_app_free(bitmap->allocation);
+            epd_app_free(bitmap);
+            return NULL;
+        }
+        /* Save the first 12 packed bytes (24 pixels) on stack so backwards in-place
+         * expansion from data[12 + index/2] -> data[y * stride + x] never overlaps. */
+        uint8_t head[sizeof(wallpaper_record_t)];
+        memcpy(head, data + sizeof(wallpaper_record_t), sizeof(head));
+        for (unsigned y = height; y-- > 0;)
+        {
+            uint8_t *row = data + (size_t)y * stride;
+            for (unsigned x = width; x-- > 0;)
             {
+                size_t index = (size_t)y * width + x;
                 uint8_t byte = index < sizeof(head) * 2u ? head[index / 2u] : data[sizeof(wallpaper_record_t) + index / 2u];
                 unsigned gray = (byte >> (index % 2u ? 0 : 4)) & 15u;
                 row[x] = (uint8_t)(gray * 17u);
             }
-            else row[x] = data[index / 8u] & (0x80u >> (index % 8u)) ? 255u : 0u;
+            memset(row + width, 0xff, stride - width);
         }
-        memset(row + width, 0xff, stride - width);
+    }
+    else if (!decode_builtin_wallpaper(data, width, height, stride))
+    {
+        epd_app_free(bitmap->allocation);
+        epd_app_free(bitmap);
+        return NULL;
     }
     bitmap->image.header.magic = LV_IMAGE_HEADER_MAGIC;
     bitmap->image.header.cf = LV_COLOR_FORMAT_L8;

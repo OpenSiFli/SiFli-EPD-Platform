@@ -109,6 +109,10 @@ bool wlan_network_id_equal(const wlan_network_id_t *a, const wlan_network_id_t *
 /* STA only: 0 disables module low power; 1 enables clock gating. */
 rt_err_t wlan_service_set_powersave(int level);
 rt_err_t wlan_service_get_powersave(int *level);
+/* Refcounted STA low-latency lease: temporarily disables Wi-Fi powersave while
+ * latency-sensitive network I/O is in flight without altering saved policy. */
+void wlan_service_low_latency_acquire(void);
+void wlan_service_low_latency_release(void);
 rt_err_t wlan_service_set_ipv4(const wlan_ipv4_config_t *config);
 rt_err_t wlan_service_get_ipv4(wlan_ipv4_state_t *state);
 rt_err_t wlan_service_hotspot_start(const char *ssid, const char *password, unsigned channel);

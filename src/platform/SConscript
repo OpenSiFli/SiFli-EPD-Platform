@@ -16,6 +16,8 @@ group = DefineGroup('platform_memory', src, depend=['EPD_USE_LVGL'],
                     (['-Wl,--wrap=rt_system_power_manager'] if GetDepend('RT_USING_PM') else []) +
                     (['-Wl,--wrap=lv_font_tiny_init'] if GetDepend('LV_USE_TINY_TTF') else []) +
                     (['-Wl,--wrap=littlevgl2rtt_fps_init'] if GetDepend('LVGL_V9') else []) +
+                    (['-Wl,--wrap=lv_draw_epic_label,--wrap=drv_epic_commit_op']
+                     if GetDepend('LVGL_V9') and GetDepend('DRV_EPIC_NEW_API') else []) +
                     (['-Wl,--wrap=dlmodule_symbol_find'] if GetDepend('RT_USING_MODULE') else []) +
                     (['-Wl,--wrap=port_app_sche_task_create,--wrap=port_app_sche_task_del'
                       ',--wrap=app_schedule_init'

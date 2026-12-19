@@ -38,6 +38,7 @@
 #include <drivers/mmcsd_core.h>
 #endif
 #include "platform/epd_pcm_output.h"
+#include "services/sleep_guard.h"
 #define EPD_SCAN_DVFS 1
 #endif
 #endif
@@ -132,9 +133,16 @@ static void dvfs_unlock_buses(void)
 #endif
 }
 
+static bool dvfs_work_active(void)
+{
+    sleep_guard_snapshot_t guard;
+    sleep_guard_snapshot(&guard);
+    return guard.held_count > guard.draining_count;
+}
+
 static bool dvfs_try_enter(uint8_t mode, uint32_t expected_hz)
 {
-    if (!dvfs_enabled || epd_audio_is_active()) return false;
+    if (!dvfs_enabled || epd_audio_is_active() || dvfs_work_active()) return false;
     dvfs_lock_buses();
     bool ok = false;
     uint8_t cur = rt_pm_run_mode_get();
@@ -605,7 +613,7 @@ static void finish_power_off(rt_tick_t vcom_disabled_at, bool keep_standby)
 #ifdef EPD_SCAN_DVFS
     bool was_discharge_dvfs = discharge_dvfs_active;
     discharge_dvfs_active = false;
-    if (was_discharge_dvfs && epd_audio_is_active())
+    if (was_discharge_dvfs && (epd_audio_is_active() || dvfs_work_active()))
         dvfs_restore_high();
 #endif
     BSP_EPD_BusIdle();

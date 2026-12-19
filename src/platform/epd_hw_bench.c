@@ -1,5 +1,5 @@
 #include <rtthread.h>
-#ifdef EPD_DEBUG_CONSOLE
+#if defined(EPD_DEBUG_CONSOLE) && defined(EPD_HW_BENCH)
 
 #include <finsh.h>
 #include <string.h>

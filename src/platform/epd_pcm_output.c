@@ -274,8 +274,9 @@ bool epd_pcm_output_route_changed(epd_pcm_output_t *output)
 
 static bool route_lost(epd_pcm_output_t *output)
 {
-    return output->lost || output->suspended || get_server_current_device() !=
-        (output->a2dp ? AUDIO_DEVICE_A2DP_SINK : AUDIO_DEVICE_SPEAKER);
+    audio_device_e cur = (audio_device_e)get_server_current_device();
+    return output->lost || output->suspended ||
+        (cur != AUDIO_DEVICE_SPEAKER && cur != AUDIO_DEVICE_A2DP_SINK);
 }
 
 static void record_drain_padding(epd_pcm_output_t *output, const void *pcm,
@@ -538,7 +539,7 @@ int epd_pcm_output_drain_step(epd_pcm_output_t *output, uint32_t now_ms)
         output->settle_until = now_ms + (cached * 1000u + bytes_per_second - 1u) / bytes_per_second +
             (output->a2dp ? EPD_PCM_A2DP_PIPELINE_MS : EPD_PCM_SPEAKER_PIPELINE_MS);
 #endif
-        audio_server_set_speaker_tx_draining();
+        if (!output->a2dp) audio_server_set_speaker_tx_draining();
         output->drain_phase = 3;
     }
     if ((int32_t)(now_ms - output->settle_until) < 0) return 0;
@@ -550,6 +551,7 @@ uint32_t epd_pcm_output_cached_ms(epd_pcm_output_t *output)
 {
     uint32_t milliseconds = 0;
     if (!output || !output->client) return 0;
+    if (output->controlled && (route_lost(output) || epd_pcm_output_route_changed(output))) return 0;
     audio_ioctl(output->client, AUDIO_IOCTL_FLUSH_TIME_MS, &milliseconds);
     return milliseconds;
 }

@@ -105,6 +105,9 @@ epd_memory_result_t app_background_unbind(epd_memory_owner_t owner);
  * installation must keep the record's stop intent. Pending schedules refuse
  * retirement; old nonzero schedule generations remain invalid after reuse. */
 bool app_background_forget(const char *id);
+/* Authorize an unloaded/reclaimed background service (including one with a
+ * pending scheduled timer) to restart on the next catalog discovery pass. */
+bool app_background_wake(const char *id);
 epd_memory_result_t app_background_foreground(epd_memory_owner_t owner, bool foreground);
 epd_memory_result_t app_background_snapshot(epd_memory_owner_t owner,
                                            epd_app_background_snapshot_t *out);

@@ -281,6 +281,33 @@ bool app_background_forget(const char *id)
     return removed;
 }
 
+bool app_background_wake(const char *id)
+{
+    if (!id || !*id) return false;
+    rt_base_t guard = rt_hw_interrupt_disable();
+    background_app_t *app = background_find_id(id);
+    bool woken = false;
+    if (app) {
+        if (app->state.owner == EPD_MEMORY_OWNER_INVALID) {
+            app->allowed = true;
+            app->scheduled = false;
+            app->schedule_dispatched = false;
+            app->schedule_attempt = 0;
+            app->require_network = false;
+            woken = true;
+        } else if (app->state.stopping) {
+            app->next_enter = true;
+            app->scheduled = false;
+            app->schedule_dispatched = false;
+            app->schedule_attempt = 0;
+            app->require_network = false;
+            woken = true;
+        }
+    }
+    rt_hw_interrupt_enable(guard);
+    return woken;
+}
+
 epd_memory_result_t app_background_snapshot(epd_memory_owner_t owner,
                                            epd_app_background_snapshot_t *out)
 {

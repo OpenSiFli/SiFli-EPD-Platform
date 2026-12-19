@@ -25,7 +25,7 @@ struct epd_activity_work {
     void *wake_context;
     epd_resource_kind_t kind;
     unsigned references;
-    bool closing, settled, resumable, paused;
+    bool closing, settled, resumable, paused, nested;
 };
 static epd_activity_work_t *retiring, *live;
 static const uint8_t client_key = 0;
@@ -188,7 +188,11 @@ void epd_activity_work_close(epd_activity_work_t *work)
     if (!work) return;
     rt_base_t level = rt_hw_interrupt_disable();
     if (work->closing) { rt_hw_interrupt_enable(level); return; }
-    if (--work->references) { rt_hw_interrupt_enable(level); return; }
+    if (--work->references) {
+        if (work->references == 1u) work->nested = false;
+        rt_hw_interrupt_enable(level);
+        return;
+    }
     work->closing = true;
     rt_hw_interrupt_enable(level);
     if (work->credit != EPD_MEMORY_OWNER_INVALID)
@@ -401,6 +405,43 @@ epd_activity_work_t *epd_activity_work_open(size_t psram, size_t sram)
     if (!epd_memory_backend_find(&app_image_psram_memheap, &psram_backend)) return NULL;
     (void)epd_resource_runtime_sram_backend(&sram_backend);
     if (sram && sram_backend == EPD_MEMORY_BACKEND_NONE) return NULL;
+    /* Reuse an already-entered parent credit instead of opening a child activity
+     * that double-reserves SRAM or deadlocks while parent executions are active. */
+    epd_memory_credit_t cur = epd_memory_credit_current();
+    if (cur != EPD_MEMORY_OWNER_INVALID) {
+        rt_base_t level = rt_hw_interrupt_disable();
+        epd_activity_work_t *parent = live;
+        while (parent) {
+            if (parent->credit == cur && !parent->closing && !parent->paused &&
+                !parent->settled && parent->psram == psram_backend &&
+                (!sram || parent->sram == sram_backend) &&
+                parent->references != UINT32_MAX) {
+                ++parent->references;
+                parent->nested = true;
+                break;
+            }
+            parent = parent->live_next;
+        }
+        rt_hw_interrupt_enable(level);
+        if (parent) {
+            epd_resource_activity_snapshot_t state;
+            epd_memory_credit_snapshot_t snap;
+            if ((!parent->group || app_background_group_accepting(parent->group)) &&
+                epd_resource_activity_get(parent->activity, &state) == EPD_RESOURCE_OK &&
+                state.state == EPD_RESOURCE_ADMITTED && state.credit == cur &&
+                epd_memory_credit_get(cur, &snap) && snap.state == EPD_MEMORY_CREDIT_LIVE) {
+                size_t additional[EPD_MEMORY_BACKEND_COUNT] = {0};
+                if (psram > snap.unused[psram_backend])
+                    additional[psram_backend] = psram - snap.unused[psram_backend];
+                if (sram && sram > snap.unused[sram_backend])
+                    additional[sram_backend] = sram - snap.unused[sram_backend];
+                if ((!additional[psram_backend] && (!sram || !additional[sram_backend])) ||
+                    epd_memory_credit_expand(cur, additional) == EPD_MEMORY_OK)
+                    return parent;
+            }
+            epd_activity_work_close(parent);
+        }
+    }
     epd_memory_owner_t owner = epd_memory_scope_create_trusted(epd_memory_owner_current(), EPD_MEMORY_SCOPE_TASK);
     if (owner == EPD_MEMORY_OWNER_INVALID) return NULL;
     epd_memory_owner_t previous = epd_memory_owner_enter_trusted(owner);
@@ -539,8 +580,14 @@ bool epd_activity_work_replenish(epd_activity_work_t *work)
 
 bool epd_activity_work_trim(epd_activity_work_t *work)
 {
+    if (!work) return false;
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool shared = work->closing || work->paused || work->nested ||
+                  (work->resumable && work->references > 1u);
+    rt_hw_interrupt_enable(level);
+    if (shared) return false;
     epd_memory_credit_snapshot_t credit;
-    if (!work || work->paused || epd_activity_work_ready(work) != 1 ||
+    if (epd_activity_work_ready(work) != 1 ||
         !epd_memory_credit_get(work->credit, &credit) || credit.state != EPD_MEMORY_CREDIT_LIVE)
         return false;
     for (unsigned b = 0; b < EPD_MEMORY_BACKEND_COUNT; ++b)
@@ -583,7 +630,11 @@ static bool wait_state(epd_activity_work_t *work, epd_resource_activity_state_t 
 }
 bool epd_activity_work_pause(epd_activity_work_t *work)
 {
-    if (!work || !work->resumable || work->closing || !can_wait()) return false;
+    if (!work || !can_wait()) return false;
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool busy = !work->resumable || work->closing || work->references > 1u;
+    rt_hw_interrupt_enable(level);
+    if (busy) return false;
     epd_memory_owner_t previous = epd_memory_owner_enter_trusted(work->owner);
     if (previous == EPD_MEMORY_OWNER_INVALID) return false;
     int result = epd_resource_activity_pause(work->activity);

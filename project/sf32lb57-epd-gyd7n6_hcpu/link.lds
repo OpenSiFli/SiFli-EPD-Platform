@@ -230,6 +230,10 @@ SECTIONS
     /* Both pixel preparation paths execute from the mapped resource region. */
     *epd_e0470a03.o (.text.epd_display_prepare_chunk .text.epd_display_prepare_landscape
                    .text.epd_gray_prepare_rgb565_native*)
+    /* Built-in fallback font kerning tables are immutable resources. */
+    *lv_font_montserrat_28.o(.rodata.kern_class_values)
+    *lv_font_montserrat_24.o(.rodata.kern_class_values)
+    *lv_font_montserrat_20.o(.rodata.kern_left_class_mapping .rodata.kern_right_class_mapping)
 
   } > ROM2
 
