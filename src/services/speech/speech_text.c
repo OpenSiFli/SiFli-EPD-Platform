@@ -87,62 +87,99 @@ static bool whitespace(uint32_t c)
            c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
 }
 
-speech_text_result_t speech_text_unit(const char *text, size_t len, bool finished, size_t *bytes)
+static bool first_unit_break(const char *text, size_t bytes, size_t at, uint32_t c,
+                             size_t chars, bool finished, bool url)
 {
-    if (!bytes || (!text && len)) return SPEECH_TEXT_INVALID;
-    *bytes = 0;
+    if (c == 0xff1a || c == 0xff1b || (c == ';' && !url)) return chars >= 16u;
+    if (c == 0xff0c) return chars >= 36u;
+    if (c == ',' && !url && chars >= 36u) {
+        /* Avoid splitting inside grouped numbers such as 1,000,000. */
+        bool prev_digit = at > 0 && text[at - 1] >= '0' && text[at - 1] <= '9';
+        bool next_digit = at + 1 < bytes && text[at + 1] >= '0' && text[at + 1] <= '9';
+        if (prev_digit && (next_digit || (at + 1 == bytes && !finished))) return false;
+        return true;
+    }
+    return false;
+}
+
+speech_text_result_t speech_text_unit_ex(const char *text, size_t bytes, bool finished,
+                                         bool first_unit, size_t *consumed)
+{
+    if (!consumed || (!text && bytes)) return SPEECH_TEXT_INVALID;
+    *consumed = 0;
+    const size_t min_merge = first_unit ? 16u : 80u;
+    const size_t soft_cap = first_unit ? 80u : 160u;
+    const size_t hard_cap = 512u; /* EPD_SPEECH_UNIT_CHARACTERS */
     size_t at = 0, chars = 0, boundary = 0, word = 0;
     /* Paragraph separators can arrive after the preceding unit was submitted.
      * Consume them even before finish, without billing an empty utterance. */
-    while (at < len) {
+    while (at < bytes) {
         uint32_t c;
-        int n = decode(text + at, len - at, &c);
+        int n = decode(text + at, bytes - at, &c);
         if (n <= 0) return SPEECH_TEXT_INVALID;
         if (!whitespace(c)) break;
         at += (size_t)n;
     }
-    if (at) { *bytes = at; return SPEECH_TEXT_SKIP; }
-    bool pending = false;
-    while (at < len) {
+    if (at) { *consumed = at; return SPEECH_TEXT_SKIP; }
+    bool pending = false, pending_cjk = false;
+    while (at < bytes) {
         uint32_t c;
-        int n = decode(text + at, len - at, &c);
+        int n = decode(text + at, bytes - at, &c);
         if (n <= 0) return SPEECH_TEXT_INVALID;
         /* Include closing punctuation in the same utterance. */
         if (pending && !closer(c) && !punctuation(c)) {
             boundary = at;
-            if (chars >= 80) { *bytes = boundary; return SPEECH_TEXT_READY; }
+            if (chars >= min_merge) { *consumed = boundary; return SPEECH_TEXT_READY; }
             pending = false;
+            pending_cjk = false;
         }
         ++chars;
-        if (chars > 512) {
-            if (boundary) { *bytes = boundary; return SPEECH_TEXT_READY; }
+        if (chars > hard_cap) {
+            if (boundary) { *consumed = boundary; return SPEECH_TEXT_READY; }
             return SPEECH_TEXT_LONG;
         }
         bool url = url_token(text, word, at);
-        bool stop = c == 0x3002 || c == 0xff01 || c == 0xff1f || c == '!' || c == '?' || c == '\n';
-        if (url && c < 128 && c != '\n') stop = false;
+        bool cjk_stop = c == 0x3002 || c == 0xff01 || c == 0xff1f;
+        bool stop = cjk_stop || c == '!' || c == '?';
+        if (url && c < 128) stop = false;
         if (c == '.') {
             /* A dot inside a number, host, email or abbreviation is not a
              * sentence end. A trailing dot needs one lookahead or finish. */
             size_t look = at + (size_t)n;
-            while (look < len) {
+            while (look < bytes) {
                 uint32_t next;
-                int width = decode(text + look, len - look, &next);
+                int width = decode(text + look, bytes - look, &next);
                 if (width <= 0 || !closer(next)) break;
                 look += (size_t)width;
             }
-            bool next_space = look < len && (text[look] == ' ' || text[look] == '\n' || text[look] == '\r');
-            bool last = look == len && finished;
+            bool next_space = look < bytes && (text[look] == ' ' || text[look] == '\n' || text[look] == '\r');
+            bool last = look == bytes && finished;
             size_t word_len = at - word;
             stop = (next_space || last) && !url && !abbreviation(text + word, word_len);
         }
+        bool confirm = c == '\n' ||
+                       (first_unit && first_unit_break(text, bytes, at, c, chars, finished, url));
         at += (size_t)n;
         if (c == ' ' || c == '\n' || c == '\r' || c == '\t') word = at;
-        if (stop) pending = true;
+        if (confirm) {
+            boundary = at;
+            pending = false;
+            pending_cjk = false;
+            if (chars >= min_merge) { *consumed = boundary; return SPEECH_TEXT_READY; }
+        } else if (stop) {
+            pending = true;
+            pending_cjk = cjk_stop;
+        }
         if (pending && closer(c)) continue;
-        if (chars >= 160 && boundary) { *bytes = boundary; return SPEECH_TEXT_READY; }
+        if (chars >= soft_cap && boundary) { *consumed = boundary; return SPEECH_TEXT_READY; }
     }
-    if (finished) { *bytes = len; return len ? SPEECH_TEXT_READY : SPEECH_TEXT_WAIT; }
-    if (boundary) { *bytes = boundary; return SPEECH_TEXT_READY; }
+    if (finished) { *consumed = bytes; return bytes ? SPEECH_TEXT_READY : SPEECH_TEXT_WAIT; }
+    if (boundary) { *consumed = boundary; return SPEECH_TEXT_READY; }
+    if (pending && pending_cjk) { *consumed = bytes; return SPEECH_TEXT_READY; }
     return SPEECH_TEXT_WAIT;
+}
+
+speech_text_result_t speech_text_unit(const char *text, size_t bytes, bool finished, size_t *consumed)
+{
+    return speech_text_unit_ex(text, bytes, finished, false, consumed);
 }

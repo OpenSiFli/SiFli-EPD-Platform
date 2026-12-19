@@ -50,6 +50,10 @@ bool sp_server_error(speech_provider_session_t *s, int64_t code, const char *nam
                  (s->kind == EPD_SPEECH_TTS && code == 10002)) error = EPD_SPEECH_BUSY;
         else if ((s->kind == EPD_SPEECH_ASR && code == 4008) || code == 10004 || code == 20003) error = EPD_SPEECH_TIMEOUT;
         else if (s->kind == EPD_SPEECH_TTS && code == 10007) error = EPD_SPEECH_TEXT_TOO_LONG;
+    } else if (s->provider == SPEECH_DOUBAO) {
+        if (code == 45000010 || code == 45000011 || code == 45000030) error = EPD_SPEECH_AUTH;
+        else if (code == 45000292) error = EPD_SPEECH_QUOTA;
+        else if (code == 55000031) error = EPD_SPEECH_BUSY;
     } else if (name) {
         if (strstr(name, "InvalidApiKey") || strstr(name, "Unauthorized") || strstr(name, "AccessDenied") ||
             strstr(name, "Authentication") || strstr(name, "Forbidden")) error = EPD_SPEECH_AUTH;
@@ -239,6 +243,57 @@ end:
     }
     s->submitted = false; *out = s; return EPD_SPEECH_OK;
 }
+epd_speech_error_t speech_provider_reuse(speech_provider_session_t *s, speech_failure_t *failure)
+{
+    speech_failure_t invalid = {0};
+    if (failure) memset(failure, 0, sizeof(*failure));
+    if (!s || s->provider != SPEECH_DOUBAO || s->kind != EPD_SPEECH_TTS ||
+        !s->transport || !s->ws || !s->connection_ready || !s->done || s->closed || s->failure.error) {
+        sp_fail(&invalid, EPD_SPEECH_INVALID, "reuse-invalid", 0);
+        if (failure) *failure = invalid;
+        return invalid.error;
+    }
+    memset(&s->failure, 0, sizeof(s->failure));
+    s->opened = speech_now_ms();
+    s->submitted_at = 0;
+    s->progress = 0;
+    s->finished_at = 0;
+    s->guard.deadline = s->opened + SP_OPEN_MS;
+    s->ready = false;
+    s->submitted = false;
+    s->finished = false;
+    s->done = false;
+    s->pcm_bytes = 0;
+    s->pcm_odd = false;
+    s->pcm_tail = 0;
+    s->session_started = true;
+    s->json_used = 0;
+    s->binary_used = 0;
+    s->binary_need = 0;
+    s->binary_payload = 0;
+    s->binary_received = 0;
+    s->binary_type = 0;
+    s->binary_event = 0;
+    s->binary_error = 0;
+    if (!sp_check(&s->guard) || !sp_transport_route(s->transport, &s->guard) || !sp_uuid(s, s->id)) goto fail;
+    if (!sp_doubao_start(s, true)) goto fail;
+    while (!s->ready && deadlines(s)) {
+        if (sp_ws_poll(s->ws, 20, &s->guard, received, s) < 0) {
+            s->closed = true;
+            sp_fail(&s->failure, EPD_SPEECH_CONNECT, "reuse-ready-closed", 0);
+            break;
+        }
+    }
+    if (s->ready && !s->failure.error) {
+        s->submitted = false;
+        return EPD_SPEECH_OK;
+    }
+fail:
+    if (!s->failure.error) sp_protocol(s, "reuse-ready-missing");
+    s->closed = true;
+    if (failure) *failure = s->failure;
+    return s->failure.error;
+}
 epd_speech_error_t speech_provider_audio(speech_provider_session_t *s, const void *pcm, size_t bytes)
 {
     if (!s || s->kind != EPD_SPEECH_ASR || !pcm || !bytes || bytes > 6400 || (bytes & 1u)) return EPD_SPEECH_INVALID;
@@ -261,7 +316,8 @@ epd_speech_error_t speech_provider_text(speech_provider_session_t *s, const char
     char *quoted = speech_alloc(capacity);
     if (!quoted) return sp_fail(&s->failure, EPD_SPEECH_NO_MEMORY, "text-quote-alloc", 0);
     if (!sp_json_quote(text, bytes, quoted, capacity)) {
-        speech_free(quoted); return sp_fail(&s->failure, EPD_SPEECH_INVALID, "text-quote", 0);
+        sp_wipe(quoted, capacity); speech_free(quoted);
+        return sp_fail(&s->failure, EPD_SPEECH_INVALID, "text-quote", 0);
     }
     s->submitted = true; s->submitted_at = s->progress = speech_now_ms();
     set_deadline(s, SP_PROGRESS_MS);
@@ -292,7 +348,10 @@ epd_speech_error_t speech_provider_poll(speech_provider_session_t *s, uint32_t w
     if (wait_ms > SP_PROGRESS_MS) wait_ms = SP_PROGRESS_MS;
     set_deadline(s, SP_PROGRESS_MS);
     int r = sp_ws_poll(s->ws, wait_ms, &s->guard, received, s);
-    if (r < 0 && !s->failure.error) sp_fail(&s->failure, EPD_SPEECH_CONNECT, "task-closed", 0);
+    if (r < 0) {
+        s->closed = true;
+        if (!s->failure.error) sp_fail(&s->failure, EPD_SPEECH_CONNECT, "task-closed", 0);
+    }
     (void)deadlines(s); *done = s->done && !s->failure.error; return s->failure.error;
 }
 void speech_provider_failure(speech_provider_session_t *s, speech_failure_t *out)
@@ -300,13 +359,15 @@ void speech_provider_failure(speech_provider_session_t *s, speech_failure_t *out
 void speech_provider_close(speech_provider_session_t *s)
 {
     if (!s) return;
-    if (!s->failure.error && !(s->guard.cancel && s->guard.cancel(s->guard.user))) {
-        s->guard.deadline = speech_now_ms() + SP_CLOSE_MS - 50u;
+    if (!s->closed && !s->failure.error && !(s->guard.cancel && s->guard.cancel(s->guard.user))) {
+        uint32_t close_ms = s->done ? 120u : (SP_CLOSE_MS - 50u);
+        s->guard.deadline = speech_now_ms() + close_ms;
         if (s->provider == SPEECH_DOUBAO && s->connection_ready) {
             if (!s->done && s->ready) (void)sp_doubao_send(s, 101, NULL);
             (void)sp_doubao_send(s, 2, NULL);
         }
         sp_ws_close(s->ws, &s->guard);
     }
+    s->closed = true;
     destroy(s);
 }

@@ -28,6 +28,7 @@ void sp_wipe(void *p, size_t n);
 void sp_safe_id(char *out, size_t capacity, const char *p, size_t n);
 bool sp_transport_new(sp_transport **out, sp_guard *g);
 bool sp_transport_connect(sp_transport *t, const char *host, sp_guard *g);
+bool sp_transport_wait(sp_transport *t, bool want_write, uint32_t timeout_ms, sp_guard *g);
 int sp_transport_read(sp_transport *t, void *data, size_t n);
 int sp_transport_write(sp_transport *t, const void *data, size_t n);
 bool sp_transport_random(sp_transport *t, void *data, size_t n);

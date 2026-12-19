@@ -16,6 +16,7 @@ typedef struct {
 epd_speech_error_t speech_provider_open(const speech_account_t *account, epd_speech_kind_t kind,
     epd_speech_language_t language, speech_cancel_fn cancel, void *cancel_user,
     const speech_provider_sink_t *sink, speech_provider_session_t **out, speech_failure_t *failure);
+epd_speech_error_t speech_provider_reuse(speech_provider_session_t *session, speech_failure_t *failure);
 epd_speech_error_t speech_provider_audio(speech_provider_session_t *session, const void *pcm, size_t bytes);
 epd_speech_error_t speech_provider_text(speech_provider_session_t *session, const char *text, size_t bytes);
 epd_speech_error_t speech_provider_finish(speech_provider_session_t *session);

@@ -15,7 +15,7 @@ struct speech_provider_session {
     char id[37], voice[128];
     unsigned rate100;
     uint32_t opened, submitted_at, progress, finished_at, last_sentence;
-    bool ready, submitted, finished, done, have_final, connection_ready, session_started;
+    bool ready, submitted, finished, done, closed, have_final, connection_ready, session_started;
     bool pcm_odd;
     unsigned char pcm_tail;
     size_t pcm_bytes;

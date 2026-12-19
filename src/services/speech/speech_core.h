@@ -31,7 +31,7 @@ typedef struct speech_session {
     sleep_guard_owner_t sleep;
     bool cancelled, owner_stopping, worker_running, finished, pause;
     bool state_pending, writable_pending, terminal_taken, completed;
-    bool network_busy, output_busy, output_done, text_blocked, pause_confirmed, resume_requested, resume_busy;
+    bool network_busy, connection_open, output_busy, output_done, text_blocked, pause_confirmed, resume_requested, resume_busy;
     epd_speech_error_t output_error;
     char *text;
     size_t text_used;

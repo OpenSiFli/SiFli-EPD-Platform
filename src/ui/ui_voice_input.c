@@ -18,12 +18,12 @@
 /* UI state lives on the GUI thread; speech workers only publish owned events. */
 static struct {
     lv_obj_t *target, *screen, *panel, *status, *preview, *time;
-    lv_obj_t *record, *record_icon, *keyboard, *close;
+    lv_obj_t *record, *record_icon, *record_label, *keyboard, *close;
     epd_service_t *owner;
     speech_input_t input;
     char *draft, *committed;
     uint32_t target_id, scale, locale, last_paint;
-    bool initialized, blocked, dirty, return_keyboard, rejected;
+    bool initialized, blocked, dirty, return_keyboard, rejected, holding, too_short;
 } voice;
 
 static void render(bool force);
@@ -192,32 +192,65 @@ static lv_obj_t *label(lv_obj_t *parent)
     return object;
 }
 
-enum { CLOSE, RECORD, KEYBOARD };
+enum { CLOSE, KEYBOARD };
 static void control(lv_event_t *event)
 {
     unsigned action = (unsigned)(uintptr_t)lv_event_get_user_data(event);
     if (action == CLOSE) { ui_voice_input_close(); return; }
     if (action == KEYBOARD) {
+        voice.holding = false;
         if (voice.input.active && voice.input.accepting) {
             voice.return_keyboard = true;
-            speech_input_finish(&voice.input);
-        } else ui_voice_input_close();
-    } else if (voice.input.active) {
-        if (voice.input.accepting && voice.input.snapshot.state != EPD_SPEECH_FINALIZING)
-            speech_input_finish(&voice.input);
-    } else {
+            if (voice.input.snapshot.state == EPD_SPEECH_PREPARING)
+                speech_input_cancel(&voice.input);
+            else if (voice.input.snapshot.state != EPD_SPEECH_FINALIZING)
+                speech_input_finish(&voice.input);
+        } else {
+            ui_voice_input_close();
+            return;
+        }
+    }
+    voice.dirty = true;
+    render(true);
+}
+
+static void record_event(lv_event_t *event)
+{
+    lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_PRESSED) {
+        if (voice.holding || voice.blocked || !editable(voice.target) || voice.input.active)
+            return;
         epd_speech_request_t request = {0};
-        request.struct_size = sizeof(request); request.version = EPD_SPEECH_VERSION;
+        request.struct_size = sizeof(request);
+        request.version = EPD_SPEECH_VERSION;
         request.language = EPD_SPEECH_ZH_EN;
         snprintf(request.title, sizeof(request.title), "%s", epd_get_str(voice_title));
         voice.committed[0] = 0;
         voice.rejected = false;
+        voice.too_short = false;
         voice.return_keyboard = false;
-        if (editable(voice.target) && !voice.blocked)
-            speech_input_start(&voice.input, voice.owner, &request, voice.target_id);
+        epd_speech_error_t err = speech_input_start(&voice.input, voice.owner, &request, voice.target_id);
+        voice.holding = (err == EPD_SPEECH_OK);
+        voice.dirty = true;
+        render(true);
+        return;
     }
-    voice.dirty = true;
-    render(true);
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (!voice.holding) return;
+        voice.holding = false;
+        speech_input_refresh(&voice.input);
+        if (voice.input.active && voice.input.accepting) {
+            if (voice.input.snapshot.state == EPD_SPEECH_PREPARING) {
+                /* Finger lifted before ASR connection & microphone opened (0 audio). */
+                voice.too_short = true;
+                speech_input_cancel(&voice.input);
+            } else if (voice.input.snapshot.state != EPD_SPEECH_FINALIZING) {
+                speech_input_finish(&voice.input);
+            }
+        }
+        voice.dirty = true;
+        render(true);
+    }
 }
 
 static lv_obj_t *button(lv_obj_t *parent, const void *source, unsigned action)
@@ -226,25 +259,10 @@ static lv_obj_t *button(lv_obj_t *parent, const void *source, unsigned action)
     lv_obj_add_flag(object, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(object, control, LV_EVENT_CLICKED, (void *)(uintptr_t)action);
     lv_obj_t *image = lv_image_create(object);
+    lv_obj_remove_flag(image, LV_OBJ_FLAG_CLICKABLE);
     lv_image_set_src(image, source);
     lv_image_set_inner_align(image, LV_IMAGE_ALIGN_CONTAIN);
     return object;
-}
-
-static void record_draw(lv_event_t *event)
-{
-    if (!voice.input.active) return;
-    lv_area_t area;
-    lv_obj_get_coords(lv_event_get_current_target_obj(event), &area);
-    int32_t cx = (area.x1 + area.x2) / 2, cy = (area.y1 + area.y2) / 2;
-    int32_t half = epd_ui_px(16);
-    lv_area_t sq = {cx - half, cy - half, cx + half, cy + half};
-    lv_draw_rect_dsc_t rect;
-    lv_draw_rect_dsc_init(&rect);
-    rect.bg_color = lv_color_white();
-    rect.bg_opa = LV_OPA_COVER;
-    rect.radius = epd_ui_px(6);
-    lv_draw_rect(lv_event_get_layer(event), &rect, &sq);
 }
 
 static void layout(void)
@@ -256,34 +274,51 @@ static void layout(void)
     int ph = LV_MIN(epd_ui_px(460), bottom_y - epd_ui_px(160));
     lv_obj_t *keyboard = bound_keyboard(lv_screen_active());
     if (keyboard) {
+        lv_obj_update_layout(keyboard);
         lv_area_t area;
         lv_obj_get_coords(keyboard, &area);
-        ph = LV_MAX(ph, bottom_y - area.y1);
+        int kh = bottom_y - area.y1;
+        if (area.y1 >= epd_ui_px(240) && kh > ph && kh <= epd_ui_px(560))
+            ph = kh;
     }
     ph = LV_MIN(ph, bottom_y - epd_ui_px(80));
-    (void)nav;
+    /* In gesture-bar / hidden-nav mode (nav <= 32dp), extend the sheet background
+     * down to the physical bottom edge so full-height keyboards cannot peek under it,
+     * while still keeping interactive controls above bottom_y. */
+    int panel_h = ph + (nav <= epd_ui_px(32) ? nav : 0);
     lv_obj_set_pos(voice.panel, 0, bottom_y - ph);
-    lv_obj_set_size(voice.panel, w, ph);
+    lv_obj_set_size(voice.panel, w, panel_h);
     lv_obj_set_style_text_font(voice.status, ui_font_body(), 0);
     lv_obj_set_style_text_font(voice.preview, ui_font_body(), 0);
     lv_obj_set_style_text_font(voice.time, ui_font_small(), 0);
     lv_obj_set_pos(voice.status, padding, epd_ui_px(28));
     lv_obj_set_width(voice.status, w - 2 * padding);
-    lv_obj_set_pos(voice.preview, padding, epd_ui_px(96));
-    lv_obj_set_size(voice.preview, w - 2 * padding, LV_MAX(epd_ui_px(60), ph - epd_ui_px(290)));
-    lv_obj_set_pos(voice.time, padding, ph - epd_ui_px(180));
+    int side = epd_ui_touch(84), btn_h = epd_ui_touch(96), gap = epd_ui_px(20);
+    int avail = w - 2 * padding - 2 * side - 2 * gap;
+    int btn_w = LV_MAX(epd_ui_touch(180), LV_MIN(epd_ui_px(380), avail));
+    int y = ph - btn_h - epd_ui_px(24);
+    int time_h = lv_font_get_line_height(ui_font_small());
+    int time_y = y - time_h - epd_ui_px(18);
+    lv_obj_set_pos(voice.time, padding, time_y);
     lv_obj_set_width(voice.time, w - 2 * padding);
-    int size = epd_ui_touch(104), side = epd_ui_touch(84), y = ph - size - epd_ui_px(24);
-    lv_obj_set_size(voice.record, size, size);
-    lv_obj_set_pos(voice.record, (w - size) / 2, y);
+    lv_obj_set_pos(voice.preview, padding, epd_ui_px(96));
+    lv_obj_set_size(voice.preview, w - 2 * padding, LV_MAX(epd_ui_px(60), time_y - epd_ui_px(116)));
+    lv_obj_set_size(voice.record, btn_w, btn_h);
+    lv_obj_set_pos(voice.record, (w - btn_w) / 2, y);
+    lv_obj_set_ext_click_area(voice.record, epd_ui_px(24));
+    lv_obj_set_style_pad_column(voice.record, epd_ui_px(12), 0);
+    lv_obj_set_style_pad_left(voice.record, epd_ui_px(20), 0);
+    lv_obj_set_style_pad_right(voice.record, epd_ui_px(20), 0);
+    lv_obj_set_size(voice.record_icon, epd_ui_px(36), epd_ui_px(36));
+    lv_obj_set_style_text_font(voice.record_label, ui_font_body(), 0);
     lv_obj_set_size(voice.close, side, side);
-    lv_obj_set_pos(voice.close, padding, y + (size - side) / 2);
+    lv_obj_set_pos(voice.close, padding, y + (btn_h - side) / 2);
     lv_obj_set_size(voice.keyboard, side, side);
-    lv_obj_set_pos(voice.keyboard, w - padding - side, y + (size - side) / 2);
-    lv_obj_t *buttons[] = {voice.close, voice.record, voice.keyboard};
-    for (unsigned i = 0; i < 3; ++i) {
-        lv_obj_t *image = lv_obj_get_child(buttons[i], 0);
-        lv_obj_set_size(image, epd_ui_px(i == 1 ? 48 : 40), epd_ui_px(i == 1 ? 48 : 40));
+    lv_obj_set_pos(voice.keyboard, w - padding - side, y + (btn_h - side) / 2);
+    lv_obj_t *side_buttons[] = {voice.close, voice.keyboard};
+    for (unsigned i = 0; i < 2; ++i) {
+        lv_obj_t *image = lv_obj_get_child(side_buttons[i], 0);
+        lv_obj_set_size(image, epd_ui_px(40), epd_ui_px(40));
         lv_obj_center(image);
     }
     voice.scale = epd_ui_scale_revision();
@@ -304,7 +339,8 @@ static void render(bool force)
         state = voice.input.snapshot.state == EPD_SPEECH_PREPARING ? epd_get_str(voice_connecting) :
             voice.input.snapshot.state == EPD_SPEECH_RECORDING ? epd_get_str(voice_listening) :
             epd_get_str(voice_finishing);
-    } else if (voice.input.snapshot.session) state = epd_get_str(voice_done);
+    } else if (voice.too_short) state = epd_get_str(voice_too_short);
+    else if (voice.input.snapshot.session && voice.input.error == EPD_SPEECH_OK) state = epd_get_str(voice_done);
     label_text(voice.status, state);
     label_text(voice.preview, preview ? preview : "");
     lv_obj_update_layout(voice.status);
@@ -316,23 +352,37 @@ static void render(bool force)
     /* Coarse elapsed updates avoid a refresh for every second of silence. */
     if (voice.input.active && elapsed < 590) elapsed = elapsed / 10 * 10;
     char time[32] = "";
-    if (voice.input.snapshot.session)
+    if (voice.input.snapshot.session && !voice.too_short &&
+        (voice.input.active || voice.input.error == EPD_SPEECH_OK))
         snprintf(time, sizeof(time), "%02lu:%02lu / 10:00", (unsigned long)(elapsed / 60), (unsigned long)(elapsed % 60));
     label_text(voice.time, time);
+    bool finalizing = voice.input.active &&
+        (!voice.input.accepting || voice.input.snapshot.state == EPD_SPEECH_FINALIZING ||
+         voice.input.snapshot.state == EPD_SPEECH_STOPPING);
+    bool holding_active = voice.input.active && !finalizing;
+    bool disabled = !editable(voice.target) || finalizing;
     const void *source = &ui_icon_microphone;
     if (lv_image_get_src(voice.record_icon) != source) lv_image_set_src(voice.record_icon, source);
-    if (voice.input.active) {
+    if (holding_active) {
         lv_obj_add_flag(voice.record_icon, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_style_bg_color(voice.record, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(voice.record, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_color(voice.record_label, lv_color_white(), 0);
+        label_text(voice.record_label, epd_get_str(voice_release_button));
+    } else if (finalizing) {
+        lv_obj_add_flag(voice.record_icon, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_bg_color(voice.record, BLOOM_COLOR_SURFACE_LOW, 0);
+        lv_obj_set_style_bg_opa(voice.record, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_color(voice.record_label, BLOOM_COLOR_INK_MUTED, 0);
+        label_text(voice.record_label, epd_get_str(voice_recognizing_button));
     } else {
         lv_obj_remove_flag(voice.record_icon, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_style_bg_color(voice.record, BLOOM_COLOR_PAPER, 0);
         lv_obj_set_style_bg_opa(voice.record, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_color(voice.record_label, disabled ? BLOOM_COLOR_INK_MUTED : lv_color_black(), 0);
+        label_text(voice.record_label, epd_get_str(voice_hold_button));
     }
     lv_obj_invalidate(voice.record);
-    bool disabled = !editable(voice.target) ||
-        (voice.input.active && (!voice.input.accepting || voice.input.snapshot.state == EPD_SPEECH_FINALIZING));
     if (disabled != lv_obj_has_state(voice.record, LV_STATE_DISABLED)) {
         if (disabled) lv_obj_add_state(voice.record, LV_STATE_DISABLED);
         else lv_obj_remove_state(voice.record, LV_STATE_DISABLED);
@@ -364,7 +414,11 @@ static bool process_events(epd_service_t *service, bool stopping)
         if (matched && voice.panel && event.kind == EPD_SPEECH_EVENT_TERMINAL)
             lv_display_trigger_activity(NULL);
         epd_speech_event_release(&event);
-        if (matched) { voice.dirty = true; render(state_changed || !voice.input.active); }
+        if (matched) {
+            if (!voice.input.active) voice.holding = false;
+            voice.dirty = true;
+            render(state_changed || !voice.input.active);
+        }
         ++count;
     }
     speech_input_refresh(&voice.input);
@@ -411,7 +465,9 @@ static void open_input(lv_obj_t *target, bool explicit_target)
         speech_input_init(&voice.input, voice.draft, EPD_SPEECH_TEXT_BYTES, commit, NULL);
         voice.committed[0] = 0;
         voice.rejected = false;
+        voice.too_short = false;
     }
+    voice.holding = false;
     voice.screen = lv_screen_active();
     voice.return_keyboard = false;
     voice.panel = flat(lv_layer_top());
@@ -426,13 +482,26 @@ static void open_input(lv_obj_t *target, bool explicit_target)
     voice.time = label(voice.panel);
     lv_obj_set_style_text_color(voice.time, BLOOM_COLOR_INK_MUTED, 0);
     voice.close = button(voice.panel, &ui_icon_close, CLOSE);
-    voice.record = button(voice.panel, &ui_icon_microphone, RECORD);
-    voice.record_icon = lv_obj_get_child(voice.record, 0);
+    voice.record = flat(voice.panel);
+    lv_obj_add_flag(voice.record, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_flex_flow(voice.record, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(voice.record, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_radius(voice.record, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_border_width(voice.record, 2, 0);
     lv_obj_set_style_border_color(voice.record, lv_color_black(), 0);
     lv_obj_set_style_border_color(voice.record, lv_color_hex(0x666666), LV_STATE_DISABLED);
-    lv_obj_add_event_cb(voice.record, record_draw, LV_EVENT_DRAW_MAIN, NULL);
+    lv_obj_add_event_cb(voice.record, record_event, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(voice.record, record_event, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(voice.record, record_event, LV_EVENT_PRESS_LOST, NULL);
+    voice.record_icon = lv_image_create(voice.record);
+    lv_obj_remove_flag(voice.record_icon, LV_OBJ_FLAG_CLICKABLE);
+    lv_image_set_src(voice.record_icon, &ui_icon_microphone);
+    lv_image_set_inner_align(voice.record_icon, LV_IMAGE_ALIGN_CONTAIN);
+    voice.record_label = lv_label_create(voice.record);
+    lv_obj_remove_style_all(voice.record_label);
+    lv_obj_remove_flag(voice.record_label, LV_OBJ_FLAG_CLICKABLE);
+    lv_label_set_long_mode(voice.record_label, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(voice.record_label, "");
     voice.keyboard = button(voice.panel, &ui_icon_keyboard, KEYBOARD);
     if (!epd_app_input_group(voice.panel))
     {
@@ -445,10 +514,7 @@ static void open_input(lv_obj_t *target, bool explicit_target)
     epd_refresh_request_interaction();
     render(true);
     if (previous != EPD_MEMORY_OWNER_INVALID) epd_memory_owner_leave_trusted(previous);
-    /* The navigation microphone is the explicit recording gesture. */
-    if (ready && !voice.input.active) {
-        lv_obj_send_event(voice.record, LV_EVENT_CLICKED, NULL);
-    }
+    (void)ready;
 }
 
 void ui_voice_input_open(void) { open_input(NULL, false); }
@@ -458,10 +524,13 @@ void ui_voice_input_close(void)
 {
     if (voice.input.accepting) speech_input_cancel(&voice.input);
     voice.return_keyboard = false;
+    voice.holding = false;
+    voice.too_short = false;
     if (voice.panel) {
         epd_memory_owner_t previous = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
         lv_obj_delete(voice.panel);
         voice.panel = NULL;
+        voice.record = voice.record_icon = voice.record_label = NULL;
         if (previous != EPD_MEMORY_OWNER_INVALID) epd_memory_owner_leave_trusted(previous);
         epd_refresh_request_interaction();
     }

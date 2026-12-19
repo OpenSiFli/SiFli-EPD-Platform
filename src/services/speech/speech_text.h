@@ -11,6 +11,10 @@ bool speech_text_prefix(const char *text, size_t length, size_t capacity, size_t
 /* Split only at natural punctuation. The returned prefix includes closing
  * quotes/brackets; an unfinished final sentence stays in the queue.
  * SKIP consumes a leading whitespace prefix without creating a synthesis task,
- * including while more text is still being appended. */
-speech_text_result_t speech_text_unit(const char *text, size_t length, bool finished, size_t *bytes);
+ * including while more text is still being appended.
+ * When first_unit is true, tighter merge/soft-cap limits and clause breaks
+ * emit the opening utterance earlier to reduce time-to-first-audio. */
+speech_text_result_t speech_text_unit_ex(const char *text, size_t bytes, bool finished,
+                                         bool first_unit, size_t *consumed);
+speech_text_result_t speech_text_unit(const char *text, size_t bytes, bool finished, size_t *consumed);
 #endif

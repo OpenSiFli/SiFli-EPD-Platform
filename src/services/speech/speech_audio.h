@@ -51,6 +51,8 @@ epd_speech_error_t speech_audio_output_handoff(speech_audio_output_t *output);
  * software-cache/pipeline settling, not a hardware playback-position counter.
  * Cancellation is checked while waiting; returns within a 2 second deadline. */
 epd_speech_error_t speech_audio_output_drain(speech_audio_output_t *output);
+/* Estimated duration of PCM currently buffered in the SDK output cache. */
+uint32_t speech_audio_output_cached_ms(speech_audio_output_t *s);
 /* Stop without draining; waits for the SDK's close acknowledgement before free.
  * Call drain successfully first for pause or natural completion. */
 void speech_audio_output_close(speech_audio_output_t *output);

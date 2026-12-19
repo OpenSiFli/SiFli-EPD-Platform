@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "speech_audio.h"
 #include "epd_activity_work.h"
+#include "epd_memory.h"
 #include <string.h>
 #include <limits.h>
 #ifdef EPD_BOARD_SF32LB57_EPD
@@ -9,6 +10,8 @@
 
 #ifdef AUDIO_USING_MANAGER
 #include "epd_pcm_output.h"
+
+#define SPEECH_SPEAKER_STARTUP_SILENCE_MS 30u
 
 struct speech_audio_output {
     epd_pcm_output_t *pcm;
@@ -26,6 +29,13 @@ static bool output_cancelled(speech_audio_output_t *s)
 static epd_speech_error_t output_error(int n)
 { return n == -2 ? EPD_SPEECH_INVALID : EPD_SPEECH_OUTPUT_INTERRUPTED; }
 
+static uint32_t startup_primer_bytes(void)
+{
+    uint32_t ms = get_server_current_device() == AUDIO_DEVICE_A2DP_SINK ?
+        EPD_PCM_STARTUP_SILENCE_MS : SPEECH_SPEAKER_STARTUP_SILENCE_MS;
+    return EPD_SPEECH_SAMPLE_RATE * 2u * ms / 1000u;
+}
+
 epd_speech_error_t speech_audio_output_open(speech_cancel_fn cancel, void *user,
                                           speech_audio_output_t **out)
 {
@@ -37,10 +47,10 @@ epd_speech_error_t speech_audio_output_open(speech_cancel_fn cancel, void *user,
     memset(s, 0, sizeof(*s));
     s->cancel = cancel; s->user = user;
     s->pcm = epd_pcm_output_open_controlled(AUDIO_TYPE_LOCAL_MUSIC, EPD_SPEECH_SAMPLE_RATE, NULL, NULL);
-    if (!s->pcm) { speech_free(s); return EPD_SPEECH_OUTPUT_INTERRUPTED; }
+    if (!s->pcm) { speech_free(s); return EPD_SPEECH_NO_MEMORY; }
     if (output_cancelled(s))
     { speech_audio_output_close(s); return EPD_SPEECH_CANCELLED; }
-    s->primer_bytes = EPD_SPEECH_SAMPLE_RATE * 2u * EPD_PCM_STARTUP_SILENCE_MS / 1000u;
+    s->primer_bytes = startup_primer_bytes();
     s->started = speech_now_ms();
     *out = s;
     return EPD_SPEECH_OK;
@@ -54,10 +64,28 @@ int speech_audio_output_write(speech_audio_output_t *s, const void *pcm, size_t 
     if (s->retry && (pcm != s->retry || bytes != s->retry_bytes)) return -EPD_SPEECH_INVALID;
     if (s->retry && speech_now_ms() - s->retry_since >= 2000u) return -EPD_SPEECH_OUTPUT_TIMEOUT;
     if (s->switching) return -EPD_SPEECH_BUSY;
-    bool priming = s->primer_bytes != 0;
-    uint32_t count = priming ? s->primer_bytes : (uint32_t)bytes;
-    if (priming && count > sizeof(silence)) count = sizeof(silence);
-    int n = epd_pcm_output_write(s->pcm, priming ? silence : pcm, count);
+    while (s->primer_bytes)
+    {
+        uint32_t count = s->primer_bytes > sizeof(silence) ? sizeof(silence) : s->primer_bytes;
+        int n = epd_pcm_output_write(s->pcm, silence, count);
+        if (n == -3)
+        {
+            s->switching = true;
+            if (!s->retry) s->retry_since = speech_now_ms();
+            s->retry = pcm; s->retry_bytes = bytes;
+            return -EPD_SPEECH_BUSY;
+        }
+        if (n < 0) return -(int)output_error(n);
+        if (n == 0)
+        {
+            if (speech_now_ms() - s->started >= 2000u) return -EPD_SPEECH_OUTPUT_TIMEOUT;
+            if (!s->retry) s->retry_since = speech_now_ms();
+            s->retry = pcm; s->retry_bytes = bytes;
+            return 0;
+        }
+        s->primer_bytes -= (uint32_t)n;
+    }
+    int n = epd_pcm_output_write(s->pcm, pcm, (uint32_t)bytes);
     if (n == -3)
     {
         s->switching = true;
@@ -66,12 +94,6 @@ int speech_audio_output_write(speech_audio_output_t *s, const void *pcm, size_t 
         return -EPD_SPEECH_BUSY;
     }
     if (n < 0) return -(int)output_error(n);
-    if (priming)
-    {
-        s->primer_bytes -= (uint32_t)n;
-        if (speech_now_ms() - s->started >= 2000u) return -EPD_SPEECH_OUTPUT_TIMEOUT;
-        n = 0;
-    }
     if (!n)
     {
         if (!s->retry) s->retry_since = speech_now_ms();
@@ -111,12 +133,15 @@ epd_speech_error_t speech_audio_output_handoff(speech_audio_output_t *s)
     s->pcm = NULL;
     if (output_cancelled(s)) return EPD_SPEECH_CANCELLED;
     s->pcm = epd_pcm_output_open_controlled(AUDIO_TYPE_LOCAL_MUSIC, EPD_SPEECH_SAMPLE_RATE, NULL, NULL);
-    if (!s->pcm) return EPD_SPEECH_OUTPUT_INTERRUPTED;
-    s->primer_bytes = EPD_SPEECH_SAMPLE_RATE * 2u * EPD_PCM_STARTUP_SILENCE_MS / 1000u;
+    if (!s->pcm) return EPD_SPEECH_NO_MEMORY;
+    s->primer_bytes = startup_primer_bytes();
     s->started = speech_now_ms();
     s->switching = false;
     return EPD_SPEECH_OK;
 }
+
+uint32_t speech_audio_output_cached_ms(speech_audio_output_t *s)
+{ return (s && s->pcm) ? epd_pcm_output_cached_ms(s->pcm) : 0u; }
 
 void speech_audio_output_close(speech_audio_output_t *s)
 {
@@ -134,6 +159,7 @@ epd_speech_error_t speech_audio_output_drain(speech_audio_output_t *s)
 { (void)s; return EPD_SPEECH_UNSUPPORTED; }
 epd_speech_error_t speech_audio_output_handoff(speech_audio_output_t *s)
 { (void)s; return EPD_SPEECH_UNSUPPORTED; }
+uint32_t speech_audio_output_cached_ms(speech_audio_output_t *s) { (void)s; return 0u; }
 void speech_audio_output_close(speech_audio_output_t *s) { (void)s; }
 #endif
 
@@ -464,8 +490,10 @@ static epd_speech_error_t input_open(speech_cancel_fn cancel, void *user, uint32
     s->wake = rt_sem_create("sp-in", 0, RT_IPC_FLAG_PRIO);
     s->exited = rt_sem_create("sp-exit", 0, RT_IPC_FLAG_PRIO);
     rt_thread_t thread = NULL;
+    /* Capture/DSP worker performs only CPU copies on its stack; idle reclaims
+     * both the PSRAM stack and SRAM control block after input_cleanup runs. */
     if (s->raw.data && s->send.data && s->wake && s->exited)
-        thread = rt_thread_create("sp-mic", input_worker, s, 4096, 13, 10);
+        thread = epd_thread_create_psram("sp-mic", input_worker, s, 4096, 13, 10);
     if (!thread)
     {
         if (s->wake) rt_sem_delete(s->wake);
@@ -502,7 +530,7 @@ epd_speech_error_t speech_audio_input_open_limited(speech_cancel_fn cancel, void
     rt_hw_interrupt_enable(level);
     if (busy) return EPD_SPEECH_BUSY;
     epd_activity_work_t *work = epd_activity_work_open(
-        SPEECH_AUDIO_RAW_BYTES + SPEECH_AUDIO_SEND_BYTES + 32u * 1024u, 8192u);
+        SPEECH_AUDIO_RAW_BYTES + SPEECH_AUDIO_SEND_BYTES + 32u * 1024u + 4096u, 2048u);
     if (!work) return EPD_SPEECH_NO_MEMORY;
     epd_activity_guard_t guard;
     if (!epd_activity_work_enter(work, &guard)) {

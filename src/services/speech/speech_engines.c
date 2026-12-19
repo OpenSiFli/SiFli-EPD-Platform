@@ -4,10 +4,26 @@
 #include "speech_media.h"
 #include "speech_text.h"
 #include "net/network.h"
+#include "net/wlan_service.h"
 #include <string.h>
+
+#define DBG_TAG "speech"
+#define DBG_LVL DBG_INFO
+#include <rtdbg.h>
 
 #define PCM_SECOND_BYTES (EPD_SPEECH_SAMPLE_RATE * 2u)
 #define OUTPUT_STACK_BYTES 8192u
+
+static void low_latency_set(bool *held, bool active)
+{
+    if (active && !*held) {
+        wlan_service_low_latency_acquire();
+        *held = true;
+    } else if (!active && *held) {
+        wlan_service_low_latency_release();
+        *held = false;
+    }
+}
 
 static bool route_lost(uint32_t generation)
 {
@@ -41,7 +57,7 @@ void speech_asr_run(speech_session_t *s)
     speech_audio_input_t *input = NULL;
     unsigned char *packet = NULL;
     uint32_t paused_tts = 0, paused_intent = 0;
-    bool lease = false, sent_end = false, done = false;
+    bool lease = false, sent_end = false, done = false, low_latency = false;
     speech_tts_suspend(s, &paused_tts, &paused_intent);
     uint32_t started = speech_now_ms();
     while (!speech_tts_quiet()) {
@@ -56,6 +72,7 @@ void speech_asr_run(speech_session_t *s)
     if (!packet) { error = EPD_SPEECH_NO_MEMORY; goto cleanup; }
     speech_provider_sink_t sink = {.text=speech_session_text, .user=s};
     s->network_generation = current_route();
+    low_latency_set(&low_latency, true);
     speech_failure_t opening;
     memset(&opening, 0, sizeof(opening));
     error = speech_provider_open(&s->account, EPD_SPEECH_ASR, s->request.language,
@@ -121,6 +138,7 @@ cleanup:
     if (connection && error && error != EPD_SPEECH_CANCELLED) provider_error(s, connection, error);
     if (input) speech_audio_input_close(input);
     if (connection) speech_provider_close(connection);
+    low_latency_set(&low_latency, false);
     speech_free(packet);
     if (lease) speech_media_release(EPD_SPEECH_ASR, error != EPD_SPEECH_OUTPUT_INTERRUPTED);
     if (speech_media_can_start(EPD_SPEECH_TTS)) speech_tts_restore(paused_tts, paused_intent);
@@ -227,7 +245,7 @@ static void tts_supply(void *parameter)
             speech_media_publish(s->worker, s->owner, s->request.title, false, true);
             speech_lock();
             s->pause_confirmed = s->pause && !s->output_busy;
-            if (s->pause_confirmed && !s->network_busy && !s->resume_requested && !s->resume_busy)
+            if (s->pause_confirmed && !s->network_busy && !s->connection_open && !s->resume_requested && !s->resume_busy)
                 sleep_guard_release(&s->sleep);
             pause = s->pause_confirmed;
             speech_unlock();
@@ -258,9 +276,14 @@ static void tts_supply(void *parameter)
             epd_service_wake(s->worker);
             continue;
         }
-        size_t threshold = (started ? 1000u : 500u) * PCM_SECOND_BYTES / 1000u;
+        size_t threshold = (started ? 500u : 200u) * PCM_SECOND_BYTES / 1000u;
         if (!pending && (empty || !available || (buffering && available < threshold && !complete))) {
             if (output && !available) {
+                if (!net_done && !complete && speech_audio_output_cached_ms(output) > 120u) {
+                    if (!speech_media_can_start(EPD_SPEECH_TTS)) { error = EPD_SPEECH_OUTPUT_INTERRUPTED; break; }
+                    supply_wait(s, rt_tick_from_millisecond(15));
+                    continue;
+                }
                 error = speech_audio_output_drain(output);
                 speech_audio_output_close(output); output = NULL;
                 speech_lock(); s->output_busy = false; speech_unlock();
@@ -282,7 +305,11 @@ static void tts_supply(void *parameter)
             }
             error = speech_audio_output_open(speech_session_cancelled, s, &output);
             if (error) { speech_lock(); s->output_busy = false; speech_unlock(); break; }
+            bool first_play = !started;
             started = true; buffering = false;
+            if (first_play)
+                LOG_I("tts play session=%lu ms buf=%u",
+                    (unsigned long)(speech_now_ms() - s->started), (unsigned)available);
             speech_media_publish(s->worker, s->owner, s->request.title, true, false);
             speech_session_state(s, EPD_SPEECH_PLAYING);
         }
@@ -332,7 +359,7 @@ void speech_tts_run(speech_session_t *s)
 {
     epd_speech_error_t error = EPD_SPEECH_OK;
     speech_provider_session_t *connection = NULL;
-    bool lease = false, supply_started = false, drain_on_error = false;
+    bool lease = false, supply_started = false, drain_on_error = false, low_latency = false;
     /* Text admission owns the first 12 KiB; the remaining 4 KiB keeps the
      * currently submitted unit inside the single 16 KiB text budget. */
     char *unit = s->text + 12u * 1024u;
@@ -371,18 +398,21 @@ void speech_tts_run(speech_session_t *s)
         else if (audio <= 4u * PCM_SECOND_BYTES) high_water = false;
         bool free_slot = !slot->busy;
         size_t count = 0;
-        speech_text_result_t text_result = speech_text_unit(s->text, s->text_used, s->finished, &count);
+        speech_text_result_t text_result = speech_text_unit_ex(
+            s->text, s->text_used, s->finished, s->next_unit == 0, &count);
         if (text_result == SPEECH_TEXT_SKIP) {
             memmove(s->text, s->text + count, s->text_used - count); s->text_used -= count;
             if (s->text_used <= 8u*1024u) { s->text_blocked = false; s->writable_pending = true; }
         }
         bool done = s->finished && !s->text_used;
+        uint32_t unit_id = 0;
         if (online && !pause && !high_water && free_slot && text_result == SPEECH_TEXT_READY) {
             memcpy(unit, s->text, count); unit[count] = 0;
             memmove(s->text, s->text + count, s->text_used - count); s->text_used -= count;
             if (s->text_used <= 8u*1024u) { s->text_blocked = false; s->writable_pending = true; }
             slot->busy = true; slot->complete = false;
             slot->produced = slot->consumed = 0; slot->unit = ++s->next_unit;
+            unit_id = slot->unit;
             s->network_busy = true;
         } else count = 0;
         speech_unlock();
@@ -392,36 +422,74 @@ void speech_tts_run(speech_session_t *s)
         }
         if (done) break;
         if (text_result == SPEECH_TEXT_SKIP) continue;
+        if (connection && (pause || !online || route_lost(s->network_generation))) {
+            speech_provider_close(connection);
+            connection = NULL;
+            speech_lock(); s->connection_open = false; speech_unlock();
+            speech_output_wake(s);
+        }
         if (!online && !pause && !audio && text_result == SPEECH_TEXT_READY) {
             uint32_t now = speech_now_ms();
             if (!offline_waiting) { offline_started = now; offline_waiting = true; }
             if ((uint32_t)(now - offline_started) >= 20000) { error = EPD_SPEECH_NO_NETWORK; break; }
         } else offline_waiting = false;
         if (!count) {
+            low_latency_set(&low_latency, false);
             epd_service_wait(s->worker, offline_waiting ? rt_tick_from_millisecond(100) : RT_WAITING_FOREVER);
             continue;
         }
         speech_session_wake(s);
-        if (!sleep_guard_acquire(&s->sleep)) { error = EPD_SPEECH_BUSY; break; }
+        if (!sleep_guard_acquire(&s->sleep)) {
+            speech_lock(); slot->busy = slot->complete = false; s->network_busy = false; speech_unlock();
+            error = EPD_SPEECH_BUSY; break;
+        }
+        low_latency_set(&low_latency, true);
         speech_failure_t opening;
         memset(&opening, 0, sizeof(opening));
-        s->network_generation = current_route();
-        error = speech_provider_open(&s->account, EPD_SPEECH_TTS, s->request.language,
-            tts_network_cancelled, s, &sink, &connection, &opening);
+        uint32_t unit_started = speech_now_ms();
+        bool reused = false;
+        if (connection) {
+            if (route_lost(s->network_generation)) {
+                speech_provider_close(connection);
+                connection = NULL;
+                speech_lock(); s->connection_open = false; speech_unlock();
+            } else {
+                epd_speech_error_t reuse_error = speech_provider_reuse(connection, &opening);
+                if (reuse_error == EPD_SPEECH_OK) {
+                    reused = true;
+                } else {
+                    speech_provider_close(connection);
+                    connection = NULL;
+                    speech_lock(); s->connection_open = false; speech_unlock();
+                    if (reuse_error == EPD_SPEECH_CANCELLED) {
+                        error = reuse_error;
+                    } else {
+                        memset(&opening, 0, sizeof(opening));
+                    }
+                }
+            }
+        }
+        if (!connection && !error) {
+            s->network_generation = current_route();
+            error = speech_provider_open(&s->account, EPD_SPEECH_TTS, s->request.language,
+                tts_network_cancelled, s, &sink, &connection, &opening);
+        }
+        uint32_t open_ms = speech_now_ms() - unit_started;
         if (error) {
             speech_lock();
-            s->failure = opening;
+            if (!s->failure.error) s->failure = opening;
             /* This unit has not been submitted. A failed prefetch connection
              * must not discard an earlier, already complete playable unit. */
             drain_on_error = (error == EPD_SPEECH_CONNECT || error == EPD_SPEECH_NO_NETWORK ||
                               error == EPD_SPEECH_TIMEOUT) && queued_audio(s) != 0;
             slot->busy = slot->complete = false;
+            s->network_busy = false;
             speech_unlock();
             break;
         }
         error = speech_provider_text(connection, unit, count);
         if (!error) error = speech_provider_finish(connection);
-        bool task_done = false;
+        bool task_done = false, first_pcm_logged = false;
         uint32_t started = speech_now_ms();
         while (!error && !task_done) {
             media_commands(s);
@@ -433,29 +501,65 @@ void speech_tts_run(speech_session_t *s)
             if (speech_now_ms() - started >= 120000) { error = EPD_SPEECH_TIMEOUT; break; }
             /* Pausing does not cancel an already billed, bounded unit. */
             error = speech_provider_poll(connection, 20, &task_done);
+            if (!first_pcm_logged) {
+                speech_lock();
+                bool has_pcm = slot->produced != 0;
+                speech_unlock();
+                if (has_pcm) {
+                    first_pcm_logged = true;
+                    uint32_t now = speech_now_ms();
+                    LOG_I("tts unit=%lu open=%lu ms first_pcm=%lu ms reuse=%u session=%lu ms bytes=%u",
+                        (unsigned long)unit_id, (unsigned long)open_ms,
+                        (unsigned long)(now - unit_started), (unsigned)reused,
+                        (unsigned long)(now - s->started), (unsigned)count);
+                }
+            }
         }
         if (error) {
             provider_error(s, connection, error);
             /* A failed unit must never acquire the short-unit playback
              * exemption while transport close is still in progress. */
-            speech_lock(); s->cancelled = true; speech_output_wake(s); speech_unlock();
+            speech_lock(); s->cancelled = true; speech_unlock();
+            speech_output_wake(s);
+            speech_provider_close(connection); connection = NULL;
+            speech_lock(); s->connection_open = false; s->network_busy = false; speech_unlock();
+            speech_output_wake(s);
+            break;
         }
-        speech_provider_close(connection); connection = NULL;
+        bool route_ok = !route_lost(s->network_generation);
         speech_lock();
-        s->network_busy = false;
-        if (!error) { slot->complete = true; s->write_slot ^= 1u; }
-        speech_output_wake(s);
+        slot->complete = true;
+        s->write_slot ^= 1u;
+        bool keep_connection = (s->account.provider == SPEECH_DOUBAO) &&
+                               route_ok && !s->pause &&
+                               !(s->finished && !s->text_used) &&
+                               !s->cancelled && !s->owner_stopping;
+        if (keep_connection) { s->connection_open = true; s->network_busy = false; }
         speech_unlock();
-        if (error) break;
+        speech_output_wake(s);
+        if (!keep_connection) {
+            speech_provider_close(connection);
+            connection = NULL;
+            speech_lock();
+            s->connection_open = false;
+            s->network_busy = false;
+            speech_unlock();
+            speech_output_wake(s);
+        }
     }
 cleanup:
-    if (connection) speech_provider_close(connection);
+    if (connection) {
+        speech_provider_close(connection);
+        connection = NULL;
+        speech_lock(); s->connection_open = false; speech_unlock();
+    }
+    low_latency_set(&low_latency, false);
     if (supply_started) {
         speech_lock();
         s->network_busy = false; s->output_done = true;
         if (error && !drain_on_error) s->cancelled = true;
-        speech_output_wake(s);
         speech_unlock();
+        speech_output_wake(s);
         while (!s->output_thread_done) {
             media_commands(s);
             resume_requested(s);

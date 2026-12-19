@@ -162,6 +162,7 @@ bool speech_session_pcm(void *session, const void *pcm, size_t bytes)
 {
     speech_session_t *s = session;
     const unsigned char *source = pcm;
+    bool produced = false;
     speech_lock();
     speech_slot_t *slot = &s->slots[s->write_slot];
     if ((bytes & 1) || bytes > EPD_SPEECH_PCM_SLOT_BYTES - slot->produced || !slot->busy) {
@@ -189,9 +190,10 @@ bool speech_session_pcm(void *session, const void *pcm, size_t bytes)
         slot->produced += count;
         source += count;
         bytes -= count;
-        speech_output_wake(s);
+        produced = true;
     }
     speech_unlock();
+    if (produced) speech_output_wake(s);
     return !speech_session_cancelled(s);
 }
 
@@ -279,7 +281,11 @@ static void run_kind(epd_service_t *service, unsigned kind)
                 epd_memory_owner_set_class(s->memory_owner, EPD_MEMORY_INFLIGHT);
                 size_t working_bytes = 256u * 1024u;
                 if (kind == EPD_SPEECH_TTS) working_bytes += 2u * EPD_SPEECH_PCM_SLOT_BYTES;
-                epd_activity_work_t *work = epd_activity_work_open(working_bytes, 16u * 1024u);
+                /* mbedTLS, lwIP data pools, and speech_alloc reside in PSRAM;
+                 * internal SRAM holds only lwIP socket IPC objects (~1.3 KiB
+                 * measured peak), so 4 KiB gives >3x headroom without hoarding
+                 * unused SRAM against Wi-Fi SDIO burst DMA and system_reserve. */
+                epd_activity_work_t *work = epd_activity_work_open(working_bytes, 4u * 1024u);
                 epd_activity_guard_t guard;
                 bool admitted = work && epd_activity_work_enter(work, &guard);
                 if (admitted) {

@@ -27,7 +27,7 @@ bool sp_doubao_send(speech_provider_session_t *s, unsigned event, const char *qu
         "\"speech_rate\":%d}%s%s}}", event, s->voice, (int)s->rate100 - 100,
         quoted ? ",\"text\":" : "", quoted ? quoted : "");
     else n = snprintf(body, json_capacity, "{}");
-    if (n < 0 || (size_t)n >= json_capacity) { speech_free(body); return sp_protocol(s, "doubao-json-size"); }
+    if (n < 0 || (size_t)n >= json_capacity) { sp_wipe(body, json_capacity); speech_free(body); return sp_protocol(s, "doubao-json-size"); }
     size_t prefix = session ? 12u + strlen(s->id) : 8u;
     size_t size = prefix + 4u + (size_t)n;
     unsigned char *packet = speech_alloc(size);
@@ -41,14 +41,32 @@ bool sp_doubao_send(speech_provider_session_t *s, unsigned event, const char *qu
 }
 bool sp_doubao_start(speech_provider_session_t *s, bool session)
 { return sp_doubao_send(s, session ? 100 : 1, NULL); }
+static bool empty_ok(unsigned event)
+{
+    return event == 50 || event == 52 || event == 150 || event == 152 ||
+           event == 350 || event == 351 || event == 353 ||
+           event == 354 || event == 355 || event == 359;
+}
 static bool event_done(speech_provider_session_t *s)
 {
     if (s->binary_type == 11) return true;
-    sp_json root;
-    if (!s->json || !sp_json_parse(s->json, s->json_used, &root) || root.type != '{') return sp_protocol(s, "doubao-json");
-    if (s->binary_type == 15 || s->binary_event == 51 || s->binary_event == 153) {
+    if (s->binary_type == 15) {
         int64_t code = s->binary_error;
-        if (!code && !sp_json_i64(sp_json_get(root, "status_code"), &code))
+        sp_json root;
+        if (!code && s->json && s->json_used &&
+            sp_json_parse(s->json, s->json_used, &root) && root.type == '{') {
+            if (!sp_json_i64(sp_json_get(root, "status_code"), &code))
+                (void)sp_json_i64(sp_json_get(root, "code"), &code);
+        }
+        return sp_server_error(s, code, NULL);
+    }
+    sp_json root = {0};
+    if (!s->json_used && empty_ok(s->binary_event)) { root.p = "{}"; root.n = 2; root.type = '{'; }
+    else if (!s->json || !sp_json_parse(s->json, s->json_used, &root) || root.type != '{')
+        return sp_protocol(s, "doubao-json");
+    if (s->binary_event == 51 || s->binary_event == 153) {
+        int64_t code = 0;
+        if (!sp_json_i64(sp_json_get(root, "status_code"), &code))
             (void)sp_json_i64(sp_json_get(root, "code"), &code);
         return sp_server_error(s, code, NULL);
     }
@@ -59,8 +77,13 @@ static bool event_done(speech_provider_session_t *s)
     case 150:
         if (!s->connection_ready || !s->session_started || s->ready) return sp_protocol(s, "doubao-ready-order");
         s->ready = true; return true;
-    case 152: return sp_complete(s);
-    case 350: case 351: case 354:
+    case 152: {
+        int64_t code = 0;
+        if (sp_json_i64(sp_json_get(root, "status_code"), &code) && code && code != 20000000)
+            return sp_server_error(s, code, NULL);
+        return sp_complete(s);
+    }
+    case 350: case 351: case 353: case 354: case 355: case 359:
         return (s->ready && s->submitted) || sp_protocol(s, "doubao-result-state");
     case 151: return sp_protocol(s, "doubao-remote-cancel");
     case 52: return sp_protocol(s, "doubao-remote-finish");
@@ -84,9 +107,11 @@ bool sp_doubao_data(speech_provider_session_t *s, const void *data, size_t n, bo
             if (s->binary_need == 4) {
                 if (h[0] != 0x11 || h[3] || (h[2] & 15u)) return sp_protocol(s, "doubao-header");
                 s->binary_type = h[1] >> 4;
+                unsigned ser = (unsigned)h[2] >> 4;
                 if ((s->binary_type != 9 && s->binary_type != 11 && s->binary_type != 15) ||
                     (h[1] & 15u) != (s->binary_type == 15 ? 0u : 4u) ||
-                    ((unsigned)h[2] >> 4) != (s->binary_type == 11 ? 0u : 1u)) return sp_protocol(s, "doubao-type");
+                    (s->binary_type == 15 ? ser > 1u : ser != (s->binary_type == 11 ? 0u : 1u)))
+                    return sp_protocol(s, "doubao-type");
                 s->binary_need = 12; continue;
             }
             if (s->binary_need == 12) {

@@ -41,7 +41,10 @@ static bool write_all(sp_ws *w, const void *data, size_t n, sp_guard *g)
     const unsigned char *p = data;
     while (n && sp_check(g) && sp_transport_route(w->transport, g)) {
         int r = sp_transport_write(w->transport, p, n);
-        if (r == SP_IO_AGAIN) { sp_delay(10); continue; }
+        if (r == SP_IO_AGAIN) {
+            if (!sp_transport_wait(w->transport, true, 20u, g)) return false;
+            continue;
+        }
         if (r <= 0 || (size_t)r > n) {
             sp_fail(w->failure, EPD_SPEECH_CONNECT, "ws-write", r); return false;
         }
@@ -126,7 +129,10 @@ bool sp_ws_upgrade(sp_ws *w, const char *host, const char *path,
     sp_wipe(buffer, 8192);
     while (sp_check(g) && sp_transport_route(w->transport, g)) {
         int r = read_some(w, buffer + used, 1);
-        if (r == SP_IO_AGAIN) { sp_delay(10); continue; }
+        if (r == SP_IO_AGAIN) {
+            if (!sp_transport_wait(w->transport, false, 20u, g)) goto end;
+            continue;
+        }
         if (r <= 0) { sp_fail(w->failure, EPD_SPEECH_CONNECT, "upgrade-read", r); goto end; }
         if (!buffer[used] || ((unsigned char)buffer[used] < 32 && buffer[used] != '\r' &&
                              buffer[used] != '\n' && buffer[used] != '\t')) { fail(w, "upgrade-control"); goto end; }
@@ -180,7 +186,8 @@ end:
 }
 bool sp_ws_send(sp_ws *w, unsigned opcode, const void *p, size_t n, sp_guard *g)
 {
-    unsigned char header[14], mask[4], chunk[1024];
+    unsigned char mask[4], chunk[1024 + 14];
+    const unsigned char *src = p;
     size_t h = 2, offset = 0;
     if (w->reply_size) {
         if (!write_all(w, w->reply + w->reply_sent, w->reply_size - w->reply_sent, g)) return false;
@@ -192,24 +199,29 @@ bool sp_ws_send(sp_ws *w, unsigned opcode, const void *p, size_t n, sp_guard *g)
         (opcode >= 8 && n > 125)) return fail(w, "ws-send-size");
     if (!sp_check(g)) return false;
     if (!sp_transport_random(w->transport, mask, sizeof(mask))) return fail(w, "ws-mask-random");
-    header[0] = (unsigned char)(0x80u | opcode);
-    if (n < 126) header[1] = (unsigned char)(0x80u | n);
+    chunk[0] = (unsigned char)(0x80u | opcode);
+    if (n < 126) chunk[1] = (unsigned char)(0x80u | n);
     else if (n <= 65535) {
-        header[1] = 0xfe; header[h++] = (unsigned char)(n >> 8); header[h++] = (unsigned char)n;
+        chunk[1] = 0xfe; chunk[h++] = (unsigned char)(n >> 8); chunk[h++] = (unsigned char)n;
     } else {
-        header[1] = 0xff;
-        for (int i = 7; i >= 0; --i) header[h++] = (unsigned char)((uint64_t)n >> (i * 8));
+        chunk[1] = 0xff;
+        for (int i = 7; i >= 0; --i) chunk[h++] = (unsigned char)((uint64_t)n >> (i * 8));
     }
-    memcpy(header + h, mask, 4); h += 4;
-    if (!write_all(w, header, h, g)) return false;
+    memcpy(chunk + h, mask, 4); h += 4;
+    size_t take = n;
+    if (take > sizeof(chunk) - h) take = sizeof(chunk) - h;
+    for (size_t i = 0; i < take; ++i) chunk[h + i] = (unsigned char)(src[i] ^ mask[i & 3u]);
+    if (!write_all(w, chunk, h + take, g)) { sp_wipe(chunk, sizeof(chunk)); sp_wipe(mask, sizeof(mask)); return false; }
+    offset = take;
     while (offset < n) {
         size_t size = n - offset;
         if (size > sizeof(chunk)) size = sizeof(chunk);
-        for (size_t i = 0; i < size; ++i) chunk[i] = ((const unsigned char *)p)[offset + i] ^ mask[(offset + i) & 3];
-        if (!write_all(w, chunk, size, g)) { sp_wipe(chunk, sizeof(chunk)); return false; }
+        for (size_t i = 0; i < size; ++i) chunk[i] = (unsigned char)(src[offset + i] ^ mask[(offset + i) & 3u]);
+        if (!write_all(w, chunk, size, g)) { sp_wipe(chunk, sizeof(chunk)); sp_wipe(mask, sizeof(mask)); return false; }
         offset += size;
     }
     sp_wipe(chunk, sizeof(chunk));
+    sp_wipe(mask, sizeof(mask));
     if (opcode == 8) w->close_sent = true;
     return true;
 }
@@ -246,6 +258,17 @@ static bool close_code(unsigned code)
     return (code >= 3000 && code <= 4999) ||
         (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006);
 }
+static int wait_poll(sp_ws *w, bool want_write, uint32_t start, uint32_t wait_ms, sp_guard *g)
+{
+    uint32_t now = speech_now_ms();
+    uint32_t elapsed = now - start;
+    if (elapsed >= wait_ms) return 0;
+    int32_t rem = (int32_t)(g->deadline - now);
+    if (rem <= 0) return sp_check(g) ? 0 : -1;
+    uint32_t left = wait_ms - elapsed;
+    if ((uint32_t)rem < left) left = (uint32_t)rem;
+    return sp_transport_wait(w->transport, want_write, left, g) ? 1 : -1;
+}
 int sp_ws_poll(sp_ws *w, uint32_t wait_ms, sp_guard *g, sp_ws_data_fn fn, void *user)
 {
     uint32_t start = speech_now_ms();
@@ -261,9 +284,8 @@ int sp_ws_poll(sp_ws *w, uint32_t wait_ms, sp_guard *g, sp_ws_data_fn fn, void *
             int sent = flush_reply(w);
             if (sent < 0) return -1;
             if (!sent) {
-                if (speech_now_ms() - start >= wait_ms) return 0;
-                uint32_t left = wait_ms - (speech_now_ms() - start);
-                sp_delay(left < 10 ? left : 10);
+                int waited = wait_poll(w, true, start, wait_ms, g);
+                if (waited <= 0) return waited;
                 continue;
             }
             if (w->close_received) { w->closed = true; return -1; }
@@ -342,9 +364,8 @@ int sp_ws_poll(sp_ws *w, uint32_t wait_ms, sp_guard *g, sp_ws_data_fn fn, void *
         if (r != SP_IO_AGAIN) {
             sp_fail(w->failure, EPD_SPEECH_CONNECT, "ws-eof", r); return -1;
         }
-        if (speech_now_ms() - start >= wait_ms) return 0;
-        uint32_t left = wait_ms - (speech_now_ms() - start);
-        sp_delay(left < 10 ? left : 10);
+        int waited = wait_poll(w, false, start, wait_ms, g);
+        if (waited <= 0) return waited;
     }
 }
 void sp_ws_close(sp_ws *w, sp_guard *g)
@@ -352,8 +373,12 @@ void sp_ws_close(sp_ws *w, sp_guard *g)
     const unsigned char normal[2] = {3, 232};
     if (!w || !w->upgraded || w->closed || !sp_check(g)) return;
     if (!w->close_sent && !sp_ws_send(w, 8, normal, sizeof(normal), g)) return;
-    while (!w->closed && sp_check(g))
-        if (sp_ws_poll(w, 20, g, NULL, NULL) < 0) break;
+    while (!w->closed && sp_check(g)) {
+        int32_t rem = (int32_t)(g->deadline - speech_now_ms());
+        if (rem <= 0) break;
+        uint32_t wait = (uint32_t)rem < 20u ? (uint32_t)rem : 20u;
+        if (sp_ws_poll(w, wait, g, NULL, NULL) < 0) break;
+    }
 }
 void sp_ws_free(sp_ws *w)
 {
