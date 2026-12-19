@@ -1,5 +1,7 @@
 # SiFli-EPD-Platform
 
+[中文](README.md) | [English](README_EN.md)
+
 SiFli-EPD-Platform 是面向 SiFli SF32LB57 墨水屏设备的应用平台，基于 SiFli SDK、RT-Thread 和 LVGL 9 构建。项目提供桌面、系统设置、文件管理、网络、音频、输入法和电源管理，并通过可独立安装的动态应用扩展阅读、天气、AI 对话、笔记等功能。
 
 平台负责通用设备能力，动态应用负责各自的页面、内容和业务逻辑。应用以 `.sap` 安装包分发，可以安装到内部存储或 TF 卡，也可以在构建固件时预装到内部文件系统。
