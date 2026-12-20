@@ -20,7 +20,7 @@ static void store_module_init(void)
 static void store_module_cleanup(void)
 {
     store_service_set_ui_notify(NULL);
-    store_icon_cache_clear();
+    store_icon_cache_deinit();
     store_service_deinit();
 }
 

@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "store_net.h"
+#include "store_png.h"
+#include "store_icon_bundle.h"
 #include "epd_http_stream.h"
 #include "epd_memory.h"
 #include "network.h"
@@ -16,6 +18,7 @@
 #define STORE_MAX_REDIRECTS   3u
 #define STORE_CATALOG_LIMIT   (256u * 1024u)
 #define STORE_ICON_LIMIT      (64u * 1024u)
+#define STORE_BUNDLE_LIMIT    (256u * 1024u)
 #define STORE_WRITE_BUF_BYTES (32u * 1024u)
 #define STORE_RANGE_SEG_BYTES (2u * 1024u * 1024u)
 #define STORE_SEG_RETRIES     3u
@@ -110,14 +113,17 @@ static epd_http_stream_action_t mem_fetch_body(void *user, const unsigned char *
     return EPD_HTTP_STREAM_CONTINUE;
 }
 
-static store_net_err_t http_get_memory(const char *base_url, const char *initial_ref,
+static store_net_err_t http_get_memory(epd_http_session_t *session,
+                                       const char *base_url, const char *initial_ref,
                                        const char *if_none_match, size_t limit,
                                        uint32_t timeout_ms,
                                        uint8_t **out_data, size_t *out_len,
                                        char *out_etag, size_t out_etag_cap,
+                                       int *out_http_status,
                                        store_net_cancel_fn cancel, void *user,
                                        char *diag, size_t diag_cap)
 {
+    if (out_http_status) *out_http_status = 0;
     if (!network_ready())
     {
         if (diag && diag_cap) snprintf(diag, diag_cap, "offline");
@@ -145,89 +151,159 @@ static store_net_err_t http_get_memory(const char *base_url, const char *initial
             ++hdr_count;
         }
 
-        epd_http_stream_request_t req;
-        memset(&req, 0, sizeof(req));
-        req.struct_size = sizeof(req);
-        req.version = EPD_HTTP_STREAM_VERSION;
-        req.options = EPD_HTTP_STREAM_FIRST_BODY_DATA;
-        req.host = current.host;
-        req.port = current.port;
-        req.path = current.path;
-        req.method = "GET";
-        req.headers = hdr_count ? hdrs : NULL;
-        req.header_count = hdr_count;
-        req.body_limit = limit;
-        req.connect_timeout_ms = 20000;
-        req.first_data_timeout_ms = 30000;
-        req.idle_timeout_ms = 20000;
-        req.total_timeout_ms = timeout_ms;
-        req.cancelled = mem_fetch_cancelled;
-        req.on_header = mem_fetch_header;
-        req.on_body = mem_fetch_body;
-        req.user = &ctx;
-
-        epd_http_stream_response_t resp;
+        int status = 0;
+        const char *stage = "net";
+        int detail = 0;
+        uint32_t verify_flags = 0;
         bool ok = false;
-        for (unsigned adm = 0; adm < 4; ++adm)
-        {
-            memset(&resp, 0, sizeof(resp));
-            resp.struct_size = sizeof(resp);
-            resp.version = EPD_HTTP_STREAM_VERSION;
+        bool http_complete = false;
+        uint8_t *body_ptr = NULL;
+        size_t body_len = 0;
 
-            ok = epd_http_stream_perform(&req, &resp);
-            if (cancel && cancel(user)) break;
-            if (!ok && resp.stage && strcmp(resp.stage, "memory-admission") == 0 && adm < 3)
+        if (current.port == 443u)
+        {
+            /* Fast path: HTTP/1.1 Keep-Alive TLS session reuse + automatic gzip decoding. */
+            epd_http_request_t hreq;
+            memset(&hreq, 0, sizeof(hreq));
+            hreq.host = current.host;
+            hreq.path = current.path;
+            hreq.method = "GET";
+            hreq.headers = hdr_count ? hdrs : NULL;
+            hreq.header_count = hdr_count;
+            hreq.timeout_ms = timeout_ms;
+            hreq.body_limit = limit;
+            hreq.cancelled = mem_fetch_cancelled;
+            hreq.on_header = mem_fetch_header;
+            hreq.user = &ctx;
+
+            epd_http_response_t hresp;
+            memset(&hresp, 0, sizeof(hresp));
+            for (unsigned adm = 0; adm < 4; ++adm)
             {
-                rt_thread_mdelay(400);
-                continue;
+                epd_http_response_clear(&hresp);
+                ctx.etag[0] = '\0';
+                ctx.location[0] = '\0';
+                ok = epd_http_session_perform(session, &hreq, &hresp);
+                if (cancel && cancel(user)) break;
+                if (!ok && hresp.stage && strcmp(hresp.stage, "memory-admission") == 0 && adm < 3)
+                {
+                    rt_thread_mdelay(400);
+                    continue;
+                }
+                break;
             }
-            break;
+            status = hresp.status;
+            stage = hresp.stage ? hresp.stage : "net";
+            detail = hresp.detail;
+            verify_flags = hresp.verify_flags;
+            http_complete = ok;
+            if (ok && status == 200 && hresp.body)
+            {
+                body_ptr = (uint8_t *)hresp.body;
+                body_len = hresp.size;
+                hresp.body = NULL;
+            }
+            epd_http_response_clear(&hresp);
         }
+        else
+        {
+            /* Custom non-443 port fallback via streaming transport. */
+            epd_http_stream_request_t req;
+            memset(&req, 0, sizeof(req));
+            req.struct_size = sizeof(req);
+            req.version = EPD_HTTP_STREAM_VERSION;
+            req.options = EPD_HTTP_STREAM_FIRST_BODY_DATA;
+            req.host = current.host;
+            req.port = current.port;
+            req.path = current.path;
+            req.method = "GET";
+            req.headers = hdr_count ? hdrs : NULL;
+            req.header_count = hdr_count;
+            req.body_limit = limit;
+            req.connect_timeout_ms = 20000;
+            req.first_data_timeout_ms = 30000;
+            req.idle_timeout_ms = 20000;
+            req.total_timeout_ms = timeout_ms;
+            req.cancelled = mem_fetch_cancelled;
+            req.on_header = mem_fetch_header;
+            req.on_body = mem_fetch_body;
+            req.user = &ctx;
+
+            epd_http_stream_response_t resp;
+            for (unsigned adm = 0; adm < 4; ++adm)
+            {
+                memset(&resp, 0, sizeof(resp));
+                resp.struct_size = sizeof(resp);
+                resp.version = EPD_HTTP_STREAM_VERSION;
+                ctx.etag[0] = '\0';
+                ctx.location[0] = '\0';
+                ctx.len = 0;
+
+                ok = epd_http_stream_perform(&req, &resp);
+                if (cancel && cancel(user)) break;
+                if (!ok && resp.stage && strcmp(resp.stage, "memory-admission") == 0 && adm < 3)
+                {
+                    rt_thread_mdelay(400);
+                    continue;
+                }
+                break;
+            }
+            status = resp.status;
+            stage = resp.stage ? resp.stage : "net";
+            detail = resp.detail;
+            verify_flags = resp.verify_flags;
+            http_complete = resp.http_complete && !ctx.oom && !ctx.overflow;
+            body_ptr = ctx.buf;
+            body_len = ctx.len;
+            ctx.buf = NULL;
+        }
+
+        if (out_http_status) *out_http_status = status;
         if (cancel && cancel(user))
         {
-            epd_app_free(ctx.buf);
+            epd_app_free(body_ptr);
             return STORE_NET_CANCELLED;
         }
 
-        if (is_redirect_status(resp.status) && ctx.location[0] && hop < STORE_MAX_REDIRECTS)
+        if (is_redirect_status(status) && ctx.location[0] && hop < STORE_MAX_REDIRECTS)
         {
             char cur_base[128];
             snprintf(cur_base, sizeof(cur_base), "https://%s:%u", current.host, (unsigned)current.port);
             bool resolved = store_resolve_url(cur_base, ctx.location, &current);
-            epd_app_free(ctx.buf);
+            epd_app_free(body_ptr);
             if (!resolved) return STORE_NET_HTTP_ERROR;
             continue;
         }
 
-        if (resp.status == 304)
+        if (status == 304)
         {
-            epd_app_free(ctx.buf);
+            epd_app_free(body_ptr);
             if (out_etag && out_etag_cap && ctx.etag[0])
                 snprintf(out_etag, out_etag_cap, "%s", ctx.etag);
             return STORE_NET_NOT_MODIFIED;
         }
 
-        if (!ok || resp.status != 200 || !resp.http_complete || ctx.oom || ctx.overflow)
+        if (!ok || status != 200 || !http_complete || !body_ptr)
         {
-            epd_app_free(ctx.buf);
+            epd_app_free(body_ptr);
             if (diag && diag_cap)
                 snprintf(diag, diag_cap, "http=%d stage=%s detail=%d v=%lx",
-                         resp.status, resp.stage ? resp.stage : "net",
-                         resp.detail, (unsigned long)resp.verify_flags);
-            if (resp.verify_flags) return STORE_NET_TLS_ERROR;
+                         status, stage, detail, (unsigned long)verify_flags);
+            if (verify_flags) return STORE_NET_TLS_ERROR;
             return STORE_NET_HTTP_ERROR;
         }
 
         if (out_etag && out_etag_cap)
             snprintf(out_etag, out_etag_cap, "%s", ctx.etag);
-        *out_data = ctx.buf;
-        *out_len = ctx.len;
+        *out_data = body_ptr;
+        *out_len = body_len;
         return STORE_NET_OK;
     }
     return STORE_NET_HTTP_ERROR;
 }
 
-store_net_err_t store_net_fetch_catalog(const char *base_url, const char *target,
+store_net_err_t store_net_fetch_catalog(epd_http_session_t *session,
+                                        const char *base_url, const char *target,
                                         uint32_t abi, const char *lang,
                                         const char *cached_etag,
                                         char **out_json, size_t *out_len,
@@ -249,8 +325,8 @@ store_net_err_t store_net_fetch_catalog(const char *base_url, const char *target
     uint8_t *raw = NULL;
     size_t len = 0;
     store_net_err_t err = http_get_memory(
-        base_url, path, cached_etag, STORE_CATALOG_LIMIT, 60000,
-        &raw, &len, out_etag, out_etag_cap, cancel, user, diag, diag_cap);
+        session, base_url, path, cached_etag, STORE_CATALOG_LIMIT, 60000,
+        &raw, &len, out_etag, out_etag_cap, NULL, cancel, user, diag, diag_cap);
     if (err == STORE_NET_OK)
     {
         *out_json = (char *)raw;
@@ -259,38 +335,144 @@ store_net_err_t store_net_fetch_catalog(const char *base_url, const char *target
     return err;
 }
 
-store_net_err_t store_net_fetch_icon(const char *base_url, const store_app_t *app,
-                                     store_net_cancel_fn cancel, void *user)
+bool store_net_icon_cached(const store_app_t *app)
 {
-    if (!app || !app->icon_url[0]) return STORE_NET_INVALID;
-    if (!storage_card_io_available()) return STORE_NET_IO_ERROR;
-
+    if (!app || !app->id[0]) return false;
+    if (store_icon_raw_has(app->id, app->icon_sha256)) return true;
+    if (!storage_card_io_available()) return false;
     char cache_path[EPD_PKG_PATH_MAX];
-    if (!store_icon_cache_path(app, cache_path, sizeof(cache_path)))
-        return STORE_NET_INVALID;
-
-    /* Skip if already cached on TF */
+    if (!store_icon_cache_path(app, cache_path, sizeof(cache_path))) return false;
     struct stat st;
-    bool exists = false;
     storage_lock();
-    exists = (stat(cache_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 32);
+    bool exists = (stat(cache_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 32);
     storage_unlock();
-    if (exists) return STORE_NET_OK;
+    return exists;
+}
 
-    uint8_t *png = NULL;
-    size_t png_len = 0;
-    store_net_err_t err = http_get_memory(
-        base_url, app->icon_url, NULL, STORE_ICON_LIMIT, 30000,
-        &png, &png_len, NULL, 0, cancel, user, NULL, 0);
-    if (err != STORE_NET_OK) return err;
-
+static void persist_icon_to_tf(const store_app_t *app, const uint8_t *png, size_t png_len)
+{
+    if (!storage_card_io_available()) return;
+    char cache_path[EPD_PKG_PATH_MAX];
+    if (!store_icon_cache_path(app, cache_path, sizeof(cache_path))) return;
     uint32_t session = storage_card_session();
     storage_lock();
     bool dir_ok = storage_mkdirs(STORE_ICON_DIR);
     storage_unlock();
-    bool saved = dir_ok && storage_file_replace_session(cache_path, png, png_len, session);
+    if (dir_ok)
+        (void)storage_file_replace_session(cache_path, png, png_len, session);
+}
+
+store_net_err_t store_net_fetch_icon(epd_http_session_t *session,
+                                     const char *base_url, const store_app_t *app,
+                                     store_net_cancel_fn cancel, void *user)
+{
+    if (!app || !app->icon_url[0]) return STORE_NET_INVALID;
+    if (store_net_icon_cached(app)) return STORE_NET_OK;
+
+    uint8_t *png = NULL;
+    size_t png_len = 0;
+    store_net_err_t err = http_get_memory(
+        session, base_url, app->icon_url, NULL, STORE_ICON_LIMIT, 30000,
+        &png, &png_len, NULL, 0, NULL, cancel, user, NULL, 0);
+    if (err != STORE_NET_OK) return err;
+
+    if (png_len <= 32u)
+    {
+        epd_app_free(png);
+        return STORE_NET_HTTP_ERROR;
+    }
+
+    /* Always populate PSRAM raw cache (instant UI decode + no-TF-card support). */
+    store_icon_raw_put(app->id, app->icon_sha256, png, png_len);
+    persist_icon_to_tf(app, png, png_len);
     epd_app_free(png);
-    return saved ? STORE_NET_OK : STORE_NET_IO_ERROR;
+    return STORE_NET_OK;
+}
+
+typedef struct
+{
+    const store_app_t *apps;
+    unsigned count;
+    unsigned fetched;
+    uint32_t matched_mask;
+} icon_bundle_ctx_t;
+
+static void on_bundle_icon(const char *app_id, const char *sha_prefix,
+                           const uint8_t *png, size_t png_len, void *user)
+{
+    icon_bundle_ctx_t *ctx = user;
+    if (!ctx || !app_id || !png || png_len <= 32u) return;
+    for (unsigned i = 0; i < ctx->count && i < 32u; ++i)
+    {
+        if (ctx->matched_mask & (1u << i)) continue;
+        const store_app_t *a = &ctx->apps[i];
+        if (strcmp(a->id, app_id) != 0) continue;
+        if (a->icon_sha256[0] && strncmp(a->icon_sha256, sha_prefix, 16) != 0) continue;
+        store_icon_raw_put(a->id, a->icon_sha256[0] ? a->icon_sha256 : sha_prefix, png, png_len);
+        persist_icon_to_tf(a, png, png_len);
+        ctx->matched_mask |= (1u << i);
+        ++ctx->fetched;
+        break;
+    }
+}
+
+store_net_err_t store_net_fetch_icon_bundle(epd_http_session_t *session,
+                                            const char *base_url,
+                                            const store_app_t *apps, unsigned count,
+                                            unsigned *out_fetched, bool *out_unsupported,
+                                            store_net_cancel_fn cancel, void *user)
+{
+    if (out_fetched) *out_fetched = 0u;
+    if (out_unsupported) *out_unsupported = false;
+    if (!apps || count == 0u) return STORE_NET_INVALID;
+
+    char path[224];
+    int pos = snprintf(path, sizeof(path), "/api/v1/icons/bundle?ids=");
+    if (pos <= 0 || (size_t)pos >= sizeof(path)) return STORE_NET_INVALID;
+
+    unsigned included = 0u;
+    for (unsigned i = 0; i < count && i < 32u; ++i)
+    {
+        /* Only bundle same-origin relative icon URLs. */
+        if (!apps[i].id[0] || apps[i].icon_url[0] != '/') continue;
+        size_t id_len = strlen(apps[i].id);
+        size_t need = id_len + (included ? 1u : 0u);
+        if ((size_t)pos + need + 1u >= sizeof(path)) break;
+        if (included) path[pos++] = ',';
+        memcpy(path + pos, apps[i].id, id_len);
+        pos += (int)id_len;
+        path[pos] = '\0';
+        ++included;
+    }
+    if (included == 0u) return STORE_NET_INVALID;
+
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    int http_status = 0;
+    store_net_err_t err = http_get_memory(
+        session, base_url, path, NULL, STORE_BUNDLE_LIMIT, 30000,
+        &raw, &raw_len, NULL, 0, &http_status, cancel, user, NULL, 0);
+    if (err != STORE_NET_OK)
+    {
+        if (out_unsupported && (http_status == 404 || http_status == 405 || http_status == 501))
+            *out_unsupported = true;
+        return err;
+    }
+
+    icon_bundle_ctx_t bctx;
+    memset(&bctx, 0, sizeof(bctx));
+    bctx.apps = apps;
+    bctx.count = count;
+    unsigned parsed = 0u;
+    bool valid = store_icon_bundle_parse(raw, raw_len, on_bundle_icon, &bctx, &parsed);
+    epd_app_free(raw);
+    if (!valid)
+    {
+        if (out_unsupported) *out_unsupported = true;
+        return STORE_NET_HTTP_ERROR;
+    }
+    if (out_fetched) *out_fetched = bctx.fetched;
+    return STORE_NET_OK;
 }
 
 /* ---------- Chunked Resumable .sap Download + Streaming SHA-256 ---------- */

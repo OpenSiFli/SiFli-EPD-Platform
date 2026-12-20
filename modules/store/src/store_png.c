@@ -4,12 +4,16 @@
 #include "storage.h"
 #include <dfs_posix.h>
 #include <miniz.h>
+#include <rtthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define ICON_LRU_SLOTS 12u
-#define MAX_PNG_FILE   (64u * 1024u)
-#define MAX_PNG_DIM    256u
+#define ICON_LRU_SLOTS         32u
+#define RAW_PNG_SLOTS          32u
+#define RAW_PNG_TOTAL_LIMIT    (192u * 1024u)
+#define MAX_PNG_FILE           (64u * 1024u)
+#define MAX_PNG_DIM            256u
 
 static uint32_t read_be32(const uint8_t *p)
 {
@@ -285,6 +289,172 @@ void store_png_placeholder_l8(const char *app_id, uint8_t *out_l8, unsigned w, u
     }
 }
 
+/* ---------- Thread-Safe In-Memory Raw PNG Cache (PSRAM) ---------- */
+
+typedef struct
+{
+    bool used;
+    uint32_t last_use;
+    char key[40]; /* "<app_id>_<sha16>" */
+    uint8_t *data;
+    size_t len;
+} raw_png_slot_t;
+
+static rt_mutex_t raw_lock;
+static raw_png_slot_t raw_slots[RAW_PNG_SLOTS];
+static uint32_t raw_lru_clock;
+static size_t raw_total_bytes;
+
+static void raw_make_key(const char *app_id, const char *sha_prefix, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s_%.16s", app_id ? app_id : "", sha_prefix ? sha_prefix : "");
+}
+
+static void raw_release_slot_locked(raw_png_slot_t *s)
+{
+    if (s->data)
+    {
+        epd_app_free(s->data);
+        s->data = NULL;
+    }
+    if (raw_total_bytes >= s->len) raw_total_bytes -= s->len;
+    else raw_total_bytes = 0;
+    s->len = 0;
+    s->used = false;
+    s->key[0] = '\0';
+}
+
+void store_icon_raw_put(const char *app_id, const char *sha_prefix,
+                        const uint8_t *png, size_t len)
+{
+    if (!raw_lock || !app_id || !*app_id || !png || len <= 32u || len > MAX_PNG_FILE) return;
+    char key[40];
+    raw_make_key(app_id, sha_prefix, key, sizeof(key));
+
+    uint8_t *copy = epd_app_alloc(len, EPD_APP_PSRAM);
+    if (!copy) return;
+    memcpy(copy, png, len);
+
+    if (rt_mutex_take(raw_lock, RT_WAITING_FOREVER) != RT_EOK)
+    {
+        epd_app_free(copy);
+        return;
+    }
+
+    raw_png_slot_t *target = NULL;
+    for (unsigned i = 0; i < RAW_PNG_SLOTS; ++i)
+    {
+        if (raw_slots[i].used && strcmp(raw_slots[i].key, key) == 0)
+        {
+            target = &raw_slots[i];
+            break;
+        }
+    }
+    if (target)
+        raw_release_slot_locked(target);
+
+    while (raw_total_bytes + len > RAW_PNG_TOTAL_LIMIT)
+    {
+        raw_png_slot_t *victim = NULL;
+        for (unsigned i = 0; i < RAW_PNG_SLOTS; ++i)
+        {
+            if (!raw_slots[i].used) continue;
+            if (!victim || raw_slots[i].last_use < victim->last_use) victim = &raw_slots[i];
+        }
+        if (!victim) break;
+        raw_release_slot_locked(victim);
+    }
+
+    if (!target)
+    {
+        for (unsigned i = 0; i < RAW_PNG_SLOTS; ++i)
+        {
+            if (!raw_slots[i].used) { target = &raw_slots[i]; break; }
+            if (!target || raw_slots[i].last_use < target->last_use) target = &raw_slots[i];
+        }
+        if (target && target->used) raw_release_slot_locked(target);
+    }
+
+    if (target)
+    {
+        target->used = true;
+        target->last_use = ++raw_lru_clock;
+        snprintf(target->key, sizeof(target->key), "%s", key);
+        target->data = copy;
+        target->len = len;
+        raw_total_bytes += len;
+        copy = NULL;
+    }
+
+    rt_mutex_release(raw_lock);
+    epd_app_free(copy);
+}
+
+bool store_icon_raw_has(const char *app_id, const char *sha_prefix)
+{
+    if (!raw_lock || !app_id || !*app_id) return false;
+    char key[40];
+    raw_make_key(app_id, sha_prefix, key, sizeof(key));
+    bool found = false;
+    if (rt_mutex_take(raw_lock, RT_WAITING_FOREVER) == RT_EOK)
+    {
+        for (unsigned i = 0; i < RAW_PNG_SLOTS; ++i)
+        {
+            if (raw_slots[i].used && strcmp(raw_slots[i].key, key) == 0)
+            {
+                raw_slots[i].last_use = ++raw_lru_clock;
+                found = true;
+                break;
+            }
+        }
+        rt_mutex_release(raw_lock);
+    }
+    return found;
+}
+
+static bool store_icon_raw_copy(const char *app_id, const char *sha_prefix,
+                                uint8_t **out_buf, size_t *out_len)
+{
+    if (!raw_lock || !app_id || !*app_id || !out_buf || !out_len) return false;
+    *out_buf = NULL;
+    *out_len = 0;
+    char key[40];
+    raw_make_key(app_id, sha_prefix, key, sizeof(key));
+
+    if (rt_mutex_take(raw_lock, RT_WAITING_FOREVER) != RT_EOK) return false;
+    for (unsigned i = 0; i < RAW_PNG_SLOTS; ++i)
+    {
+        if (raw_slots[i].used && strcmp(raw_slots[i].key, key) == 0 &&
+            raw_slots[i].data && raw_slots[i].len > 32u)
+        {
+            uint8_t *buf = epd_app_alloc(raw_slots[i].len, EPD_APP_PSRAM);
+            if (buf)
+            {
+                memcpy(buf, raw_slots[i].data, raw_slots[i].len);
+                *out_buf = buf;
+                *out_len = raw_slots[i].len;
+                raw_slots[i].last_use = ++raw_lru_clock;
+            }
+            break;
+        }
+    }
+    rt_mutex_release(raw_lock);
+    return *out_buf != NULL;
+}
+
+void store_icon_raw_clear(void)
+{
+    if (!raw_lock) return;
+    if (rt_mutex_take(raw_lock, RT_WAITING_FOREVER) == RT_EOK)
+    {
+        for (unsigned i = 0; i < RAW_PNG_SLOTS; ++i)
+            raw_release_slot_locked(&raw_slots[i]);
+        raw_total_bytes = 0;
+        raw_lru_clock = 0;
+        rt_mutex_release(raw_lock);
+    }
+}
+
 /* ---------- UI-Thread L8 Icon LRU Cache ---------- */
 
 typedef struct
@@ -292,8 +462,9 @@ typedef struct
     bool used;
     bool real_icon;
     uint32_t last_use;
+    uint32_t checked_rev;
     unsigned size_px;
-    char key[48]; /* "<app_id>_<sha16>_<px>" */
+    char key[48]; /* "<app_id>_<sha12>_<px>" */
     uint8_t *raw_alloc;
     uint8_t *pixels;
     lv_image_dsc_t dsc;
@@ -306,6 +477,11 @@ void store_icon_cache_init(void)
 {
     memset(icon_slots, 0, sizeof(icon_slots));
     icon_lru_clock = 0;
+    memset(raw_slots, 0, sizeof(raw_slots));
+    raw_lru_clock = 0;
+    raw_total_bytes = 0;
+    if (!raw_lock)
+        raw_lock = rt_mutex_create("sticon", RT_IPC_FLAG_PRIO);
 }
 
 static void release_slot(icon_slot_t *slot)
@@ -318,6 +494,7 @@ static void release_slot(icon_slot_t *slot)
     slot->pixels = NULL;
     slot->used = false;
     slot->real_icon = false;
+    slot->checked_rev = 0;
     slot->key[0] = '\0';
 }
 
@@ -326,16 +503,29 @@ void store_icon_cache_clear(void)
     lv_draw_wait_for_finish();
     for (unsigned i = 0; i < ICON_LRU_SLOTS; ++i)
         release_slot(&icon_slots[i]);
+    store_icon_raw_clear();
+}
+
+void store_icon_cache_deinit(void)
+{
+    store_icon_cache_clear();
+    if (raw_lock)
+    {
+        rt_mutex_delete(raw_lock);
+        raw_lock = NULL;
+    }
 }
 
 const lv_image_dsc_t *store_icon_cache_get(const char *app_id, const char *png_path,
-                                           const char *sha_prefix, unsigned size_px)
+                                           const char *sha_prefix, unsigned size_px,
+                                           uint32_t icon_rev, bool *out_changed)
 {
+    if (out_changed) *out_changed = false;
     if (!app_id || !size_px) return NULL;
     char key[48];
     snprintf(key, sizeof(key), "%s_%.12s_%u", app_id, sha_prefix ? sha_prefix : "", size_px);
 
-    /* 1. Check cache hit (if previously placeholder, check if PNG file now exists) */
+    /* 1. Check decoded L8 LRU cache hit */
     icon_slot_t *hit = NULL;
     for (unsigned i = 0; i < ICON_LRU_SLOTS; ++i)
     {
@@ -345,16 +535,19 @@ const lv_image_dsc_t *store_icon_cache_get(const char *app_id, const char *png_p
             break;
         }
     }
-    if (hit && hit->real_icon)
+    if (hit && (hit->real_icon || hit->checked_rev == icon_rev))
     {
         hit->last_use = ++icon_lru_clock;
         return &hit->dsc;
     }
 
-    /* 2. Try reading PNG bytes from TF cache if path supplied */
+    /* 2. Prefer in-memory raw PNG cache (zero SD I/O; works without TF card!) */
     uint8_t *png_buf = NULL;
     size_t png_len = 0;
-    if (png_path && *png_path && storage_card_io_available())
+    (void)store_icon_raw_copy(app_id, sha_prefix, &png_buf, &png_len);
+
+    /* 3. Fallback to TF disk cache when not in raw PSRAM cache */
+    if (!png_buf && png_path && *png_path && storage_card_io_available())
     {
         struct stat st;
         storage_lock();
@@ -376,15 +569,16 @@ const lv_image_dsc_t *store_icon_cache_get(const char *app_id, const char *png_p
         storage_unlock();
     }
 
-    /* If we already had a placeholder and still no PNG on disk, return existing placeholder */
+    /* If we already had a placeholder and still no PNG, stamp checked_rev and return */
     if (hit && !png_len)
     {
         epd_app_free(png_buf);
+        hit->checked_rev = icon_rev;
         hit->last_use = ++icon_lru_clock;
         return &hit->dsc;
     }
 
-    /* 3. Pick slot (reuse hit or evict LRU) */
+    /* 4. Pick slot (reuse hit or evict LRU) */
     icon_slot_t *slot = hit;
     if (!slot)
     {
@@ -420,6 +614,7 @@ const lv_image_dsc_t *store_icon_cache_get(const char *app_id, const char *png_p
 
     slot->used = true;
     slot->real_icon = decoded;
+    slot->checked_rev = icon_rev;
     slot->size_px = size_px;
     slot->last_use = ++icon_lru_clock;
     snprintf(slot->key, sizeof(slot->key), "%s", key);
@@ -433,5 +628,6 @@ const lv_image_dsc_t *store_icon_cache_get(const char *app_id, const char *png_p
     slot->dsc.header.stride = (uint32_t)size_px;
     slot->dsc.data_size = (uint32_t)l8_bytes;
     slot->dsc.data = pixels;
+    if (out_changed) *out_changed = true;
     return &slot->dsc;
 }

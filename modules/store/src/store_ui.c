@@ -1025,8 +1025,14 @@ static void render_home(store_page_t *page)
         /* Icon */
         char icon_path[EPD_PKG_PATH_MAX] = {0};
         (void)store_icon_cache_path(a, icon_path, sizeof(icon_path));
-        const lv_image_dsc_t *dsc = store_icon_cache_get(a->id, icon_path, a->icon_sha256, STORE_ICON_CARD_PX);
-        if (dsc) lv_image_set_src(r->icon, dsc);
+        bool icon_changed = false;
+        const lv_image_dsc_t *dsc = store_icon_cache_get(a->id, icon_path, a->icon_sha256,
+                                                         STORE_ICON_CARD_PX, st.icon_rev, &icon_changed);
+        if (dsc && (icon_changed || lv_image_get_src(r->icon) != dsc))
+        {
+            lv_image_set_src(r->icon, dsc);
+            lv_obj_invalidate(r->icon);
+        }
 
         /* Texts */
         epd_app_text(r->name_lbl, a->name);
@@ -1223,8 +1229,14 @@ static void render_detail(store_page_t *page)
 
     char icon_path[EPD_PKG_PATH_MAX] = {0};
     (void)store_icon_cache_path(a, icon_path, sizeof(icon_path));
-    const lv_image_dsc_t *dsc = store_icon_cache_get(a->id, icon_path, a->icon_sha256, STORE_ICON_DETAIL_PX);
-    if (dsc) lv_image_set_src(page->detail_icon, dsc);
+    bool icon_changed = false;
+    const lv_image_dsc_t *dsc = store_icon_cache_get(a->id, icon_path, a->icon_sha256,
+                                                     STORE_ICON_DETAIL_PX, st.icon_rev, &icon_changed);
+    if (dsc && (icon_changed || lv_image_get_src(page->detail_icon) != dsc))
+    {
+        lv_image_set_src(page->detail_icon, dsc);
+        lv_obj_invalidate(page->detail_icon);
+    }
 
     epd_app_text(page->title_lbl, a->name);
     epd_app_text(page->detail_name, a->name);

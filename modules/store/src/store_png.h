@@ -23,11 +23,19 @@ bool store_png_decode_to_l8(const uint8_t *png_data, size_t png_len,
 void store_png_placeholder_l8(const char *app_id, uint8_t *out_l8,
                               unsigned w, unsigned h);
 
+/* Thread-safe raw PNG cache in PSRAM (zero-SD handoff + no-TF-card support). */
+void store_icon_raw_put(const char *app_id, const char *sha_prefix,
+                        const uint8_t *png, size_t len);
+bool store_icon_raw_has(const char *app_id, const char *sha_prefix);
+void store_icon_raw_clear(void);
+
 /* UI-thread LRU cache of decoded L8 icons (in PSRAM). */
 void store_icon_cache_init(void);
 void store_icon_cache_clear(void);
+void store_icon_cache_deinit(void);
 const lv_image_dsc_t *store_icon_cache_get(const char *app_id, const char *png_path,
-                                           const char *sha_prefix, unsigned size_px);
+                                           const char *sha_prefix, unsigned size_px,
+                                           uint32_t icon_rev, bool *out_changed);
 
 #ifdef __cplusplus
 }

@@ -1049,6 +1049,46 @@
       ]
     },
     {
+      "id": "store-icon-bundle",
+      "entry": "tests/store_icon_bundle/run.py",
+      "platform": "windows",
+      "groups": [
+        "quick",
+        "full"
+      ],
+      "timeout_s": 60,
+      "risks": [
+        "NET-01",
+        "APP-EXT-01"
+      ],
+      "covers": [
+        "modules/store/src/store_icon_bundle.h",
+        "modules/store/src/store_net.c",
+        "modules/store/src/store_service.c",
+        "tests/store_icon_bundle/"
+      ]
+    },
+    {
+      "id": "store-icon-bundle-asan",
+      "entry": "tests/store_icon_bundle/run.py",
+      "platform": "linux-asan",
+      "groups": [
+        "quick",
+        "full"
+      ],
+      "timeout_s": 60,
+      "risks": [
+        "NET-01",
+        "APP-EXT-01"
+      ],
+      "covers": [
+        "modules/store/src/store_icon_bundle.h",
+        "modules/store/src/store_net.c",
+        "modules/store/src/store_service.c",
+        "tests/store_icon_bundle/"
+      ]
+    },
+    {
       "id": "release-version",
       "entry": "tests/release_version/run.py",
       "platform": "windows",

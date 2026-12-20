@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "store_service.h"
 #include "store_net.h"
+#include "store_png.h"
 #include "epd_memory.h"
 #include "network.h"
 #include "storage_file.h"
@@ -15,7 +16,15 @@
 #define DBG_LVL DBG_INFO
 #include <rtdbg.h>
 
-#define STORE_WANT_ICONS_MAX 6u
+#define STORE_WANT_ICONS_MAX   6u
+#define STORE_BG_PREFETCH_STEP 10u
+#define STORE_ICON_BATCH_MAX   10u
+#define STORE_BATCH_FLUSH_MS   1500u
+
+static unsigned long ticks_to_ms(rt_tick_t ticks)
+{
+    return (unsigned long)((uint64_t)ticks * 1000u / RT_TICK_PER_SECOND);
+}
 
 static rt_mutex_t svc_lock;
 static store_catalog_t *shared_catalog;
@@ -42,6 +51,9 @@ static char last_error[128];
 
 static char want_icons[STORE_WANT_ICONS_MAX][EPD_PKG_ID_MAX];
 static unsigned want_icons_count;
+static uint32_t want_icons_gen;
+static uint64_t failed_icon_mask;
+static char bundle_unsupported_url[EPD_PKG_URL_MAX];
 
 static uint32_t status_rev;
 static uint32_t icon_rev;
@@ -153,6 +165,7 @@ static void clear_dir_files(const char *dir_path)
 
 static void handle_clear_cache(void)
 {
+    store_icon_raw_clear();
     tf_io_busy = true;
     clear_dir_files(STORE_ICON_DIR);
     clear_dir_files(STORE_TMP_DIR);
@@ -166,6 +179,8 @@ static void handle_clear_cache(void)
             shared_catalog->etag[0] = '\0';
             shared_catalog->locale[0] = '\0';
         }
+        failed_icon_mask = 0;
+        bundle_unsupported_url[0] = '\0';
         ++icon_rev;
         push_toast_event_locked(STORE_TOAST_CACHE_CLEARED, NULL);
         rt_mutex_release(svc_lock);
@@ -173,7 +188,21 @@ static void handle_clear_cache(void)
     notify_ui(0);
 }
 
-static void handle_refresh(epd_service_t *svc, bool force)
+static epd_http_session_t *ensure_http_session(epd_http_session_t **slot)
+{
+    if (!slot) return NULL;
+    if (!*slot) *slot = epd_http_session_create();
+    return *slot;
+}
+
+static void close_http_session(epd_http_session_t **slot)
+{
+    if (!slot || !*slot) return;
+    epd_http_session_destroy(*slot);
+    *slot = NULL;
+}
+
+static void handle_refresh(epd_service_t *svc, bool force, epd_http_session_t **http_session)
 {
     epd_pkg_env_t env;
     epd_pkg_get_env(&env);
@@ -253,11 +282,14 @@ static void handle_refresh(epd_service_t *svc, bool force)
     char new_etag[48] = {0};
     char diag[96] = {0};
 
+    rt_tick_t t_cat = rt_tick_get();
     store_net_err_t err = store_net_fetch_catalog(
+        ensure_http_session(http_session),
         base_url, env.target, env.abi, req_locale,
         force ? NULL : cached_etag,
         &json_buf, &json_len, new_etag, sizeof(new_etag),
         worker_cancelled, svc, diag, sizeof(diag));
+    unsigned long cat_ms = ticks_to_ms(rt_tick_get() - t_cat);
 
     if (err == STORE_NET_OK && json_buf && json_len > 0)
     {
@@ -286,9 +318,11 @@ static void handle_refresh(epd_service_t *svc, bool force)
                     }
                     last_online = true;
                     last_error[0] = '\0';
+                    failed_icon_mask = 0;
                     rt_mutex_release(svc_lock);
                 }
-                LOG_I("catalog updated: apps=%u locale=%s etag=%s", parsed->app_count, req_locale, new_etag);
+                LOG_I("catalog updated: apps=%u locale=%s etag=%s ms=%lu",
+                      parsed->app_count, req_locale, new_etag, cat_ms);
             }
             else
             {
@@ -317,9 +351,10 @@ static void handle_refresh(epd_service_t *svc, bool force)
             }
             last_online = true;
             last_error[0] = '\0';
+            failed_icon_mask = 0;
             rt_mutex_release(svc_lock);
         }
-        LOG_I("catalog unchanged (304)");
+        LOG_I("catalog unchanged (304) ms=%lu", cat_ms);
     }
     else if (err != STORE_NET_CANCELLED)
     {
@@ -617,61 +652,238 @@ static void run_uninstall_task(epd_service_t *svc, const store_task_t *task)
     notify_ui(0);
 }
 
-static bool prefetch_one_icon(epd_service_t *svc)
+static bool worker_has_higher_priority_work(uint32_t snap_gen)
 {
-    if (tf_release_req || !network_ready() || !storage_card_io_available()) return false;
+    bool preempt = false;
+    if (svc_lock && rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
+    {
+        preempt = req_clear_cache || req_refresh || task_queue_count > 0 ||
+                  want_icons_gen != snap_gen;
+        rt_mutex_release(svc_lock);
+    }
+    return preempt;
+}
 
-    store_app_t *target_app = epd_app_alloc(sizeof(*target_app), EPD_APP_PSRAM);
-    if (!target_app) return false;
-    bool found = false;
+typedef struct
+{
+    unsigned cat_idx;
+    store_app_t app;
+} icon_fetch_item_t;
 
+static bool prefetch_icons_burst(epd_service_t *svc, epd_http_session_t **http_session)
+{
+    if (tf_release_req || !network_ready()) return false;
+
+    icon_fetch_item_t *batch = epd_app_alloc(STORE_ICON_BATCH_MAX * sizeof(*batch), EPD_APP_PSRAM);
+    if (!batch) return false;
+
+    unsigned cand_n = 0;
+    bool is_visible = true;
+    uint32_t snap_gen = 0;
+
+    /* Snapshot candidate apps under svc_lock ONLY (zero disk/storage_lock nesting!). */
     if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
     {
+        snap_gen = want_icons_gen;
         if (shared_catalog && shared_catalog->loaded)
         {
-            for (unsigned i = 0; i < want_icons_count && !found; ++i)
+            /* Priority 1: currently visible icons on active page */
+            for (unsigned i = 0; i < want_icons_count && cand_n < STORE_WANT_ICONS_MAX; ++i)
             {
-                const store_app_t *a = store_catalog_find(shared_catalog, want_icons[i]);
-                if (!a || !a->icon_url[0]) continue;
-                char path[EPD_PKG_PATH_MAX];
-                if (!store_icon_cache_path(a, path, sizeof(path))) continue;
-                struct stat st;
-                storage_lock();
-                bool cached = (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 32);
-                storage_unlock();
-                if (!cached)
+                for (unsigned ci = 0; ci < shared_catalog->app_count && ci < STORE_MAX_APPS; ++ci)
                 {
-                    *target_app = *a;
-                    found = true;
+                    const store_app_t *a = &shared_catalog->apps[ci];
+                    if (strcmp(a->id, want_icons[i]) != 0) continue;
+                    if (!a->icon_url[0]) break;
+                    if (failed_icon_mask & (1ull << ci)) break;
+                    batch[cand_n].cat_idx = ci;
+                    batch[cand_n].app = *a;
+                    ++cand_n;
+                    break;
                 }
             }
         }
         rt_mutex_release(svc_lock);
     }
-    if (!found)
+
+    /* Filter out already-cached visible icons OUTSIDE svc_lock. */
+    unsigned miss_n = 0;
+    for (unsigned i = 0; i < cand_n; ++i)
     {
-        epd_app_free(target_app);
+        if (!store_net_icon_cached(&batch[i].app))
+            batch[miss_n++] = batch[i];
+    }
+
+    /* Priority 2: if all visible icons are ready, prefetch remaining catalog icons
+     * on the same warm Keep-Alive TLS session so page flips are 0 ms instant! */
+    if (miss_n == 0)
+    {
+        is_visible = false;
+        unsigned total_apps = 0;
+        if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
+        {
+            if (shared_catalog && shared_catalog->loaded)
+                total_apps = shared_catalog->app_count < STORE_MAX_APPS ? shared_catalog->app_count : STORE_MAX_APPS;
+            rt_mutex_release(svc_lock);
+        }
+        for (unsigned ci = 0; ci < total_apps && miss_n < STORE_BG_PREFETCH_STEP; ++ci)
+        {
+            if (worker_cancelled(svc) || worker_has_higher_priority_work(snap_gen)) break;
+            store_app_t probe;
+            bool ok = false;
+            if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
+            {
+                if (shared_catalog && shared_catalog->loaded && ci < shared_catalog->app_count &&
+                    shared_catalog->apps[ci].icon_url[0] && !(failed_icon_mask & (1ull << ci)))
+                {
+                    probe = shared_catalog->apps[ci];
+                    ok = true;
+                }
+                rt_mutex_release(svc_lock);
+            }
+            if (ok && !store_net_icon_cached(&probe))
+            {
+                batch[miss_n].cat_idx = ci;
+                batch[miss_n].app = probe;
+                ++miss_n;
+            }
+        }
+    }
+
+    if (miss_n == 0)
+    {
+        epd_app_free(batch);
         return false;
     }
 
     char base_url[EPD_PKG_URL_MAX];
     store_effective_repo_url(base_url, sizeof(base_url));
-    tf_io_busy = true;
-    store_net_err_t err = store_net_fetch_icon(base_url, target_app, worker_cancelled, svc);
-    tf_io_busy = false;
-    epd_app_free(target_app);
 
-    if (err == STORE_NET_OK)
+    rt_tick_t t_batch = rt_tick_get();
+    rt_tick_t t_last_flush = t_batch;
+    unsigned orig_miss_n = miss_n;
+    unsigned fetched = 0;
+    unsigned unflushed = 0;
+    bool network_lost = false;
+    bool used_bundle = false;
+
+    /* Phase B turbo: fetch missing same-origin icons in ONE HTTP request via /api/v1/icons/bundle.
+     * Transparently falls back to Phase A Keep-Alive individual GETs if server returns 404/405/501. */
+    if (miss_n >= 2u && strcmp(bundle_unsupported_url, base_url) != 0 &&
+        !worker_cancelled(svc) && network_ready() && !worker_has_higher_priority_work(snap_gen))
+    {
+        store_app_t *bundle_apps = epd_app_alloc(miss_n * sizeof(*bundle_apps), EPD_APP_PSRAM);
+        if (bundle_apps)
+        {
+            for (unsigned i = 0; i < miss_n; ++i) bundle_apps[i] = batch[i].app;
+            unsigned b_got = 0;
+            bool b_unsupported = false;
+            tf_io_busy = true;
+            store_net_err_t b_err = store_net_fetch_icon_bundle(
+                ensure_http_session(http_session), base_url, bundle_apps, miss_n,
+                &b_got, &b_unsupported, worker_cancelled, svc);
+            tf_io_busy = false;
+            epd_app_free(bundle_apps);
+
+            if (b_unsupported)
+            {
+                snprintf(bundle_unsupported_url, sizeof(bundle_unsupported_url), "%s", base_url);
+                LOG_I("icons bundle unsupported on server; falling back to keep-alive GETs");
+            }
+            else if (b_err == STORE_NET_OFFLINE)
+            {
+                network_lost = true;
+            }
+            else if (b_err == STORE_NET_OK)
+            {
+                used_bundle = true;
+                fetched += b_got;
+                unflushed += b_got;
+                /* Compact remaining uncached items (if any external/skipped icons remain). */
+                unsigned rem = 0;
+                for (unsigned i = 0; i < miss_n; ++i)
+                {
+                    if (!store_net_icon_cached(&batch[i].app))
+                        batch[rem++] = batch[i];
+                }
+                miss_n = rem;
+            }
+        }
+    }
+
+    for (unsigned i = 0; !network_lost && i < miss_n; ++i)
+    {
+        if (worker_cancelled(svc) || !network_ready() || worker_has_higher_priority_work(snap_gen))
+            break;
+
+        tf_io_busy = true;
+        store_net_err_t err = store_net_fetch_icon(
+            ensure_http_session(http_session), base_url, &batch[i].app, worker_cancelled, svc);
+        tf_io_busy = false;
+
+        if (err == STORE_NET_OK)
+        {
+            ++fetched;
+            ++unflushed;
+            /* For visible page icons, coalesce into ONE crisp E-Ink redraw when the
+             * page batch finishes, unless a slow link exceeds STORE_BATCH_FLUSH_MS. */
+            if (is_visible && (i + 1u < miss_n) &&
+                ticks_to_ms(rt_tick_get() - t_last_flush) >= STORE_BATCH_FLUSH_MS)
+            {
+                if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
+                {
+                    ++icon_rev;
+                    rt_mutex_release(svc_lock);
+                }
+                notify_ui(0);
+                unflushed = 0;
+                t_last_flush = rt_tick_get();
+            }
+        }
+        else if (err == STORE_NET_CANCELLED)
+        {
+            break;
+        }
+        else if (err == STORE_NET_OFFLINE)
+        {
+            network_lost = true;
+            break;
+        }
+        else
+        {
+            /* Remember permanent/404 failure for this catalog rev to avoid retry spin. */
+            if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
+            {
+                if (batch[i].cat_idx < STORE_MAX_APPS)
+                    failed_icon_mask |= (1ull << batch[i].cat_idx);
+                rt_mutex_release(svc_lock);
+            }
+        }
+    }
+
+    epd_app_free(batch);
+
+    if (unflushed > 0)
     {
         if (rt_mutex_take(svc_lock, RT_WAITING_FOREVER) == RT_EOK)
         {
             ++icon_rev;
             rt_mutex_release(svc_lock);
         }
-        notify_ui(0);
-        return true;
+        /* Only repaint current screen when visible page icons arrived; off-screen
+         * background prefetch silently warms cache with zero E-Ink flicker! */
+        if (is_visible) notify_ui(0);
     }
-    return false;
+
+    if (fetched > 0)
+    {
+        LOG_I("icons %s batch (%s): fetched=%u/%u ms=%lu",
+              is_visible ? "visible" : "bg", used_bundle ? "bundle" : "keepalive",
+              fetched, orig_miss_n, ticks_to_ms(rt_tick_get() - t_batch));
+    }
+
+    /* Continue loop while more background icons remain or if preempted by page flip. */
+    return !network_lost && !worker_cancelled(svc) && (fetched > 0 || worker_has_higher_priority_work(snap_gen));
 }
 
 static void store_worker_run(epd_service_t *svc)
@@ -679,6 +891,7 @@ static void store_worker_run(epd_service_t *svc)
     active_service = svc;
     epd_service_set_reclaimable(svc, true);
     bool sleep_held = false;
+    epd_http_session_t *http_session = NULL;
     store_task_t *task = epd_app_alloc(sizeof(*task), EPD_APP_PSRAM);
     if (!task)
     {
@@ -690,6 +903,7 @@ static void store_worker_run(epd_service_t *svc)
     {
         if (tf_release_req)
         {
+            close_http_session(&http_session);
             if (sleep_held) { epd_service_sleep_release(svc); sleep_held = false; }
             if (storage_card_io_available())
                 tf_release_req = false;
@@ -730,11 +944,13 @@ static void store_worker_run(epd_service_t *svc)
 
         if (do_clear)
         {
+            close_http_session(&http_session);
             handle_clear_cache();
             continue;
         }
         if (have_task)
         {
+            close_http_session(&http_session);
             if (!sleep_held) sleep_held = epd_service_sleep_acquire(svc);
             if (task->is_uninstall)
                 run_uninstall_task(svc, task);
@@ -765,16 +981,19 @@ static void store_worker_run(epd_service_t *svc)
 
         if (do_refresh)
         {
-            handle_refresh(svc, do_force);
+            handle_refresh(svc, do_force, &http_session);
             continue;
         }
 
-        if (prefetch_one_icon(svc))
+        if (prefetch_icons_burst(svc, &http_session))
             continue;
 
+        /* Burst finished: release Keep-Alive TLS buffers before going idle! */
+        close_http_session(&http_session);
         (void)epd_service_wait(svc, RT_WAITING_FOREVER);
     }
 
+    close_http_session(&http_session);
     epd_app_free(task);
     if (sleep_held) epd_service_sleep_release(svc);
     active_service = NULL;
@@ -825,6 +1044,12 @@ static int store_service_command(int argc, char **argv)
     {
         store_service_request_refresh(true);
         rt_kprintf("store: refresh queued\n");
+        return 0;
+    }
+    if (strcmp(argv[0], "clear") == 0)
+    {
+        store_service_request_clear_cache();
+        rt_kprintf("store: clear queued\n");
         return 0;
     }
     if (strcmp(argv[0], "url") == 0)
@@ -1122,9 +1347,17 @@ bool store_service_cancel_task(const char *app_id)
 void store_service_want_icons(const char ids[][EPD_PKG_ID_MAX], unsigned count)
 {
     if (!svc_lock || rt_mutex_take(svc_lock, RT_WAITING_FOREVER) != RT_EOK) return;
-    want_icons_count = count > STORE_WANT_ICONS_MAX ? STORE_WANT_ICONS_MAX : count;
-    for (unsigned i = 0; i < want_icons_count; ++i)
-        snprintf(want_icons[i], sizeof(want_icons[i]), "%s", ids[i]);
+    unsigned capped = count > STORE_WANT_ICONS_MAX ? STORE_WANT_ICONS_MAX : count;
+    bool changed = (capped != want_icons_count);
+    for (unsigned i = 0; !changed && i < capped; ++i)
+        if (strcmp(want_icons[i], ids[i]) != 0) changed = true;
+    if (changed)
+    {
+        want_icons_count = capped;
+        for (unsigned i = 0; i < want_icons_count; ++i)
+            snprintf(want_icons[i], sizeof(want_icons[i]), "%s", ids[i]);
+        ++want_icons_gen;
+    }
     rt_mutex_release(svc_lock);
-    wake_worker();
+    if (changed) wake_worker();
 }

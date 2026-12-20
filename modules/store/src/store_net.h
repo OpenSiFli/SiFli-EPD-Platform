@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "epd_http.h"
 #include "store_model.h"
 
 #ifdef __cplusplus
@@ -28,9 +29,10 @@ typedef enum
 typedef bool (*store_net_cancel_fn)(void *user);
 typedef void (*store_net_progress_fn)(uint64_t downloaded, uint64_t total, void *user);
 
-/* Fetch catalog JSON with ETag / 304 support and redirect handling.
+/* Fetch catalog JSON with ETag / 304 support, gzip, Keep-Alive TLS reuse, and redirects.
  * On STORE_NET_OK, *out_json is PSRAM-allocated (caller frees with epd_app_free). */
-store_net_err_t store_net_fetch_catalog(const char *base_url, const char *target,
+store_net_err_t store_net_fetch_catalog(epd_http_session_t *session,
+                                        const char *base_url, const char *target,
                                         uint32_t abi, const char *lang,
                                         const char *cached_etag,
                                         char **out_json, size_t *out_len,
@@ -38,9 +40,21 @@ store_net_err_t store_net_fetch_catalog(const char *base_url, const char *target
                                         store_net_cancel_fn cancel, void *user,
                                         char *diag, size_t diag_cap);
 
-/* Fetch a single normalized PNG icon into /sdcard/.epd/store/icons/. */
-store_net_err_t store_net_fetch_icon(const char *base_url, const store_app_t *app,
+/* Return true if icon is already present in PSRAM raw cache or TF disk cache. */
+bool store_net_icon_cached(const store_app_t *app);
+
+/* Fetch a single PNG icon via Keep-Alive TLS into PSRAM raw cache (and TF card if mounted). */
+store_net_err_t store_net_fetch_icon(epd_http_session_t *session,
+                                     const char *base_url, const store_app_t *app,
                                      store_net_cancel_fn cancel, void *user);
+
+/* Fetch multiple same-origin PNG icons in ONE HTTP request via /api/v1/icons/bundle (EPIB v1).
+ * Sets *out_unsupported=true on 404/405/501 so callers can transparently fall back to single GETs. */
+store_net_err_t store_net_fetch_icon_bundle(epd_http_session_t *session,
+                                            const char *base_url,
+                                            const store_app_t *apps, unsigned count,
+                                            unsigned *out_fetched, bool *out_unsupported,
+                                            store_net_cancel_fn cancel, void *user);
 
 /* Download a .sap package to /sdcard/.epd/store/tmp/<id>_v<ver>.sap with:
  * - double-space preflight check (TF + target volume)
