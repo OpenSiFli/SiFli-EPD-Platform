@@ -99,6 +99,8 @@ bool epd_reader_reflow(void);
 bool epd_reader_resize(void);
 /* Repaint the bound page; publish the preference only after the new frame binds. */
 bool epd_reader_request_appearance(unsigned appearance);
+/* Effective appearance for UI controls (pending requested target while repainting). */
+unsigned epd_reader_appearance(void);
 bool epd_reader_settings_changed(void);
 void epd_reader_close(void);
 void epd_reader_collect(void); /* Reap closed sessions after worker progress/join. */

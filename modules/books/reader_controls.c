@@ -65,20 +65,23 @@ typedef struct {
 static struct {
     int tab, built_tab;
     unsigned displayed_appearance;
+    unsigned displayed_page, displayed_pages, displayed_percent, displayed_notes;
     uint8_t displayed_light_percent;
     frontlight_mode_t displayed_light_mode;
     bool displayed_light_enabled, displayed_light_mode_available;
+    bool appearance_queued, rotate_queued, queued_landscape;
+    unsigned queued_appearance;
     unsigned first, font_first, jump, light_restore;
     unsigned mark_first, mark_index, note_first;
     books_mark_t editing;
     bool dirty, touch, font_failed, ai_panel, toc_pending, toc_locate, progress_by_percent;
-    bool fast_ui, progress_paginating;
+    bool progress_paginating;
     uint32_t locale, font_ticket, progress_opened_at;
     unsigned toc_feedback;
     int navigation;
     bool mark_busy, mark_edit_pending;
     unsigned target;
-    int sheet_h, error_y, sheet_title_x, sheet_title_w;
+    int sheet_h, sheet_y, error_y, sheet_title_x, sheet_title_w;
     int compact_min, compact_max, prog_min, prog_max;
     bool sheet_child, sheet_toc_title;
     lv_obj_t *head,*dock,*bookshelf,*chapter,*tabs[5],*captions[5];
@@ -95,7 +98,7 @@ static struct {
     lv_obj_t *disp_light_val,*disp_light_toggle,*disp_light_slider;
     lv_obj_t *disp_tones[3],*disp_taps[3];
     lv_obj_t *disp_touch,*disp_rotate,*disp_chrome,*disp_key_swap,*disp_refresh_btn,*disp_more_btn;
-    lv_obj_t *disp_w_refresh,*disp_w_touch,*disp_w_neg,*disp_w_aa;
+    lv_obj_t *disp_w_refresh,*disp_w_touch,*disp_w_chrome,*disp_w_key_swap,*disp_w_neg,*disp_w_aa;
     lv_obj_t *type_size_down,*type_size_val,*type_size_up,*type_font_btn;
     lv_obj_t *type_lines[3],*type_margins[3],*type_guides[3];
     lv_obj_t *type_weight_btn,*type_aa_btn,*type_w_font,*type_w_weight;
@@ -110,17 +113,13 @@ static struct {
 } menu={.touch=true,.light_restore=45};
 
 static bool menu_landscape(void){return current->reader_landscape;}
+static unsigned menu_appearance(void)
+{
+    return menu.appearance_queued ? menu.queued_appearance : epd_reader_appearance();
+}
 static int menu_width(void){return menu_landscape()?WIDE_CONTENT_WIDTH:CONTENT_WIDTH;}
 static lv_obj_t *label(lv_obj_t *parent,const char *text,int x,int y,int width)
 {return label_create(parent,text,x,y,width,ui_font_body());}
-
-static void menu_fast_ui_set(bool active)
-{
-    if(!current || !current->screen){menu.fast_ui=false;return;}
-    if(active==menu.fast_ui)return;
-    if(active)menu.fast_ui=epd_app_fast_ui_begin(current->screen);
-    else{epd_app_fast_ui_end(current->screen);menu.fast_ui=false;}
-}
 
 static bool obj_in_subtree(lv_obj_t *obj, lv_obj_t *root)
 {
@@ -194,7 +193,7 @@ static void draw_night_icon(lv_event_t *event)
     lv_area_t a;
     lv_obj_get_coords(lv_event_get_current_target_obj(event), &a);
     lv_layer_t *layer = lv_event_get_layer(event);
-    bool negative = (ui_settings_index(UI_SETTING_READER_APPEARANCE) & UI_READER_NEGATIVE) != 0;
+    bool negative = (menu_appearance() & UI_READER_NEGATIVE) != 0;
     int32_t cx = (a.x1 + a.x2) / 2, cy = (a.y1 + a.y2) / 2;
     lv_draw_arc_dsc_t arc;
     lv_draw_arc_dsc_init(&arc);
@@ -451,7 +450,7 @@ static void reset_panel_handles(void)
     memset(menu.disp_tones,0,sizeof(menu.disp_tones));
     memset(menu.disp_taps,0,sizeof(menu.disp_taps));
     menu.disp_touch=menu.disp_rotate=menu.disp_chrome=menu.disp_key_swap=menu.disp_refresh_btn=menu.disp_more_btn=NULL;
-    menu.disp_w_refresh=menu.disp_w_touch=menu.disp_w_neg=menu.disp_w_aa=NULL;
+    menu.disp_w_refresh=menu.disp_w_touch=menu.disp_w_chrome=menu.disp_w_key_swap=menu.disp_w_neg=menu.disp_w_aa=NULL;
     menu.type_size_down=menu.type_size_val=menu.type_size_up=menu.type_font_btn=NULL;
     memset(menu.type_lines,0,sizeof(menu.type_lines));
     memset(menu.type_margins,0,sizeof(menu.type_margins));
@@ -462,7 +461,7 @@ static void reset_panel_handles(void)
     memset(menu.panes,0,sizeof(menu.panes));
     memset(menu.tabs,0,sizeof(menu.tabs));
     memset(menu.captions,0,sizeof(menu.captions));
-    menu.sheet_h=0;menu.error_y=-1;menu.sheet_title_x=-1;menu.sheet_title_w=-1;
+    menu.sheet_h=0;menu.sheet_y=-1;menu.error_y=-1;menu.sheet_title_x=-1;menu.sheet_title_w=-1;
     menu.compact_min=menu.compact_max=menu.prog_min=menu.prog_max=-1;
     menu.sheet_child=false;menu.sheet_toc_title=false;
     menu.ai_panel=false;
@@ -499,11 +498,9 @@ void books_menu_close(void)
     epd_reader_pagination_request(false);
     epd_reader_toc_prepare(false);
     books_prefs_flush();
-    /* Leave fast_ui BEFORE deleting the overlay so the uncovered reader page
-     * renders in crisp 16-gray GL16_FAST with automatic fast_polish cleanup. */
-    menu_fast_ui_set(false);
     destroy_panel();
     menu.tab=0;menu.navigation=0;menu.mark_edit_pending=false;menu.progress_paginating=false;
+    menu.quick_mark_pending=false;menu.rotate_queued=false;
     epd_app_free(menu.collapsed);menu.collapsed=NULL;menu.collapsed_bytes=0;menu.first=0;menu.toc_locate=false;
     ui_reader_background_pause(menu.font_ticket ||
         (current && current->foreground && current->popup && !lv_obj_has_flag(current->popup,LV_OBJ_FLAG_HIDDEN)));
@@ -519,8 +516,10 @@ static void outside(lv_event_t *event)
 static void keyboard_hide(void)
 {
     if(menu.keyboard)lv_obj_add_flag(menu.keyboard,LV_OBJ_FLAG_HIDDEN);
-    if(!menu_landscape() && menu.sheet && menu.tab==PROGRESS)
-        lv_obj_set_y(menu.sheet,HEIGHT-108-sheet_height_for(PROGRESS));
+    if(!menu_landscape() && menu.sheet){
+        int want_y=HEIGHT-108-sheet_height_for(menu.tab);
+        if(menu.sheet_y!=want_y){lv_obj_set_y(menu.sheet,want_y);menu.sheet_y=want_y;}
+    }
 }
 static void keyboard_show(bool number,lv_event_cb_t callback)
 {
@@ -535,7 +534,7 @@ static void keyboard_show(bool number,lv_event_cb_t callback)
     lv_obj_set_size(menu.keyboard,wide && number?WIDE_COLUMN_WIDTH:WIDTH,epd_keyboard_preferred_height(menu.keyboard));
     lv_obj_align(menu.keyboard,wide?LV_ALIGN_BOTTOM_RIGHT:LV_ALIGN_BOTTOM_MID,wide?-WIDE_INSET:0,0);
     lv_obj_remove_flag(menu.keyboard,LV_OBJ_FLAG_HIDDEN);
-    if(!wide && number)lv_obj_set_y(menu.sheet,112);
+    if(!wide && number){lv_obj_set_y(menu.sheet,112);menu.sheet_y=112;}
 }
 static void jump_editor(lv_event_t *event)
 {
@@ -562,6 +561,10 @@ static void sync_compact(void)
 {
     const ui_reader_view_t *v=ui_reader_view();char text[80];
     menu.progress_by_percent=progress_uses_percent(v);
+    menu.displayed_page=v->page;
+    menu.displayed_pages=v->pages;
+    menu.displayed_percent=v->percent;
+    menu.displayed_notes=0;
     menu.jump=menu.progress_by_percent?v->percent:v->page;
     if(menu.progress_by_percent)snprintf(text,sizeof(text),"%u%%",menu.jump);
     else snprintf(text,sizeof(text),"%u / %u",menu.jump,v->pages);
@@ -600,7 +603,12 @@ static void sync_progress(void)
     const ui_reader_view_t *v=ui_reader_view();char text[80];
     bool wide=menu_landscape();
     int span=wide?WIDE_COLUMN_WIDTH:CONTENT_WIDTH;
+    unsigned notes=epd_reader_note_count();
     menu.progress_by_percent=progress_uses_percent(v);
+    menu.displayed_page=v->page;
+    menu.displayed_pages=v->pages;
+    menu.displayed_percent=v->percent;
+    menu.displayed_notes=notes;
     menu.jump=menu.progress_by_percent?v->percent:v->page;
     if(menu.progress_by_percent)snprintf(text,sizeof(text),"%u%%",menu.jump);
     else snprintf(text,sizeof(text),"%u / %u",menu.jump,v->pages);
@@ -625,7 +633,6 @@ static void sync_progress(void)
     }
     disable(menu.prog_jump_input,!v->pages);
     disable(menu.prog_jump_btn,!v->pages);
-    unsigned notes=epd_reader_note_count();
     bool has_notes=notes!=0;
     if(!wide && has_notes!=menu.prog_has_notes){
         int mw=has_notes?span/2-6:span;
@@ -835,7 +842,7 @@ static bool mark_action(int target)
 static void sync_type(void)
 {
     bool wide=menu_landscape();
-    unsigned appearance=menu.displayed_appearance=ui_settings_index(UI_SETTING_READER_APPEARANCE);
+    unsigned appearance=menu.displayed_appearance=menu_appearance();
     bool antialias=(appearance & UI_READER_ANTIALIAS)!=0;
     static const unsigned line_indices[]={1,3,4},margin_indices[]={0,2,4};
     unsigned sz=ui_settings_index(UI_SETTING_FONT_SIZE);
@@ -844,6 +851,8 @@ static void sync_type(void)
     disable(menu.type_size_up,sz>=7);
     options_sync(menu.type_lines,UI_SETTING_LINE_SPACING,line_indices,3);
     options_sync(menu.type_margins,UI_SETTING_MARGIN,margin_indices,3);
+    for(unsigned i=0;i<3;++i)
+        choice_set_selected(menu.type_guides[i],(appearance & UI_READER_GUIDE_MASK)==2u*i);
     if(wide){
         text_update(menu.type_w_font,ui_settings_value(UI_SETTING_FONT));
         text_update(menu.type_w_weight,ui_settings_value(UI_SETTING_FONT_WEIGHT));
@@ -852,8 +861,6 @@ static void sync_type(void)
     char fbtn[80],wbtn[64],abtn[64];
     snprintf(fbtn,sizeof(fbtn),"%s: %s",BR(fonts),ui_settings_value(UI_SETTING_FONT));
     choice_set_text(menu.type_font_btn,fbtn);
-    for(unsigned i=0;i<3;++i)
-        choice_set_selected(menu.type_guides[i],(appearance & UI_READER_GUIDE_MASK)==2u*i);
     snprintf(wbtn,sizeof(wbtn),"%s: %s",BR(weight),ui_settings_value(UI_SETTING_FONT_WEIGHT));
     snprintf(abtn,sizeof(abtn),"%s: %s",BR(antialias),antialias?BR(on):BR(off));
     choice_set_text(menu.type_weight_btn,wbtn);
@@ -880,6 +887,10 @@ static void ensure_type_pane(void)
         options_into(c,UI_SETTING_LINE_SPACING,lines,line_indices,3,WIDE_RIGHT_X,48,span,menu.type_lines);
         label(c,BR(margin),WIDE_RIGHT_X,146,span);
         options_into(c,UI_SETTING_MARGIN,margins,margin_indices,3,WIDE_RIGHT_X,194,span,menu.type_margins);
+        label(c,BR(guide),WIDE_RIGHT_X,292,span);
+        int gw=(span-20)/3;
+        for(unsigned i=0;i<3;++i)
+            menu.type_guides[i]=choice(c,guides[i],WIDE_RIGHT_X+(gw+10)*(int)i,340,gw,GUIDE_OFF-(int)i,false);
         row_ex(c,BR(fonts),"",0,146,span,FONTS,&menu.type_w_font);
         row_ex(c,BR(weight),"",0,222,span,WEIGHT,&menu.type_w_weight);
         return;
@@ -935,7 +946,7 @@ static void sync_display(void)
     menu.displayed_light_mode=light.mode;
     menu.displayed_light_enabled=light.available && !light.locked;
     menu.displayed_light_mode_available=light.mode_available;
-    unsigned appearance=menu.displayed_appearance=ui_settings_index(UI_SETTING_READER_APPEARANCE);
+    unsigned appearance=menu.displayed_appearance=menu_appearance();
     bool negative=(appearance & UI_READER_NEGATIVE)!=0;
     bool antialias=(appearance & UI_READER_ANTIALIAS)!=0;
 
@@ -947,17 +958,9 @@ static void sync_display(void)
     menu.light=menu.disp_light_slider;
     menu.light_val=menu.disp_light_val;
 
-    if(wide){
-        text_update(menu.disp_w_refresh,ui_settings_value(UI_SETTING_FULL_REFRESH));
-        text_update(menu.disp_w_touch,menu.touch?BR(on):BR(off));
-        text_update(menu.disp_w_neg,negative?BR(on):BR(off));
-        text_update(menu.disp_w_aa,antialias?BR(on):BR(off));
-        return;
-    }
-
     char pbuf[16];
     snprintf(pbuf,sizeof(pbuf),"%u%%",(unsigned)light.committed_percent);
-    text_update(menu.disp_light_val,pbuf);
+    if(menu.disp_light_val)text_update(menu.disp_light_val,pbuf);
 
     static const frontlight_mode_t tone_modes[]={FRONTLIGHT_COOL,FRONTLIGHT_MIXED,FRONTLIGHT_WARM};
     for(unsigned i=0;i<3;++i){
@@ -967,6 +970,18 @@ static void sync_display(void)
     for(unsigned i=0;i<3;++i)
         choice_set_selected(menu.disp_taps[i],prefs->tap_zone==i);
 
+    const char *cname=prefs->chrome_mode==BOOKS_CHROME_PURE?BR(chrome_pure):
+                      prefs->chrome_mode==BOOKS_CHROME_FOOTER?BR(chrome_footer):BR(chrome_full);
+    if(wide){
+        text_update(menu.disp_w_refresh,ui_settings_value(UI_SETTING_FULL_REFRESH));
+        text_update(menu.disp_w_touch,menu.touch?BR(on):BR(off));
+        text_update(menu.disp_w_chrome,cname);
+        text_update(menu.disp_w_key_swap,prefs->key_swap?BR(on):BR(off));
+        text_update(menu.disp_w_neg,negative?BR(on):BR(off));
+        text_update(menu.disp_w_aa,antialias?BR(on):BR(off));
+        return;
+    }
+
     char tbuf[64],rbuf[64],cbuf[64],kbuf[64],fbuf[64];
     snprintf(tbuf,sizeof(tbuf),"%s: %s",BR(touch),menu.touch?BR(on):BR(off));
     snprintf(rbuf,sizeof(rbuf),"%s: %s",BR(orientation),BR(portrait));
@@ -974,8 +989,6 @@ static void sync_display(void)
     choice_set_selected(menu.disp_touch,!menu.touch);
     choice_set_text(menu.disp_rotate,rbuf);
 
-    const char *cname=prefs->chrome_mode==BOOKS_CHROME_PURE?BR(chrome_pure):
-                      prefs->chrome_mode==BOOKS_CHROME_FOOTER?BR(chrome_footer):BR(chrome_full);
     snprintf(cbuf,sizeof(cbuf),"%s: %s",BR(chrome),cname);
     snprintf(kbuf,sizeof(kbuf),"%s: %s",BR(key_swap),prefs->key_swap?BR(on):BR(off));
     choice_set_text(menu.disp_chrome,cbuf);
@@ -993,19 +1006,34 @@ static void ensure_display_pane(void)
     lv_obj_t *c=menu.panes[PANE_DISPLAY]=pane_container_create(PORTRAIT_SHEET_STANDARD-116);
     bool wide=menu_landscape();
     int span=wide?WIDE_COLUMN_WIDTH:CONTENT_WIDTH, right=wide?WIDE_RIGHT_X:0;
+    const char *tones[]={BR(tone_cool),BR(tone_mixed),BR(tone_warm)};
+    const int tone_acts[]={TONE_COOL,TONE_MIXED,TONE_WARM};
+    const char *taps[]={BR(tap_right),BR(tap_left),BR(tap_swipe)};
+    const int tap_acts[]={TAP_RIGHT,TAP_LEFT,TAP_SWIPE};
 
     if(wide){
-        label(c,BR(brightness),0,0,span);
-        menu.disp_light_slider=slider_create(c,12,56,span-24,0,100,0);
+        label_create(c,BR(brightness),0,0,180,ui_font_small());
+        menu.disp_light_val=label_create(c,"0%",184,0,88,ui_font_small());
+        lv_obj_set_style_text_color(menu.disp_light_val,lv_color_black(),0);
+        menu.disp_light_slider=slider_create(c,8,34,span-16,0,100,0);
         int bw=(span-16)/2;
-        menu.disp_light_toggle=choice(c,BR(light_on),0,106,bw,LIGHT_TOGGLE,false);
-        choice(c,BR(refresh_now),span-bw,106,bw,FULL_REFRESH,false);
-        row_ex(c,BR(refresh),"",0,180,span,REFRESH,&menu.disp_w_refresh);
-        row_ex(c,BR(sleep),"",0,252,span,SLEEP,NULL);
+        menu.disp_light_toggle=choice(c,BR(light_on),0,78,bw,LIGHT_TOGGLE,false);
+        choice(c,BR(refresh_now),span-bw,78,bw,FULL_REFRESH,false);
+        label_create(c,BR(tone),0,146,span,ui_font_small());
+        int pw=(span-20)/3;
+        for(unsigned i=0;i<3;++i)
+            menu.disp_tones[i]=choice(c,tones[i],(pw+10)*(int)i,178,pw,tone_acts[i],false);
+        label_create(c,BR(tap_zone),0,246,span,ui_font_small());
+        for(unsigned i=0;i<3;++i)
+            menu.disp_taps[i]=choice(c,taps[i],(pw+10)*(int)i,278,pw,tap_acts[i],false);
+        row_ex(c,BR(refresh),"",0,346,span,REFRESH,&menu.disp_w_refresh);
+        row_ex(c,BR(sleep),"",0,412,span,SLEEP,NULL);
         row_ex(c,BR(orientation),BR(landscape),right,0,span,ROTATE,NULL);
-        row_ex(c,BR(touch),"",right,72,span,TOUCH,&menu.disp_w_touch);
-        row_ex(c,BR(negative),"",right,144,span,NEGATIVE,&menu.disp_w_neg);
-        row_ex(c,BR(antialias),"",right,216,span,ANTIALIAS,&menu.disp_w_aa);
+        row_ex(c,BR(touch),"",right,74,span,TOUCH,&menu.disp_w_touch);
+        row_ex(c,BR(chrome),"",right,148,span,CHROME_CYCLE,&menu.disp_w_chrome);
+        row_ex(c,BR(key_swap),"",right,222,span,KEY_SWAP,&menu.disp_w_key_swap);
+        row_ex(c,BR(negative),"",right,296,span,NEGATIVE,&menu.disp_w_neg);
+        row_ex(c,BR(antialias),"",right,370,span,ANTIALIAS,&menu.disp_w_aa);
         return;
     }
 
@@ -1018,15 +1046,11 @@ static void ensure_display_pane(void)
     menu.disp_light_slider=slider_create(c,0,66,span,0,100,0);
 
     label_create(c,BR(tone),0,118,116,ui_font_small());
-    const char *tones[]={BR(tone_cool),BR(tone_mixed),BR(tone_warm)};
-    const int tone_acts[]={TONE_COOL,TONE_MIXED,TONE_WARM};
     int tw=(span-118-20)/3;
     for(unsigned i=0;i<3;++i)
         menu.disp_tones[i]=choice(c,tones[i],118+(tw+10)*(int)i,112,tw,tone_acts[i],false);
 
     label_create(c,BR(tap_zone),0,188,116,ui_font_small());
-    const char *taps[]={BR(tap_right),BR(tap_left),BR(tap_swipe)};
-    const int tap_acts[]={TAP_RIGHT,TAP_LEFT,TAP_SWIPE};
     for(unsigned i=0;i<3;++i)
         menu.disp_taps[i]=choice(c,taps[i],118+(tw+10)*(int)i,182,tw,tap_acts[i],false);
 
@@ -1251,7 +1275,11 @@ static void chapter_update(void)
 {
     if(!menu.chapter)return;
     char text[256];
-    if(!epd_reader_chapter_title(text,sizeof(text),NULL))snprintf(text,sizeof(text),"%s %u",BR(page),ui_reader_view()->page);
+    if(!epd_reader_chapter_title(text,sizeof(text),NULL)){
+        const ui_reader_view_t *v=ui_reader_view();
+        if(v->page)snprintf(text,sizeof(text),"%s %u",BR(page),v->page);
+        else snprintf(text,sizeof(text),"%u%%",v->percent);
+    }
     if(!strcmp(lv_label_get_text(menu.chapter),text))return;
     text_update(menu.chapter,text);
 }
@@ -1329,9 +1357,11 @@ static void build_frame(void)
     }
 
     int init_h=sheet_height_for(menu.tab==AI?READER_MENU:menu.tab);
+    int init_y=wide?WIDE_HEADER_HEIGHT:HEIGHT-108-init_h;
     int sheet_width=wide?WIDE_SHEET_WIDTH:WIDTH;
-    menu.sheet=panel_create(root,wide?WIDE_NAV_WIDTH:0,wide?WIDE_HEADER_HEIGHT:HEIGHT-108-init_h,sheet_width,init_h);
+    menu.sheet=panel_create(root,wide?WIDE_NAV_WIDTH:0,init_y,sheet_width,init_h);
     menu.sheet_h=init_h;
+    menu.sheet_y=init_y;
     lv_obj_set_style_radius(menu.sheet,wide?0:28,0);
     lv_obj_set_style_border_width(menu.sheet,wide?0:2,0);
     lv_obj_set_style_border_color(menu.sheet,lv_color_black(),0);
@@ -1381,7 +1411,6 @@ static void build(void)
         if(books_service)epd_service_ui_request(books_service,PROGRESS_PAGINATE_DELAY_MS+10u);
     }
     if(menu.tab!=TOC)epd_reader_toc_prepare(false);
-    menu_fast_ui_set(true);
     if(!current->reader_panel)build_frame();
     lv_obj_t *root=current->reader_panel;
     bool wide=menu_landscape();
@@ -1430,11 +1459,16 @@ static void build(void)
 
     bool child=parent!=0;
     int height=sheet_height_for(menu.tab);
+    int want_y=wide?WIDE_HEADER_HEIGHT:HEIGHT-108-height;
+    if(!wide && !tab_changed && menu.tab==PROGRESS &&
+       menu.keyboard && !lv_obj_has_flag(menu.keyboard,LV_OBJ_FLAG_HIDDEN))
+        want_y=112;
     int sheet_width=wide?WIDE_SHEET_WIDTH:WIDTH;
-    if(height!=menu.sheet_h){
-        if(!wide)lv_obj_set_pos(menu.sheet,0,HEIGHT-108-height);
-        lv_obj_set_height(menu.sheet,height);
+    if(height!=menu.sheet_h || want_y!=menu.sheet_y){
+        if(!wide)lv_obj_set_pos(menu.sheet,0,want_y);
+        if(height!=menu.sheet_h)lv_obj_set_height(menu.sheet,height);
         menu.sheet_h=height;
+        menu.sheet_y=want_y;
     }
     if(child!=menu.sheet_child){
         int back_x=wide?(child?WIDE_INSET:sheet_width-WIDE_INSET-64):(child?16:596);
@@ -1508,7 +1542,6 @@ void books_menu_pause(void)
     epd_reader_pagination_request(false);
     epd_reader_toc_prepare(false);
     books_prefs_flush();
-    menu_fast_ui_set(false);
     books_ai_cancel();
     close_ai_host();
     menu.navigation=0;menu.progress_paginating=false;
@@ -1518,20 +1551,35 @@ void books_menu_pause(void)
 void books_menu_process(void)
 {
     bool marks_changed=books_marks_process();
-    if(menu.quick_mark_pending && books_marks_ready() && !books_marks_busy()){
-        menu.quick_mark_pending=false;
-        unsigned count=0;
-        const books_mark_t *marks=books_marks_list(&count);
-        books_mark_t mark={0};
-        if(marks && count<BOOKS_MARK_LIMIT && epd_reader_position(&mark.source)){
-            mark.percent=ui_reader_view()->percent;
-            if(!epd_reader_page_excerpt(mark.excerpt,sizeof(mark.excerpt)))
-                epd_reader_chapter_title(mark.excerpt,sizeof(mark.excerpt),NULL);
-            bool dup=false;
-            for(unsigned i=0;i<count;++i)
-                if(!memcmp(&marks[i].source,&mark.source,sizeof(mark.source))){dup=true;break;}
-            if(dup || books_marks_submit(books_service,count,&mark))
-                epd_app_toast(BR(bookmarked),1600);
+    if(menu.quick_mark_pending && !books_marks_busy()){
+        if(books_marks_ready()){
+            menu.quick_mark_pending=false;
+            unsigned count=0;
+            const books_mark_t *marks=books_marks_list(&count);
+            books_mark_t mark={0};
+            if(!marks || !epd_reader_position(&mark.source)){
+                notice(BR(open_failed));
+            }else{
+                mark.percent=ui_reader_view()->percent;
+                if(!epd_reader_page_excerpt(mark.excerpt,sizeof(mark.excerpt)))
+                    epd_reader_chapter_title(mark.excerpt,sizeof(mark.excerpt),NULL);
+                bool dup=false;
+                for(unsigned i=0;i<count;++i)
+                    if(!memcmp(&marks[i].source,&mark.source,sizeof(mark.source))){dup=true;break;}
+                if(dup){
+                    epd_app_toast(BR(bookmarked),1600);
+                }else if(count>=BOOKS_MARK_LIMIT){
+                    notice(BR(mark_limit));
+                    epd_app_toast(BR(mark_limit),1600);
+                }else if(books_marks_submit(books_service,count,&mark)){
+                    epd_app_toast(BR(bookmarked),1600);
+                }else{
+                    notice(BR(save_failed));
+                }
+            }
+        }else if(marks_changed || books_marks_failed()){
+            menu.quick_mark_pending=false;
+            notice(BR(open_failed));
         }
     }
     if(marks_changed && menu.mark_edit_pending){
@@ -1555,14 +1603,57 @@ void books_menu_process(void)
             if(!menu.font_failed && menu.tab==FONTS)menu.tab=TYPE;
         }
     }
-    if(!current || current->id!=UI_PAGE_READER || !current->foreground)return;
+    if(!current || current->id!=UI_PAGE_READER){
+        menu.appearance_queued=false;
+        menu.rotate_queued=false;
+        return;
+    }
+    if(!current->foreground)return;
+    if(menu.appearance_queued){
+        const ui_reader_view_t *v=ui_reader_view();
+        if(v->error[0]){
+            menu.appearance_queued=false;
+            if(menu.tab)menu.dirty=true;
+        }else if(!ui_reader_settings_changed() && !menu.font_ticket &&
+                 !current->reader_reflow_pending && v->ready){
+            unsigned target=menu.queued_appearance;
+            menu.appearance_queued=false;
+            if(!epd_reader_request_appearance(target)){
+                if(menu.tab){notice(BR(save_failed));menu.dirty=true;}
+            }else if(menu.tab){
+                menu.dirty=true;
+                if(menu.head)lv_obj_invalidate(menu.head);
+            }
+        }else if(!menu.tab && books_service){
+            epd_service_ui_request(books_service,40);
+        }
+    }
+    if(menu.rotate_queued){
+        const ui_reader_view_t *v=ui_reader_view();
+        if(v->error[0] || menu.tab!=DISPLAY){
+            menu.rotate_queued=false;
+        }else if(!ui_reader_settings_changed() && !ui_reader_waiting() &&
+                 !menu.font_ticket && !current->reader_reflow_pending && v->ready){
+            bool want_landscape=menu.queued_landscape;
+            menu.rotate_queued=false;
+            if(!books_reader_request_rotation(want_landscape))notice(BR(open_failed));
+        }
+    }
     if(!epd_app_refresh_can_prepare()){
         if(menu.tab && menu.dirty && books_service)epd_service_ui_request(books_service,8);
         return;
     }
     if(!menu.tab)return;
+    {
+        unsigned cur_appearance=menu_appearance();
+        if(menu.displayed_appearance!=cur_appearance){
+            if(((menu.displayed_appearance ^ cur_appearance) & UI_READER_NEGATIVE) && menu.head)
+                lv_obj_invalidate(menu.head);
+            if(menu.tab==DISPLAY || menu.tab==TYPE)menu.dirty=true;
+            else menu.displayed_appearance=cur_appearance;
+        }
+    }
     if(menu.tab==DISPLAY){
-        if(menu.displayed_appearance!=ui_settings_index(UI_SETTING_READER_APPEARANCE))menu.dirty=true;
         if(!menu.dirty && menu.built_tab==DISPLAY &&
            (!menu.disp_light_slider || !lv_obj_has_state(menu.disp_light_slider,LV_STATE_PRESSED))){
             frontlight_snapshot_t light;frontlight_get(&light);
@@ -1584,14 +1675,30 @@ void books_menu_process(void)
         }
     }
     if(menu.tab==PROGRESS && menu.built_tab==PROGRESS){
-        if(!menu.progress_paginating && lv_tick_elaps(menu.progress_opened_at)>=PROGRESS_PAGINATE_DELAY_MS &&
-           epd_app_refresh_done()){
-            menu.progress_paginating=true;
-            epd_reader_pagination_request(true);
+        if(!menu.progress_paginating){
+            if(lv_tick_elaps(menu.progress_opened_at)>=PROGRESS_PAGINATE_DELAY_MS &&
+               epd_app_refresh_done()){
+                menu.progress_paginating=true;
+                epd_reader_pagination_request(true);
+            }else if(books_service){
+                epd_service_ui_request(books_service,50);
+            }
         }
-        if(menu.progress_by_percent!=progress_uses_percent(ui_reader_view()) &&
+        const ui_reader_view_t *v=ui_reader_view();
+        unsigned notes=epd_reader_note_count();
+        if((menu.progress_by_percent!=progress_uses_percent(v) ||
+            menu.displayed_page!=v->page || menu.displayed_pages!=v->pages ||
+            menu.displayed_percent!=v->percent || menu.displayed_notes!=notes) &&
            (!menu.slider || !lv_obj_has_state(menu.slider,LV_STATE_PRESSED)) &&
            (!menu.keyboard || lv_obj_has_flag(menu.keyboard,LV_OBJ_FLAG_HIDDEN)))
+            menu.dirty=true;
+    }
+    if(menu.tab==READER_MENU && menu.built_tab==READER_MENU){
+        const ui_reader_view_t *v=ui_reader_view();
+        if((menu.progress_by_percent!=progress_uses_percent(v) ||
+            menu.displayed_page!=v->page || menu.displayed_pages!=v->pages ||
+            menu.displayed_percent!=v->percent) &&
+           (!menu.slider || !lv_obj_has_state(menu.slider,LV_STATE_PRESSED)))
             menu.dirty=true;
     }
     if(menu.locale!=epd_locale_revision()){
@@ -1699,21 +1806,31 @@ bool books_menu_action(int target)
         if(size>=0 && size<8 && !ui_settings_set(UI_SETTING_FONT_SIZE,(unsigned)size))notice(BR(save_failed));else menu.dirty=true;return true;
     }
     if(target==NEGATIVE || target==ANTIALIAS || (target<=GUIDE_OFF && target>=GUIDE_DOTTED)){
-        unsigned appearance=ui_settings_index(UI_SETTING_READER_APPEARANCE);
+        unsigned appearance=menu_appearance();
         if(target==NEGATIVE)appearance^=UI_READER_NEGATIVE;
         else if(target==ANTIALIAS)appearance^=UI_READER_ANTIALIAS;
         else appearance=(appearance & ~(unsigned)UI_READER_GUIDE_MASK) | (unsigned)(GUIDE_OFF-target)*2u;
+        if(ui_reader_settings_changed() || menu.font_ticket || current->reader_reflow_pending || !ui_reader_view()->ready){
+            menu.appearance_queued=true;
+            menu.queued_appearance=appearance;
+            notice("");
+            menu.dirty=true;
+            if(menu.head)lv_obj_invalidate(menu.head);
+            if(books_service)epd_service_ui_request(books_service,16);
+            return true;
+        }
+        menu.appearance_queued=false;
         if(!epd_reader_request_appearance(appearance))notice(BR(save_failed));
-        else { menu.dirty=true; if(menu.head)lv_obj_invalidate(menu.head); }
+        else { notice(""); menu.dirty=true; if(menu.head)lv_obj_invalidate(menu.head); }
         return true;
     }
     if(target==QUICK_MARK){
-        if(books_marks_ready()){
-            menu.quick_mark_pending=true;
-            books_menu_process();
-        } else if(books_marks_request(ui_reader_file(),books_service)){
-            menu.quick_mark_pending=true;
-        } else notice(BR(open_failed));
+        if(!books_marks_request(ui_reader_file(),books_service)){
+            if(!books_marks_busy())notice(BR(open_failed));
+            return true;
+        }
+        menu.quick_mark_pending=true;
+        if(books_marks_ready() && !books_marks_busy())books_menu_process();
         return true;
     }
     if(target==TONE_COOL || target==TONE_MIXED || target==TONE_WARM){
@@ -1741,7 +1858,18 @@ bool books_menu_action(int target)
         return true;
     }
     if(target==ROTATE){
-        if(menu.tab==DISPLAY && !books_reader_request_rotation(!menu_landscape()))notice(BR(open_failed));
+        if(menu.tab==DISPLAY){
+            bool want_landscape=!menu_landscape();
+            if(ui_reader_settings_changed() || ui_reader_waiting() ||
+               menu.font_ticket || current->reader_reflow_pending || !ui_reader_view()->ready){
+                menu.rotate_queued=true;
+                menu.queued_landscape=want_landscape;
+                notice("");
+                if(books_service)epd_service_ui_request(books_service,16);
+            }else if(!books_reader_request_rotation(want_landscape)){
+                notice(BR(open_failed));
+            }
+        }
         return true;
     }
     if(target==FULL_REFRESH){epd_app_request_full_refresh();return true;}

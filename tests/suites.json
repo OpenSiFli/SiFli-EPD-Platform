@@ -1049,6 +1049,46 @@
       ]
     },
     {
+      "id": "books-reader-antialias",
+      "entry": "tests/books_reader_antialias/run.py",
+      "platform": "windows",
+      "groups": [
+        "quick",
+        "full"
+      ],
+      "timeout_s": 60,
+      "risks": [
+        "APP-EXT-01",
+        "PERF-01"
+      ],
+      "covers": [
+        "modules/books/reader_controls.c",
+        "modules/common/reader/reader_view.c",
+        "modules/common/reader/reader.h",
+        "tests/books_reader_antialias/"
+      ]
+    },
+    {
+      "id": "books-reader-antialias-asan",
+      "entry": "tests/books_reader_antialias/run.py",
+      "platform": "linux-asan",
+      "groups": [
+        "quick",
+        "full"
+      ],
+      "timeout_s": 60,
+      "risks": [
+        "APP-EXT-01",
+        "PERF-01"
+      ],
+      "covers": [
+        "modules/books/reader_controls.c",
+        "modules/common/reader/reader_view.c",
+        "modules/common/reader/reader.h",
+        "tests/books_reader_antialias/"
+      ]
+    },
+    {
       "id": "store-icon-bundle",
       "entry": "tests/store_icon_bundle/run.py",
       "platform": "windows",

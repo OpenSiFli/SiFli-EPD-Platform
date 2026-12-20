@@ -7007,8 +7007,13 @@ static rt_tick_t worker_idle_delay(view_state_t *current)
     }
     if (preview_ahead_pending())
         return rt_tick_from_millisecond(current->glyph_waited ? 4 : 12);
-    if (!current->background_paused && !current->failure && pagination.ends &&
-        !pagination.complete && !pagination.failed && pagination_requested())
+    bool pagination_current = pagination.session == current->session && pagination.layout == current->layout;
+    bool pagination_needed = !current->background_paused && !current->failure &&
+        current->font_metrics_ready &&
+        (!pagination_current ? (pagination_requested() || current->complete) :
+         (pagination.ends && !pagination.complete && !pagination.failed &&
+          (pagination_requested() || pagination_matches(current, pagination.next))));
+    if (pagination_needed)
         return rt_tick_from_millisecond(12);
     view_state_t *contexts[7]; unsigned count = window_contexts(current, contexts);
     for (unsigned i = 0; i < count; ++i) {
@@ -7642,6 +7647,15 @@ static void view_worker(void *unused)
                 turn_continue(&current);
                 if (view.initialized) frame_prepare();
             }
+            if (settled && view.initialized && !render_frame && !view.failure && !request_memory_failed(current) && !paused && view.status.ready && !view.navigation_link &&
+                !view.navigation_toc && !core_waiting()) {
+                if (near_frames_pending() || preview_ahead_pending()) {
+                    /* Neighbor input and layout can advance between local
+                     * frames. Pixel preparation keeps its normal turn order. */
+                    neighbors_prepare(current);
+                    window_prepare(current, false);
+                } else window_service(current, &speculative);
+            }
             if (view.status.ready && view.display && !view.failure && !view.display_pending) {
                 document_anchor_t source;
                 if (document_source_position(view.document, view.display->start.record,
@@ -7659,6 +7673,7 @@ static void view_worker(void *unused)
             if (mailbox.session == view.session && mailbox.intent == view.intent) {
                 notify = mailbox.error != request_error || (request_error && mailbox.result_intent != view.intent) ||
                     (request_memory_failed(current) && !mailbox.rejected) ||
+                    mailbox.page != published.page ||
                     (!published.indexing && (mailbox.indexing || mailbox.pages != published.pages)) ||
                     (view.status.ready && !view.display_pending && mailbox.percent != view.status.percent);
                 mailbox.error = request_error; mailbox.result_intent = view.intent;
@@ -7672,15 +7687,6 @@ static void view_worker(void *unused)
             }
             rt_exit_critical();
             if (notify) epd_reader_ui_wake();
-            if (settled && view.initialized && !render_frame && !view.failure && !request_memory_failed(current) && !paused && view.status.ready && !view.navigation_link &&
-                !view.navigation_toc && !core_waiting()) {
-                if (near_frames_pending() || preview_ahead_pending()) {
-                    /* Neighbor input and layout can advance between local
-                     * frames. Pixel preparation keeps its normal turn order. */
-                    neighbors_prepare(current);
-                    window_prepare(current, false);
-                } else window_service(current, &speculative);
-            }
         } else if (current && view.initialized && view.status.ready && view.display &&
                    !view.failure && !view.display_pending && !suspended && !request_memory_failed(current)) {
             /* Background NAV_ONLY completion updates chapter byte weights even when
@@ -8208,6 +8214,10 @@ bool epd_reader_request_appearance(unsigned appearance)
     if (!ui_command_at(INTENT_REPAINT, (int)appearance, (document_cursor_t){0, 0}, NULL)) return false;
     ui.requested_appearance = appearance; ui.appearance_pending = true;
     return true;
+}
+unsigned epd_reader_appearance(void)
+{
+    return ui.appearance_pending ? ui.requested_appearance : ui_settings_index(UI_SETTING_READER_APPEARANCE);
 }
 static void ui_command(view_intent_t kind, int value, document_cursor_t cursor)
 {
