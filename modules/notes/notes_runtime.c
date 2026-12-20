@@ -108,6 +108,7 @@ static epd_activity_work_t *image_work_new(void)
 }
 static void job_free(job_t *job)
 {
+    if (!job) return;
     epd_activity_work_close(job->image_work);
     note_free(job);
 }
@@ -845,7 +846,7 @@ static notes_error_t io_command(job_t *job)
             mp3_info_t info={0};storage_lock();bool valid=notes_store_valid(&state->store)&&mp3ctrl_getinfo(job->text,&info)==0;storage_unlock();
             if(!valid||!info.samplerate||!info.channels||info.total_time_in_seconds>UINT32_MAX/1000)e=NOTES_INVALID;
             else e=notes_store_import_audio(&state->store,job->text,info.total_time_in_seconds*1000,&n);
-        }else if(ext&&(!extension_compare(ext,".txt")||!extension_compare(ext,".md")||!extension_compare(ext,".markdown")))e=notes_store_import(&state->store,job->text,&n);
+        }else if(ext&&(!extension_compare(ext,".txt")||!extension_compare(ext,".md")||!extension_compare(ext,".markdown")||!extension_compare(ext,".zip")))e=notes_store_import(&state->store,job->text,&n);
         else e=NOTES_INVALID;}
         if (!e) { update_row(&n); install_document(&n); } break;
     case N_EXPORT:
@@ -1195,7 +1196,7 @@ void notes_runtime_cleanup(void)
     note_clear(&state->document); note_clear(&state->preview); note_clear(&state->preview_original);
     note_buffer_clear(&state->saved_document);
     history_clear(state->undo, &state->undos); history_clear(state->redo, &state->redos);
-    note_free(state->rows); note_free(state->head); note_free(state->network); note_free(state->files); note_free(state->gray);
+    note_free(state->rows); job_free(state->head); job_free(state->network); note_free(state->files); note_free(state->gray);
     note_free(state->tasks); note_free(state->matches); note_free(state->books);
     rt_event_detach(&state->io_event); rt_mutex_delete(state->mutex); note_free(state); state = NULL;
 }

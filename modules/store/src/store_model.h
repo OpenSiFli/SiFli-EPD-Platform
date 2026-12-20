@@ -25,7 +25,7 @@ extern "C" {
 
 #define STORE_SUMMARY_MAX       96u
 #define STORE_DESC_MAX          320u
-#define STORE_CHANGELOG_MAX     224u
+#define STORE_CHANGELOG_MAX     512u
 #define STORE_AUTHOR_MAX        40u
 #define STORE_CAT_ID_MAX        20u
 #define STORE_CAT_NAME_MAX      24u

@@ -90,7 +90,7 @@ struct music_page {
     bool foreground, stopped, force, text_retry, list_pending, operation_pending, import_pending, save_pending;
     bool shown_estimated;
     bool lyrics_mode, layout_lyrics_view, layout_has_lyrics;
-    bool seek_dragging, cover_checked, folder_initialized;
+    bool seek_dragging, seek_anim, volume_anim, cover_checked, folder_initialized;
     rt_err_t content_error;
     char folder[STORAGE_PATH_MAX], launch_path[STORAGE_PATH_MAX];
 };
@@ -927,12 +927,38 @@ static void cover_update(music_page_t *page)
     page->layout_dirty = true;
 }
 
+static void seek_drag_end(music_page_t *page)
+{
+    if (!page) return;
+    page->seek_dragging = false;
+    if (page->seek_anim) {
+        page->seek_anim = false;
+        epd_app_animation_end(page->screen);
+    }
+}
+
+static void volume_drag_end(music_page_t *page)
+{
+    if (!page) return;
+    page->volume_dragging = false;
+    if (page->volume_anim) {
+        page->volume_anim = false;
+        epd_app_animation_end(page->screen);
+    }
+}
+
+static void drag_end_all(music_page_t *page)
+{
+    seek_drag_end(page);
+    volume_drag_end(page);
+}
+
 static void dialog_close(music_page_t *page)
 {
     lv_obj_t *dialog = page->dialog;
     page->dialog = page->dialog_title = page->dialog_hint = page->dialog_status = page->input = page->keyboard = NULL;
     page->dialog_card = page->details = page->volume_slider = page->volume_label = page->volume_rail = NULL;
-    page->volume_dragging = false;
+    drag_end_all(page);
     page->dialog_kind = DIALOG_NONE;
     if (page->timer && !page->list_pending) lv_timer_pause(page->timer);
     page->button_count = page->base_buttons;
@@ -946,7 +972,9 @@ static void keyboard_event(lv_event_t *event)
     lv_event_code_t code = lv_event_get_code(event);
     if (code != LV_EVENT_CANCEL && code != LV_EVENT_READY) return;
     music_page_t *page = lv_event_get_user_data(event);
+    if (!page || page->stopped) return;
     if (code == LV_EVENT_READY) input_confirm(page);
+    else dialog_close(page);
     page->force = true;
     render(page);
 }
@@ -1138,23 +1166,33 @@ static void progress_text(music_page_t *page, uint32_t position)
 static void volume_event(lv_event_t *event)
 {
     music_page_t *page = lv_event_get_user_data(event);
-    if (!page->foreground || page->stopped || !page->snapshot.volume_available) return;
+    if (!page->foreground || page->stopped) return;
+    if (!page->snapshot.volume_available) {
+        if (page->volume_dragging || page->volume_anim) {
+            volume_drag_end(page);
+            sync_live_volume(page);
+            page->sound_dirty = true;
+            render(page);
+        }
+        return;
+    }
     lv_event_code_t code = lv_event_get_code(event);
     if (code == LV_EVENT_PRESSED) {
-        page->volume_dragging = true;
-        epd_app_animation_begin(page->screen);
+        if (!page->volume_dragging) {
+            page->volume_dragging = true;
+            if (!page->volume_anim)
+                page->volume_anim = epd_app_animation_begin(page->screen);
+        }
     } else if (code == LV_EVENT_VALUE_CHANGED && page->volume_dragging) {
         char value[32];
         snprintf(value, sizeof(value), "%d%%", (int)lv_slider_get_value(page->volume_slider));
         set_text(page, page->volume_label, value);
     } else if (code == LV_EVENT_RELEASED && page->volume_dragging) {
-        page->volume_dragging = false;
-        epd_app_animation_end(page->screen);
+        volume_drag_end(page);
         apply_volume(page, (int)lv_slider_get_value(page->volume_slider));
         render(page);
     } else if (code == LV_EVENT_PRESS_LOST && page->volume_dragging) {
-        page->volume_dragging = false;
-        epd_app_animation_end(page->screen);
+        volume_drag_end(page);
         sync_live_volume(page);
         page->sound_dirty = true;
         render(page);
@@ -1201,15 +1239,17 @@ static void slider_event(lv_event_t *event)
     lv_event_code_t code = lv_event_get_code(event);
     bool *dragging = &page->seek_dragging;
     if (code == LV_EVENT_PRESSED) {
-        *dragging = true;
-        epd_app_animation_begin(page->screen);
+        if (!*dragging) {
+            *dragging = true;
+            if (!page->seek_anim)
+                page->seek_anim = epd_app_animation_begin(page->screen);
+        }
         page->seek_id = page->snapshot.current_id;
         page->seek_duration = page->snapshot.duration_seconds;
     } else if (code == LV_EVENT_VALUE_CHANGED && *dragging) {
         progress_text(page, (uint32_t)((uint64_t)page->seek_duration * lv_slider_get_value(object) / 1000));
     } else if (code == LV_EVENT_RELEASED && *dragging) {
-        *dragging = false;
-        epd_app_animation_end(page->screen);
+        seek_drag_end(page);
         music_command_t command = {.kind = MUSIC_CMD_SEEK};
         uint64_t target = (uint64_t)page->seek_duration * lv_slider_get_value(object) / 1000;
         music_snapshot_read(&page->snapshot);
@@ -1230,8 +1270,7 @@ static void slider_event(lv_event_t *event)
         submit(page, &command);
         render(page);
     } else if (code == LV_EVENT_PRESS_LOST && *dragging) {
-        *dragging = false;
-        epd_app_animation_end(page->screen);
+        seek_drag_end(page);
         page->force = true;
         render(page);
     }
@@ -1281,7 +1320,7 @@ static void show_view(music_page_t *page, view_kind_t view)
     memset(page->rows, 0, sizeof(page->rows));
     memset(page->row_labels, 0, sizeof(page->row_labels));
     memset(page->row_icons, 0, sizeof(page->row_icons));
-    page->seek_dragging = false;
+    drag_end_all(page);
     page->shown_position = UINT32_MAX;
     page->shown_lyrics_track = 0;
     page->shown_lyrics_rev = 0;
@@ -1929,6 +1968,7 @@ void music_view_stop(void)
     music_page_t *page = current_page;
     if (!page) return;
     page->stopped = true;
+    drag_end_all(page);
     timer_release(page);
     cover_release(page);
     dialog_close(page);
@@ -1997,13 +2037,14 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
         music_view_update();
     } else if (message == GUI_APP_MSG_ONPAUSE) {
         page->foreground = false;
-        page->seek_dragging = false;
+        drag_end_all(page);
         page->shown_position = UINT32_MAX;
         timer_release(page);
         cover_release(page);
         music_ui_active(false);
     } else if (message == GUI_APP_MSG_ONSTOP) {
         page->stopped = true;
+        drag_end_all(page);
         timer_release(page);
         cover_release(page);
         music_ui_active(false);

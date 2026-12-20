@@ -44,22 +44,30 @@ static void ensure_keyboard(void)
     lv_obj_add_event_cb(ui.keyboard,editor_event,LV_EVENT_READY,NULL);
     lv_obj_add_event_cb(ui.keyboard,editor_event,LV_EVENT_CANCEL,NULL);
 }
+static int ai_portrait_bottom(void)
+{
+    lv_area_t area;
+    epd_ui_content_area(current ? current->screen : NULL, &area);
+    return (int)(area.y2 + 1);
+}
 static void keyboard_layout(bool visible)
 {
     if(visible)ensure_keyboard();
     visible=visible && ui.keyboard;
     ui.keyboard_visible=visible;
     if(!ui.landscape){
+        int screen_bottom=ai_portrait_bottom();
         int top=visible?56:184;
-        lv_obj_set_pos(ui.root,0,top);lv_obj_set_size(ui.root,684,1216-top);
+        int panel_h=LV_MAX(400,screen_bottom-top);
+        lv_obj_set_pos(ui.root,0,top);lv_obj_set_size(ui.root,684,panel_h);
         int height=ui.keyboard?epd_keyboard_preferred_height(ui.keyboard):0;
         if(ui.keyboard){
             lv_obj_set_size(ui.keyboard,684,height);
             lv_obj_align(ui.keyboard,LV_ALIGN_BOTTOM_MID,0,0);
         }
-        int bottom=1216-top-(visible?height:0);
+        int bottom=panel_h-(visible?height:0);
         lv_obj_set_pos(ui.composer,0,bottom-120);
-        lv_obj_set_height(ui.body,bottom-380);
+        lv_obj_set_height(ui.body,LV_MAX(48,bottom-416));
         lv_obj_set_y(ui.state,bottom-164);
         lv_obj_set_y(ui.retry,bottom-184);
     }
@@ -122,7 +130,8 @@ void books_ai_ui_open(lv_obj_t *parent)
     const int margin=24,gap=12,icon=72,body_pad=8;
     const int retry_width=114,retry_height=64;
     int top=landscape?32:184;
-    int panel_height=(landscape?height:1216)-top;
+    int screen_bottom=landscape?height:ai_portrait_bottom();
+    int panel_height=LV_MAX(400,screen_bottom-top);
     int bottom=panel_height-40; /* Keep the landscape controls clear of the bottom edge. */
     int header_y=landscape?8:14;
     int close_x=landscape?width-margin-icon:596;

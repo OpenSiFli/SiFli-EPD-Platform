@@ -218,6 +218,12 @@ void ui_reader_cache_entry(lv_obj_t *body)
     }
     if (!pixels) return;
     memcpy(pixels->data, source->data, source->data_size);
+#ifdef BUILD_DLMODULE
+    {
+        lv_draw_buf_t clean_buf = {.data = pixels->data, .data_size = source->data_size};
+        epd_app_clean_draw_buffer(&clean_buf);
+    }
+#endif
     entry->pixels = pixels;
     entry->bitmap.image = *source;
     entry->bitmap.image.data = pixels->data;

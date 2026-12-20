@@ -484,6 +484,7 @@ typedef struct
     uint8_t *wbuf;
     size_t wlen;
     size_t wcap;
+    uint64_t seg_start_offset;
     uint64_t seg_received;
     uint64_t file_offset;
     uint64_t total_expected;
@@ -563,7 +564,7 @@ static epd_http_stream_action_t sap_dl_body(void *user, const unsigned char *dat
     sap_dl_ctx_t *ctx = user;
     if (sap_dl_cancelled(ctx)) return EPD_HTTP_STREAM_CANCEL;
     if (ctx->resp && ctx->resp->status != 206 &&
-        !(ctx->resp->status == 200 && ctx->file_offset == 0))
+        !(ctx->resp->status == 200 && ctx->seg_start_offset == 0))
         return EPD_HTTP_STREAM_COMPLETE;
     if (size == 0) return EPD_HTTP_STREAM_CONTINUE;
     *valid_data = true;
@@ -753,6 +754,7 @@ store_net_err_t store_net_download_sap(const char *base_url, const store_app_t *
             ctx.sd_session = sd_session;
             ctx.wbuf = wbuf;
             ctx.wcap = STORE_WRITE_BUF_BYTES;
+            ctx.seg_start_offset = offset;
             ctx.file_offset = offset;
             ctx.total_expected = app->archive_bytes;
             ctx.last_reported = offset;
@@ -804,7 +806,7 @@ store_net_err_t store_net_download_sap(const char *base_url, const store_app_t *
                 continue;
             }
 
-            if (ok && (resp.status == 206 || (resp.status == 200 && offset == 0)) && resp.http_complete)
+            if (ok && (resp.status == 206 || (resp.status == 200 && ctx.seg_start_offset == 0)) && resp.http_complete)
             {
                 if (!sap_dl_flush(&ctx))
                 {
@@ -821,12 +823,16 @@ store_net_err_t store_net_download_sap(const char *base_url, const store_app_t *
                 }
             }
 
-            /* Segment interrupted or partial: flush committed bytes and retry from exact offset */
-            if (!ctx.io_error && !ctx.session_lost && ctx.wlen > 0 &&
-                (resp.status == 206 || (resp.status == 200 && offset == 0)))
+            /* Segment interrupted or partial: flush committed bytes and advance offset
+             * even when wlen == 0 (exact 32 KiB flush boundary) so retries never
+             * re-seek backward and double-hash already-flushed data. */
+            if (!ctx.io_error && !ctx.session_lost &&
+                (resp.status == 206 || (resp.status == 200 && ctx.seg_start_offset == 0)))
             {
-                (void)sap_dl_flush(&ctx);
-                offset = ctx.file_offset;
+                if (ctx.wlen > 0)
+                    (void)sap_dl_flush(&ctx);
+                if (!ctx.io_error && !ctx.session_lost)
+                    offset = ctx.file_offset;
             }
 
             if (ctx.io_error || ctx.session_lost)

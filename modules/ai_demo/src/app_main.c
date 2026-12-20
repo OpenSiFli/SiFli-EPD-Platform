@@ -408,6 +408,37 @@ static void keyboard_open(demo_page_t *page)
     lv_obj_set_style_border_opa(input, LV_OPA_COVER, LV_PART_CURSOR);
 }
 
+static void dialog_reposition(demo_page_t *page, int bottom)
+{
+    if (!page->overlay || !page->dialog) return;
+    int overlay_top = epd_ui_px(64);
+    int overlay_h = LV_MAX(1, page->area.y2 + 1 - overlay_top);
+    lv_obj_set_pos(page->overlay, 0, overlay_top);
+    lv_obj_set_size(page->overlay, lv_obj_get_width(page->screen), overlay_h);
+    if (!page->rename_input) return;
+    int gap = epd_ui_px(20), row = epd_ui_touch(72);
+    int dlg_h = gap * 3 + row * 4;
+    int avail_h = bottom - overlay_top;
+    int top_margin = epd_ui_px(16);
+    int bottom_margin = epd_ui_px(12);
+    int dlg_y = epd_ui_px(120);
+    if (page->keyboard_open) {
+        int max_y = avail_h - dlg_h - bottom_margin;
+        if (avail_h >= dlg_h + top_margin + bottom_margin) {
+            int centered = (avail_h - dlg_h) / 2;
+            dlg_y = LV_MIN(dlg_y, centered);
+            if (dlg_y > max_y) dlg_y = max_y;
+            if (dlg_y < top_margin) dlg_y = top_margin;
+        } else {
+            dlg_y = LV_MAX(0, (avail_h - dlg_h) / 2);
+        }
+    } else {
+        int max_y = avail_h - dlg_h - bottom_margin;
+        if (dlg_y > max_y) dlg_y = LV_MAX(top_margin, max_y);
+    }
+    lv_obj_set_y(page->dialog, dlg_y);
+}
+
 static void layout(demo_page_t *page)
 {
     epd_ui_content_area(page->screen, &page->area);
@@ -453,6 +484,7 @@ static void layout(demo_page_t *page)
         lv_obj_set_size(page->keyboard_root, lv_obj_get_width(page->screen), height);
         bottom -= height + epd_ui_px(4);
     }
+    dialog_reposition(page, bottom);
     int border = lv_obj_get_style_border_width(page->composer, 0);
     int inner_w = width - border * 2;
     int inset = epd_ui_px(16);
@@ -984,8 +1016,10 @@ static void dialog_create(demo_page_t *page, const char *title, int rows)
     page->overlay = lv_obj_create(page->screen);
     epd_app_object_init(page->overlay);
     lv_obj_set_style_bg_opa(page->overlay, LV_OPA_TRANSP, 0);
-    lv_obj_set_pos(page->overlay, 0, epd_ui_px(64));
-    lv_obj_set_size(page->overlay, lv_obj_get_width(page->screen), page->area.y2 + 1 - epd_ui_px(64));
+    int overlay_top = epd_ui_px(64);
+    int overlay_h = LV_MAX(1, page->area.y2 + 1 - overlay_top);
+    lv_obj_set_pos(page->overlay, 0, overlay_top);
+    lv_obj_set_size(page->overlay, lv_obj_get_width(page->screen), overlay_h);
     lv_obj_add_flag(page->overlay, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(page->overlay, overlay_clicked, LV_EVENT_CLICKED, page);
     lv_obj_move_to_index(page->overlay, -1);
@@ -995,8 +1029,12 @@ static void dialog_create(demo_page_t *page, const char *title, int rows)
     lv_obj_add_flag(page->dialog, LV_OBJ_FLAG_CLICKABLE);
     int gap = epd_ui_px(20), row = epd_ui_touch(72);
     int width = page->width;
-    lv_obj_set_pos(page->dialog, epd_ui_px(24), epd_ui_px(120));
-    lv_obj_set_size(page->dialog, width, gap * 3 + row * (rows + 1));
+    int dlg_h = gap * 3 + row * (rows + 1);
+    int dlg_y = epd_ui_px(120);
+    int max_y = overlay_h - dlg_h - epd_ui_px(16);
+    if (dlg_y > max_y) dlg_y = LV_MAX(epd_ui_px(16), max_y);
+    lv_obj_set_pos(page->dialog, epd_ui_px(24), dlg_y);
+    lv_obj_set_size(page->dialog, width, dlg_h);
     lv_obj_set_style_radius(page->dialog, epd_ui_px(28), 0);
     lv_obj_set_style_border_width(page->dialog, 2, 0);
     lv_obj_set_style_border_color(page->dialog, lv_color_black(), 0);

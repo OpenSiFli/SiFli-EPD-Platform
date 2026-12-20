@@ -74,10 +74,9 @@ static void books_prefs_load(void)
 static void books_prefs_save(void)
 {
     char path[128] = {0};
-    if (!books_prefs_path(path, sizeof(path))) return;
-    if (storage_changing() || !storage_app_available("books")) return;
-    if (storage_file_replace(path, &g_prefs, sizeof(g_prefs)) == RT_EOK)
-        g_prefs_dirty = false;
+    if (!books_prefs_path(path, sizeof(path))) { g_prefs_dirty = true; return; }
+    if (storage_changing() || !storage_app_available("books")) { g_prefs_dirty = true; return; }
+    g_prefs_dirty = !storage_file_replace(path, &g_prefs, sizeof(g_prefs));
 }
 
 void books_prefs_flush(void)

@@ -307,6 +307,12 @@ bool books_cover_cache_load_sync(const bookshelf_item_t *file, char *title, size
                     cover->image.header.stride = h.stride;
                     cover->image.data = aligned;
                     cover->image.data_size = h.bytes;
+#ifdef BUILD_DLMODULE
+                    {
+                        lv_draw_buf_t clean_buf = {.data = aligned, .data_size = h.bytes};
+                        epd_app_clean_draw_buffer(&clean_buf);
+                    }
+#endif
                     mem = NULL;
                 }
                 if (mem) epd_app_free(mem);
@@ -654,6 +660,12 @@ finished:
         job->bitmap.image.header.cf = LV_COLOR_FORMAT_L8;
         job->bitmap.image.header.w = job->header.width; job->bitmap.image.header.h = job->header.height;
         job->bitmap.image.header.stride = job->header.stride;
+#ifdef BUILD_DLMODULE
+        if (job->bitmap.image.data) {
+            lv_draw_buf_t clean_buf = {.data = (uint8_t *)job->bitmap.image.data, .data_size = job->header.bytes};
+            epd_app_clean_draw_buffer(&clean_buf);
+        }
+#endif
     }
     level = rt_hw_interrupt_disable(); cache.active = NULL;
     if (!job->writing && job->epoch == cache.epoch && !cache.ready) { cache.ready = job; job = NULL; }

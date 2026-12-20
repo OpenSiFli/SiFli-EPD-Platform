@@ -25,8 +25,9 @@ typedef struct
     char app_id[EPD_PKG_ID_MAX];
 } store_row_ui_t;
 
-typedef struct
+typedef struct store_page
 {
+    struct store_page *next_live;
     store_page_kind_t kind;
     lv_obj_t *screen;
     lv_obj_t *back_btn;
@@ -106,10 +107,52 @@ typedef struct
     uint32_t last_toast_rev;
     uint32_t last_locale_rev;
     uint32_t last_scale_rev;
+    lv_area_t last_area;
 } store_page_t;
 
 static store_page_t *active_page;
+static store_page_t *live_pages;
 static char pending_detail_id[EPD_PKG_ID_MAX];
+
+static void live_pages_add(store_page_t *page)
+{
+    if (!page) return;
+    for (store_page_t *p = live_pages; p; p = p->next_live)
+        if (p == page) return;
+    page->next_live = live_pages;
+    live_pages = page;
+}
+
+static void live_pages_remove(store_page_t *page)
+{
+    store_page_t **pp = &live_pages;
+    while (*pp)
+    {
+        if (*pp == page) { *pp = page->next_live; break; }
+        pp = &(*pp)->next_live;
+    }
+    if (page) page->next_live = NULL;
+}
+
+static void detach_page_icons(store_page_t *page)
+{
+    if (!page) return;
+    if (page->kind == STORE_PAGE_HOME)
+    {
+        for (unsigned i = 0; i < STORE_PAGE_ROWS; ++i)
+            if (page->rows[i].icon) lv_image_set_src(page->rows[i].icon, NULL);
+    }
+    else if (page->kind == STORE_PAGE_DETAIL)
+    {
+        if (page->detail_icon) lv_image_set_src(page->detail_icon, NULL);
+    }
+}
+
+static void detach_all_page_icons(void)
+{
+    for (store_page_t *p = live_pages; p; p = p->next_live)
+        detach_page_icons(p);
+}
 
 static const char *const cat_keys[STORE_CAT_BUTTONS] = {
     "", "reading", "productivity", "media", "learning", "tools", "other"
@@ -158,6 +201,32 @@ static lv_obj_t *make_pill_btn(lv_obj_t *parent, int x, int y, int w, int h,
     if (cb) lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user);
     if (out_lbl) *out_lbl = lbl;
     return btn;
+}
+
+static void set_pill_layout(lv_obj_t *btn, lv_obj_t *lbl, int x, int y, int w, int h, const lv_font_t *font)
+{
+    if (!btn) return;
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_style_radius(btn, epd_ui_px(10), 0);
+    if (!lbl) lbl = lv_obj_get_child(btn, 0);
+    if (lbl && font)
+    {
+        lv_obj_set_style_text_font(lbl, font, 0);
+        lv_obj_center(lbl);
+    }
+}
+
+static void set_label_layout(lv_obj_t *lbl, int x, int y, int w, const lv_font_t *font)
+{
+    if (!lbl) return;
+    lv_obj_set_pos(lbl, x, y);
+    lv_obj_set_width(lbl, w);
+    if (font)
+    {
+        lv_obj_set_style_text_font(lbl, font, 0);
+        lv_obj_set_height(lbl, lv_font_get_line_height(font) + epd_ui_px(4));
+    }
 }
 
 static void set_pill_primary(lv_obj_t *btn, lv_obj_t *lbl, bool primary, bool disabled)
@@ -286,6 +355,10 @@ static void sync_catalog_snapshot(store_page_t *page)
 static void render_home(store_page_t *page);
 static void render_detail(store_page_t *page);
 static void render_settings(store_page_t *page);
+static void layout_home_ui(store_page_t *page);
+static void layout_detail_ui(store_page_t *page);
+static void layout_settings_ui(store_page_t *page);
+static bool sync_layout(store_page_t *page);
 
 /* ---------- Install Target Volume Chooser Modal ---------- */
 
@@ -345,10 +418,13 @@ static void open_vol_modal(store_page_t *page, const store_app_t *app)
     page->vol_modal = backdrop;
     epd_app_input_group(backdrop);
 
-    int mw = epd_ui_px(560);
-    int mh = epd_ui_px(500);
+    lv_area_t varea;
+    epd_ui_content_area(page->screen, &varea);
+    int mw = LV_MIN(epd_ui_px(560), varea.x2 - varea.x1 + 1);
+    int mh = LV_MIN(epd_ui_px(500), varea.y2 + 1 - epd_ui_px(64));
     int mx = (lv_obj_get_width(page->screen) - mw) / 2;
-    int my = (lv_obj_get_height(page->screen) - mh) / 2;
+    int my = (varea.y2 + 1 - mh) / 2;
+    if (my < epd_ui_px(64)) my = epd_ui_px(64);
 
     lv_obj_t *box = lv_obj_create(backdrop);
     style_clean_box(box, epd_ui_px(16), 3, 0x141414);
@@ -576,6 +652,42 @@ static void sync_locale(store_page_t *page)
         store_service_request_refresh(true);
 }
 
+static bool sync_layout(store_page_t *page)
+{
+    if (!page || !page->screen) return false;
+    lv_area_t area;
+    epd_ui_content_area(page->screen, &area);
+    uint32_t scale_rev = epd_ui_scale_revision();
+    if (page->last_scale_rev == scale_rev &&
+        memcmp(&page->last_area, &area, sizeof(area)) == 0)
+        return false;
+    page->last_scale_rev = scale_rev;
+    page->last_area = area;
+
+    lv_obj_set_style_text_font(page->screen, epd_app_font(), 0);
+    if (page->kind == STORE_PAGE_HOME) layout_home_ui(page);
+    else if (page->kind == STORE_PAGE_DETAIL) layout_detail_ui(page);
+    else if (page->kind == STORE_PAGE_SETTINGS) layout_settings_ui(page);
+
+    if (page->vol_modal)
+    {
+        char app_id[EPD_PKG_ID_MAX];
+        snprintf(app_id, sizeof(app_id), "%s", page->vol_app_id);
+        close_vol_modal(page);
+        const store_app_t *app = page->cat_snap ? store_catalog_find(page->cat_snap, app_id) : NULL;
+        if (app) open_vol_modal(page, app);
+    }
+    if (page->search_modal)
+    {
+        char draft[sizeof(page->search_query)] = {0};
+        if (page->search_ta)
+            snprintf(draft, sizeof(draft), "%s", lv_textarea_get_text(page->search_ta));
+        open_search_modal(page);
+        if (page->search_ta) lv_textarea_set_text(page->search_ta, draft);
+    }
+    return true;
+}
+
 /* ---------- Home Page Event Handlers ---------- */
 
 static void home_tab_cb(lv_event_t *e)
@@ -721,7 +833,7 @@ static void home_row_action_cb(lv_event_t *e)
 
 /* ---------- Home Page Construction & Rendering ---------- */
 
-static void build_home_ui(store_page_t *page)
+static void layout_home_ui(store_page_t *page)
 {
     lv_obj_t *scr = page->screen;
     lv_area_t area;
@@ -741,21 +853,16 @@ static void build_home_ui(store_page_t *page)
     int gap = epd_ui_px(8);
     int right_x = area.x2 + 1 - btn_w;
 
-    page->btn_settings = make_pill_btn(scr, right_x, title_y, btn_w, btn_h,
-                                       epd_get_str(store_btn_settings), f_cap, false,
-                                       home_settings_cb, page, NULL);
+    set_pill_layout(page->btn_settings, NULL, right_x, title_y, btn_w, btn_h, f_cap);
     right_x -= (btn_w + gap);
-    page->btn_refresh = make_pill_btn(scr, right_x, title_y, btn_w, btn_h,
-                                      epd_get_str(store_btn_refresh), f_cap, false,
-                                      home_refresh_cb, page, NULL);
+    set_pill_layout(page->btn_refresh, NULL, right_x, title_y, btn_w, btn_h, f_cap);
     right_x -= (btn_w + gap);
-    page->btn_search = make_pill_btn(scr, right_x, title_y, btn_w, btn_h,
-                                     epd_get_str(store_btn_search), f_cap, false,
-                                     home_search_cb, page, NULL);
+    set_pill_layout(page->btn_search, NULL, right_x, title_y, btn_w, btn_h, f_cap);
 
     lv_obj_set_pos(page->title_lbl, title_x, title_y);
-    lv_obj_set_size(page->title_lbl, right_x - gap - title_x, lv_font_get_line_height(f_title) + epd_ui_px(8));
-    epd_app_text(page->title_lbl, epd_get_str(store_title));
+    lv_obj_set_size(page->title_lbl, LV_MAX(epd_ui_px(80), right_x - gap - title_x),
+                    lv_font_get_line_height(f_title) + epd_ui_px(8));
+    lv_obj_set_style_text_font(page->title_lbl, f_title, 0);
 
     /* Tabs row */
     int y = area.y1 + epd_ui_px(8);
@@ -763,12 +870,8 @@ static void build_home_ui(store_page_t *page)
     int tab_w = (w - tab_gap * 2) / 3;
     int tab_h = epd_ui_touch(54);
     for (unsigned i = 0; i < STORE_TAB_COUNT; ++i)
-    {
-        page->tab_btns[i] = make_pill_btn(scr, area.x1 + (int)i * (tab_w + tab_gap), y,
-                                          tab_w, tab_h, "", f_small, false,
-                                          home_tab_cb, page, &page->tab_lbls[i]);
-        lv_obj_set_user_data(page->tab_btns[i], (void *)(uintptr_t)i);
-    }
+        set_pill_layout(page->tab_btns[i], page->tab_lbls[i],
+                        area.x1 + (int)i * (tab_w + tab_gap), y, tab_w, tab_h, f_small);
     y += tab_h + epd_ui_px(10);
 
     /* Category filter strip */
@@ -776,28 +879,126 @@ static void build_home_ui(store_page_t *page)
     int cat_gap = epd_ui_px(6);
     int cat_w = (w - cat_gap * (int)(STORE_CAT_BUTTONS - 1u)) / (int)STORE_CAT_BUTTONS;
     for (unsigned i = 0; i < STORE_CAT_BUTTONS; ++i)
-    {
-        page->cat_btns[i] = make_pill_btn(scr, area.x1 + (int)i * (cat_w + cat_gap), y,
-                                          cat_w, cat_h, cat_display_name(i), f_cap, false,
-                                          home_cat_cb, page, &page->cat_lbls[i]);
-        lv_obj_set_style_border_width(page->cat_btns[i], 1, 0);
-        lv_obj_set_user_data(page->cat_btns[i], (void *)(uintptr_t)i);
-    }
+        set_pill_layout(page->cat_btns[i], page->cat_lbls[i],
+                        area.x1 + (int)i * (cat_w + cat_gap), y, cat_w, cat_h, f_cap);
     y += cat_h + epd_ui_px(10);
 
     /* Status / Update-All compact strip */
     int st_h = epd_ui_px(44);
-    page->status_bar = lv_obj_create(scr);
-    style_clean_box(page->status_bar, epd_ui_px(8), 1, 0xCCCCCC);
     lv_obj_set_pos(page->status_bar, area.x1, y);
     lv_obj_set_size(page->status_bar, w, st_h);
+    lv_obj_set_style_radius(page->status_bar, epd_ui_px(8), 0);
 
-    page->status_lbl = epd_app_label(page->status_bar, "", epd_ui_px(12), epd_ui_px(6),
-                                     w - epd_ui_px(160), f_cap);
-    page->status_prog_bg = lv_obj_create(page->status_bar);
-    style_clean_box(page->status_prog_bg, 3, 1, 0x141414);
+    set_label_layout(page->status_lbl, epd_ui_px(12), epd_ui_px(6), w - epd_ui_px(160), f_cap);
     lv_obj_set_pos(page->status_prog_bg, epd_ui_px(12), st_h - epd_ui_px(10));
     lv_obj_set_size(page->status_prog_bg, w - epd_ui_px(164), epd_ui_px(6));
+    lv_obj_set_height(page->status_prog_fill, epd_ui_px(4));
+
+    set_pill_layout(page->btn_update_all, NULL, w - epd_ui_px(142), epd_ui_px(4),
+                    epd_ui_px(134), st_h - epd_ui_px(8), f_cap);
+    set_pill_layout(page->status_act_btn, NULL, w - epd_ui_px(110), epd_ui_px(4),
+                    epd_ui_px(102), st_h - epd_ui_px(8), f_cap);
+    y += st_h + epd_ui_px(10);
+
+    /* Footer geometry reserved at bottom */
+    int footer_h = epd_ui_touch(60);
+    int footer_y = area.y2 + 1 - footer_h;
+    int list_h = LV_MAX(epd_ui_px(100), footer_y - y - epd_ui_px(10));
+    int row_gap = epd_ui_px(10);
+    int row_h = (list_h - row_gap * (int)(STORE_PAGE_ROWS - 1u)) / (int)STORE_PAGE_ROWS;
+
+    set_label_layout(page->empty_lbl, area.x1, y + list_h / 3, w, f_body);
+
+    int act_w = epd_ui_px(116);
+    int act_h = epd_ui_touch(54);
+    int icon_sz = (int)STORE_ICON_CARD_PX;
+    int th_name = lv_font_get_line_height(f_body);
+    int th_meta = lv_font_get_line_height(f_cap);
+    int th_sum = lv_font_get_line_height(f_small);
+    bool tight = row_h < (th_name + th_meta + th_sum + epd_ui_px(24));
+    int g1 = tight ? 2 : epd_ui_px(4);
+    int g2 = tight ? 2 : epd_ui_px(6);
+    int ty0 = LV_MAX(4, (row_h - (th_name + g1 + th_meta + g2 + th_sum)) / 2);
+
+    for (unsigned i = 0; i < STORE_PAGE_ROWS; ++i)
+    {
+        store_row_ui_t *r = &page->rows[i];
+        int ry = y + (int)i * (row_h + row_gap);
+        lv_obj_set_pos(r->card, area.x1, ry);
+        lv_obj_set_size(r->card, w, row_h);
+        lv_obj_set_style_radius(r->card, epd_ui_px(12), 0);
+
+        int ix = epd_ui_px(14);
+        int iy = (row_h - icon_sz) / 2;
+        lv_obj_t *frame = lv_obj_get_parent(r->icon);
+        if (frame)
+        {
+            lv_obj_set_pos(frame, ix - 2, iy - 2);
+            lv_obj_set_size(frame, icon_sz + 4, icon_sz + 4);
+            lv_obj_set_style_radius(frame, epd_ui_px(8), 0);
+        }
+
+        int tx = ix + icon_sz + epd_ui_px(16);
+        int tw = LV_MAX(epd_ui_px(80), w - tx - act_w - epd_ui_px(24));
+        int ty = ty0;
+        set_label_layout(r->name_lbl, tx, ty, tw, f_body);
+        ty += th_name + g1;
+        set_label_layout(r->meta_lbl, tx, ty, tw, f_cap);
+        ty += th_meta + g2;
+        set_label_layout(r->sum_lbl, tx, ty, tw, f_small);
+
+        set_pill_layout(r->action_btn, r->action_lbl, w - act_w - epd_ui_px(14),
+                        (row_h - act_h) / 2, act_w, act_h, f_small);
+    }
+
+    /* Footer pagination */
+    int pbtn_w = epd_ui_px(150);
+    set_pill_layout(page->btn_prev, NULL, area.x1, footer_y, pbtn_w, footer_h, f_small);
+    set_label_layout(page->pager_lbl, area.x1 + pbtn_w + epd_ui_px(10),
+                     footer_y + (footer_h - lv_font_get_line_height(f_small)) / 2,
+                     w - pbtn_w * 2 - epd_ui_px(20), f_small);
+    set_pill_layout(page->btn_next, NULL, area.x2 + 1 - pbtn_w, footer_y, pbtn_w, footer_h, f_small);
+}
+
+static void build_home_ui(store_page_t *page)
+{
+    lv_obj_t *scr = page->screen;
+    const lv_font_t *f_body = epd_app_font_role(EPD_FONT_BODY);
+    const lv_font_t *f_small = epd_app_font_role(EPD_FONT_SMALL);
+    const lv_font_t *f_cap = epd_app_font_role(EPD_FONT_CAPTION);
+
+    page->btn_settings = make_pill_btn(scr, 0, 0, 1, 1,
+                                       epd_get_str(store_btn_settings), f_cap, false,
+                                       home_settings_cb, page, NULL);
+    page->btn_refresh = make_pill_btn(scr, 0, 0, 1, 1,
+                                      epd_get_str(store_btn_refresh), f_cap, false,
+                                      home_refresh_cb, page, NULL);
+    page->btn_search = make_pill_btn(scr, 0, 0, 1, 1,
+                                     epd_get_str(store_btn_search), f_cap, false,
+                                     home_search_cb, page, NULL);
+    epd_app_text(page->title_lbl, epd_get_str(store_title));
+
+    for (unsigned i = 0; i < STORE_TAB_COUNT; ++i)
+    {
+        page->tab_btns[i] = make_pill_btn(scr, 0, 0, 1, 1, "", f_small, false,
+                                          home_tab_cb, page, &page->tab_lbls[i]);
+        lv_obj_set_user_data(page->tab_btns[i], (void *)(uintptr_t)i);
+    }
+
+    for (unsigned i = 0; i < STORE_CAT_BUTTONS; ++i)
+    {
+        page->cat_btns[i] = make_pill_btn(scr, 0, 0, 1, 1, cat_display_name(i), f_cap, false,
+                                          home_cat_cb, page, &page->cat_lbls[i]);
+        lv_obj_set_style_border_width(page->cat_btns[i], 1, 0);
+        lv_obj_set_user_data(page->cat_btns[i], (void *)(uintptr_t)i);
+    }
+
+    page->status_bar = lv_obj_create(scr);
+    style_clean_box(page->status_bar, epd_ui_px(8), 1, 0xCCCCCC);
+
+    page->status_lbl = epd_app_label(page->status_bar, "", 0, 0, 1, f_cap);
+    page->status_prog_bg = lv_obj_create(page->status_bar);
+    style_clean_box(page->status_prog_bg, 3, 1, 0x141414);
 
     page->status_prog_fill = lv_obj_create(page->status_prog_bg);
     epd_app_object_init(page->status_prog_fill);
@@ -806,47 +1007,26 @@ static void build_home_ui(store_page_t *page)
     lv_obj_set_pos(page->status_prog_fill, 0, 0);
     lv_obj_set_size(page->status_prog_fill, 0, epd_ui_px(4));
 
-    page->btn_update_all = make_pill_btn(page->status_bar, w - epd_ui_px(142), epd_ui_px(4),
-                                         epd_ui_px(134), st_h - epd_ui_px(8),
+    page->btn_update_all = make_pill_btn(page->status_bar, 0, 0, 1, 1,
                                          epd_get_str(store_btn_update_all), f_cap, true,
                                          home_update_all_cb, page, NULL);
-    page->status_act_btn = make_pill_btn(page->status_bar, w - epd_ui_px(110), epd_ui_px(4),
-                                         epd_ui_px(102), st_h - epd_ui_px(8),
+    page->status_act_btn = make_pill_btn(page->status_bar, 0, 0, 1, 1,
                                          epd_get_str(store_btn_clear), f_cap, false,
                                          search_clear_cb, page, NULL);
-    y += st_h + epd_ui_px(10);
 
-    /* Footer geometry reserved at bottom */
-    int footer_h = epd_ui_touch(60);
-    int footer_y = area.y2 + 1 - footer_h;
-    int list_h = footer_y - y - epd_ui_px(10);
-    int row_gap = epd_ui_px(10);
-    int row_h = (list_h - row_gap * (int)(STORE_PAGE_ROWS - 1u)) / (int)STORE_PAGE_ROWS;
-
-    page->empty_lbl = epd_app_centered_label(scr, "", area.x1, y + list_h / 3, w, f_body);
-
-    int act_w = epd_ui_px(116);
-    int act_h = epd_ui_touch(54);
-    int icon_sz = (int)STORE_ICON_CARD_PX;
+    page->empty_lbl = epd_app_centered_label(scr, "", 0, 0, 1, f_body);
 
     for (unsigned i = 0; i < STORE_PAGE_ROWS; ++i)
     {
         store_row_ui_t *r = &page->rows[i];
-        int ry = y + (int)i * (row_h + row_gap);
         r->card = lv_obj_create(scr);
         style_clean_box(r->card, epd_ui_px(12), 2, 0x1C1C1C);
-        lv_obj_set_pos(r->card, area.x1, ry);
-        lv_obj_set_size(r->card, w, row_h);
         lv_obj_add_flag(r->card, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_user_data(r->card, (void *)(uintptr_t)i);
         lv_obj_add_event_cb(r->card, home_card_cb, LV_EVENT_CLICKED, page);
 
-        int ix = epd_ui_px(14);
-        int iy = (row_h - icon_sz) / 2;
         lv_obj_t *frame = lv_obj_create(r->card);
         style_clean_box(frame, epd_ui_px(8), 1, 0xCCCCCC);
-        lv_obj_set_pos(frame, ix - 2, iy - 2);
-        lv_obj_set_size(frame, icon_sz + 4, icon_sz + 4);
         lv_obj_remove_flag(frame, LV_OBJ_FLAG_CLICKABLE);
 
         r->icon = lv_image_create(frame);
@@ -854,39 +1034,29 @@ static void build_home_ui(store_page_t *page)
         lv_obj_set_pos(r->icon, 1, 1);
         lv_obj_remove_flag(r->icon, LV_OBJ_FLAG_CLICKABLE);
 
-        int tx = ix + icon_sz + epd_ui_px(16);
-        int tw = w - tx - act_w - epd_ui_px(24);
-        int ty = epd_ui_px(12);
-        r->name_lbl = epd_app_label(r->card, "", tx, ty, tw, f_body);
+        r->name_lbl = epd_app_label(r->card, "", 0, 0, 1, f_body);
         lv_obj_remove_flag(r->name_lbl, LV_OBJ_FLAG_CLICKABLE);
-        ty += lv_font_get_line_height(f_body) + epd_ui_px(4);
-        r->meta_lbl = epd_app_label(r->card, "", tx, ty, tw, f_cap);
+        r->meta_lbl = epd_app_label(r->card, "", 0, 0, 1, f_cap);
         lv_obj_set_style_text_color(r->meta_lbl, lv_color_hex(0x444444), 0);
         lv_obj_remove_flag(r->meta_lbl, LV_OBJ_FLAG_CLICKABLE);
-        ty += lv_font_get_line_height(f_cap) + epd_ui_px(6);
-        r->sum_lbl = epd_app_label(r->card, "", tx, ty, tw, f_small);
+        r->sum_lbl = epd_app_label(r->card, "", 0, 0, 1, f_small);
         lv_obj_set_style_text_color(r->sum_lbl, lv_color_hex(0x333333), 0);
         lv_obj_remove_flag(r->sum_lbl, LV_OBJ_FLAG_CLICKABLE);
 
-        r->action_btn = make_pill_btn(r->card, w - act_w - epd_ui_px(14), (row_h - act_h) / 2,
-                                      act_w, act_h, "", f_small, true,
+        r->action_btn = make_pill_btn(r->card, 0, 0, 1, 1, "", f_small, true,
                                       home_row_action_cb, page, &r->action_lbl);
         lv_obj_set_user_data(r->action_btn, (void *)(uintptr_t)i);
     }
 
-    /* Footer pagination */
-    int pbtn_w = epd_ui_px(150);
-    page->btn_prev = make_pill_btn(scr, area.x1, footer_y, pbtn_w, footer_h,
+    page->btn_prev = make_pill_btn(scr, 0, 0, 1, 1,
                                    epd_get_str(store_btn_prev), f_small, false,
                                    home_prev_cb, page, NULL);
-    page->pager_lbl = epd_app_centered_label(scr, "1 / 1",
-                                             area.x1 + pbtn_w + epd_ui_px(10),
-                                             footer_y + (footer_h - lv_font_get_line_height(f_small)) / 2,
-                                             w - pbtn_w * 2 - epd_ui_px(20), f_small);
-    page->btn_next = make_pill_btn(scr, area.x2 + 1 - pbtn_w, footer_y, pbtn_w, footer_h,
+    page->pager_lbl = epd_app_centered_label(scr, "1 / 1", 0, 0, 1, f_small);
+    page->btn_next = make_pill_btn(scr, 0, 0, 1, 1,
                                    epd_get_str(store_btn_next), f_small, false,
                                    home_next_cb, page, NULL);
 
+    layout_home_ui(page);
     epd_app_input_listen(scr, home_key_cb, page);
 }
 
@@ -894,6 +1064,7 @@ static void render_home(store_page_t *page)
 {
     if (!page || page->kind != STORE_PAGE_HOME) return;
     sync_locale(page);
+    (void)sync_layout(page);
     sync_catalog_snapshot(page);
 
     store_status_t st;
@@ -1014,6 +1185,7 @@ static void render_home(store_page_t *page)
         if (pos >= page->filtered_count || !page->cat_snap)
         {
             r->app_id[0] = '\0';
+            if (lv_image_get_src(r->icon) != NULL) lv_image_set_src(r->icon, NULL);
             lv_obj_add_flag(r->card, LV_OBJ_FLAG_HIDDEN);
             continue;
         }
@@ -1028,10 +1200,17 @@ static void render_home(store_page_t *page)
         bool icon_changed = false;
         const lv_image_dsc_t *dsc = store_icon_cache_get(a->id, icon_path, a->icon_sha256,
                                                          STORE_ICON_CARD_PX, st.icon_rev, &icon_changed);
-        if (dsc && (icon_changed || lv_image_get_src(r->icon) != dsc))
+        if (dsc)
         {
-            lv_image_set_src(r->icon, dsc);
-            lv_obj_invalidate(r->icon);
+            if (icon_changed || lv_image_get_src(r->icon) != dsc)
+            {
+                lv_image_set_src(r->icon, dsc);
+                lv_obj_invalidate(r->icon);
+            }
+        }
+        else if (lv_image_get_src(r->icon) != NULL)
+        {
+            lv_image_set_src(r->icon, NULL);
         }
 
         /* Texts */
@@ -1136,7 +1315,7 @@ static void detail_remove_cb(lv_event_t *e)
     render_detail(page);
 }
 
-static void build_detail_ui(store_page_t *page)
+static void layout_detail_ui(store_page_t *page)
 {
     lv_obj_t *scr = page->screen;
     lv_area_t area;
@@ -1153,38 +1332,93 @@ static void build_detail_ui(store_page_t *page)
     int title_x = area.x1 + epd_ui_touch(60) + epd_ui_px(16);
     lv_obj_set_pos(page->title_lbl, title_x, title_y);
     lv_obj_set_size(page->title_lbl, area.x2 + 1 - title_x, lv_font_get_line_height(f_title) + epd_ui_px(8));
+    lv_obj_set_style_text_font(page->title_lbl, f_title, 0);
 
     int y = area.y1 + epd_ui_px(16);
     int isz = (int)STORE_ICON_DETAIL_PX;
+    lv_obj_t *frame = lv_obj_get_parent(page->detail_icon);
+    if (frame)
+    {
+        lv_obj_set_pos(frame, area.x1, y);
+        lv_obj_set_size(frame, isz + 8, isz + 8);
+        lv_obj_set_style_radius(frame, epd_ui_px(12), 0);
+    }
+
+    int hx = area.x1 + isz + epd_ui_px(24);
+    int hw = w - (isz + epd_ui_px(24));
+    set_label_layout(page->detail_name, hx, y, hw, f_title);
+    set_label_layout(page->detail_meta, hx, y + lv_font_get_line_height(f_title) + epd_ui_px(6), hw, f_small);
+    set_label_layout(page->detail_sizes, hx,
+                     y + lv_font_get_line_height(f_title) + lv_font_get_line_height(f_small) + epd_ui_px(12),
+                     hw, f_cap);
+
+    int hdr_h = LV_MAX(isz + epd_ui_px(48),
+                       lv_font_get_line_height(f_title) + lv_font_get_line_height(f_small) +
+                       lv_font_get_line_height(f_cap) + epd_ui_px(24));
+    y += hdr_h;
+    int btn_h = epd_ui_touch(72);
+    int rm_w = epd_ui_px(180);
+    set_pill_layout(page->detail_primary_btn, page->detail_primary_lbl, area.x1, y,
+                    w - rm_w - epd_ui_px(14), btn_h, f_body);
+    set_pill_layout(page->detail_remove_btn, page->detail_remove_lbl, area.x2 + 1 - rm_w, y,
+                    rm_w, btn_h, f_small);
+    y += btn_h + epd_ui_px(16);
+
+    set_label_layout(page->detail_prog_lbl, area.x1, y, w, f_cap);
+    lv_obj_set_pos(page->detail_prog_bg, area.x1, y + lv_font_get_line_height(f_cap) + epd_ui_px(6));
+    lv_obj_set_size(page->detail_prog_bg, w, epd_ui_px(10));
+    lv_obj_set_height(page->detail_prog_fill, epd_ui_px(8));
+
+    y += lv_font_get_line_height(f_cap) + epd_ui_px(28);
+    set_label_layout(page->detail_caps_lbl, area.x1, y, w, f_cap);
+    y += lv_font_get_line_height(f_cap) + epd_ui_px(18);
+
+    set_label_layout(page->detail_desc_hdr, area.x1, y, w, f_body);
+    y += lv_font_get_line_height(f_body) + epd_ui_px(8);
+
+    int avail = (area.y2 + 1) - y - lv_font_get_line_height(f_body) - epd_ui_px(22);
+    int desc_h = avail > 0 ? LV_MIN(epd_ui_px(230), avail / 2) : epd_ui_px(100);
+    if (desc_h < lv_font_get_line_height(f_small) * 2)
+        desc_h = lv_font_get_line_height(f_small) * 2;
+    lv_obj_set_pos(page->detail_desc_lbl, area.x1, y);
+    lv_obj_set_size(page->detail_desc_lbl, w, desc_h);
+    lv_obj_set_style_text_font(page->detail_desc_lbl, f_small, 0);
+    y += desc_h + epd_ui_px(14);
+
+    set_label_layout(page->detail_log_hdr, area.x1, y, w, f_body);
+    y += lv_font_get_line_height(f_body) + epd_ui_px(8);
+    lv_obj_set_pos(page->detail_log_lbl, area.x1, y);
+    lv_obj_set_size(page->detail_log_lbl, w, LV_MAX(lv_font_get_line_height(f_small), area.y2 + 1 - y));
+    lv_obj_set_style_text_font(page->detail_log_lbl, f_small, 0);
+}
+
+static void build_detail_ui(store_page_t *page)
+{
+    lv_obj_t *scr = page->screen;
+    const lv_font_t *f_title = epd_app_font_role(EPD_FONT_TITLE);
+    const lv_font_t *f_body = epd_app_font_role(EPD_FONT_BODY);
+    const lv_font_t *f_small = epd_app_font_role(EPD_FONT_SMALL);
+    const lv_font_t *f_cap = epd_app_font_role(EPD_FONT_CAPTION);
+
     lv_obj_t *frame = lv_obj_create(scr);
     style_clean_box(frame, epd_ui_px(12), 2, 0x1C1C1C);
-    lv_obj_set_pos(frame, area.x1, y);
-    lv_obj_set_size(frame, isz + 8, isz + 8);
     page->detail_icon = lv_image_create(frame);
     epd_app_object_init(page->detail_icon);
     lv_obj_set_pos(page->detail_icon, 2, 2);
 
-    int hx = area.x1 + isz + epd_ui_px(24);
-    int hw = w - (isz + epd_ui_px(24));
-    page->detail_name = epd_app_label(scr, "", hx, y, hw, f_title);
-    page->detail_meta = epd_app_label(scr, "", hx, y + lv_font_get_line_height(f_title) + epd_ui_px(6), hw, f_small);
-    page->detail_sizes = epd_app_label(scr, "", hx, y + lv_font_get_line_height(f_title) + lv_font_get_line_height(f_small) + epd_ui_px(12), hw, f_cap);
+    page->detail_name = epd_app_label(scr, "", 0, 0, 1, f_title);
+    page->detail_meta = epd_app_label(scr, "", 0, 0, 1, f_small);
+    page->detail_sizes = epd_app_label(scr, "", 0, 0, 1, f_cap);
 
-    y += isz + epd_ui_px(48);
-    int btn_h = epd_ui_touch(72);
-    int rm_w = epd_ui_px(180);
-    page->detail_primary_btn = make_pill_btn(scr, area.x1, y, w - rm_w - epd_ui_px(14), btn_h,
-                                             "", f_body, true, detail_primary_cb, page, &page->detail_primary_lbl);
-    page->detail_remove_btn = make_pill_btn(scr, area.x2 + 1 - rm_w, y, rm_w, btn_h,
+    page->detail_primary_btn = make_pill_btn(scr, 0, 0, 1, 1, "", f_body, true,
+                                             detail_primary_cb, page, &page->detail_primary_lbl);
+    page->detail_remove_btn = make_pill_btn(scr, 0, 0, 1, 1,
                                             epd_get_str(store_btn_uninstall), f_small, false,
                                             detail_remove_cb, page, &page->detail_remove_lbl);
-    y += btn_h + epd_ui_px(16);
 
-    page->detail_prog_lbl = epd_app_label(scr, "", area.x1, y, w, f_cap);
+    page->detail_prog_lbl = epd_app_label(scr, "", 0, 0, 1, f_cap);
     page->detail_prog_bg = lv_obj_create(scr);
     style_clean_box(page->detail_prog_bg, 4, 1, 0x141414);
-    lv_obj_set_pos(page->detail_prog_bg, area.x1, y + lv_font_get_line_height(f_cap) + epd_ui_px(6));
-    lv_obj_set_size(page->detail_prog_bg, w, epd_ui_px(10));
     page->detail_prog_fill = lv_obj_create(page->detail_prog_bg);
     epd_app_object_init(page->detail_prog_fill);
     lv_obj_set_style_bg_color(page->detail_prog_fill, lv_color_hex(0x141414), 0);
@@ -1192,28 +1426,24 @@ static void build_detail_ui(store_page_t *page)
     lv_obj_set_pos(page->detail_prog_fill, 0, 0);
     lv_obj_set_size(page->detail_prog_fill, 0, epd_ui_px(8));
 
-    y += lv_font_get_line_height(f_cap) + epd_ui_px(28);
-    page->detail_caps_lbl = epd_app_label(scr, "", area.x1, y, w, f_cap);
-    y += lv_font_get_line_height(f_cap) + epd_ui_px(18);
+    page->detail_caps_lbl = epd_app_label(scr, "", 0, 0, 1, f_cap);
 
-    page->detail_desc_hdr = epd_app_label(scr, epd_get_str(store_detail_desc), area.x1, y, w, f_body);
-    y += lv_font_get_line_height(f_body) + epd_ui_px(8);
-    page->detail_desc_lbl = epd_app_label(scr, "", area.x1, y, w, f_small);
+    page->detail_desc_hdr = epd_app_label(scr, epd_get_str(store_detail_desc), 0, 0, 1, f_body);
+    page->detail_desc_lbl = epd_app_label(scr, "", 0, 0, 1, f_small);
     lv_label_set_long_mode(page->detail_desc_lbl, LV_LABEL_LONG_WRAP);
-    lv_obj_set_height(page->detail_desc_lbl, epd_ui_px(230));
-    y += epd_ui_px(244);
 
-    page->detail_log_hdr = epd_app_label(scr, epd_get_str(store_detail_changelog), area.x1, y, w, f_body);
-    y += lv_font_get_line_height(f_body) + epd_ui_px(8);
-    page->detail_log_lbl = epd_app_label(scr, "", area.x1, y, w, f_small);
+    page->detail_log_hdr = epd_app_label(scr, epd_get_str(store_detail_changelog), 0, 0, 1, f_body);
+    page->detail_log_lbl = epd_app_label(scr, "", 0, 0, 1, f_small);
     lv_label_set_long_mode(page->detail_log_lbl, LV_LABEL_LONG_WRAP);
-    lv_obj_set_height(page->detail_log_lbl, area.y2 + 1 - y);
+
+    layout_detail_ui(page);
 }
 
 static void render_detail(store_page_t *page)
 {
     if (!page || page->kind != STORE_PAGE_DETAIL) return;
     sync_locale(page);
+    (void)sync_layout(page);
     sync_catalog_snapshot(page);
 
     store_status_t st;
@@ -1232,10 +1462,17 @@ static void render_detail(store_page_t *page)
     bool icon_changed = false;
     const lv_image_dsc_t *dsc = store_icon_cache_get(a->id, icon_path, a->icon_sha256,
                                                      STORE_ICON_DETAIL_PX, st.icon_rev, &icon_changed);
-    if (dsc && (icon_changed || lv_image_get_src(page->detail_icon) != dsc))
+    if (dsc)
     {
-        lv_image_set_src(page->detail_icon, dsc);
-        lv_obj_invalidate(page->detail_icon);
+        if (icon_changed || lv_image_get_src(page->detail_icon) != dsc)
+        {
+            lv_image_set_src(page->detail_icon, dsc);
+            lv_obj_invalidate(page->detail_icon);
+        }
+    }
+    else if (lv_image_get_src(page->detail_icon) != NULL)
+    {
+        lv_image_set_src(page->detail_icon, NULL);
     }
 
     epd_app_text(page->title_lbl, a->name);
@@ -1395,6 +1632,37 @@ static void render_detail(store_page_t *page)
 
 /* ---------- Store Settings Page ---------- */
 
+static void settings_kb_hide(store_page_t *page)
+{
+    if (page && page->set_kb)
+        lv_obj_add_flag(page->set_kb, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void settings_kb_cancel_cb(lv_event_t *e)
+{
+    settings_kb_hide(lv_event_get_user_data(e));
+}
+
+static void settings_ta_click_cb(lv_event_t *e)
+{
+    store_page_t *page = lv_event_get_user_data(e);
+    if (!page || !page->set_kb) return;
+    lv_area_t area;
+    epd_ui_content_area(page->screen, &area);
+    epd_keyboard_refresh(page->set_kb);
+    int32_t kb_h = epd_keyboard_preferred_height(page->set_kb);
+    lv_obj_set_size(page->set_kb, lv_obj_get_width(page->screen), kb_h);
+    lv_obj_set_pos(page->set_kb, 0, LV_MAX(0, area.y2 + 1 - kb_h));
+    lv_obj_remove_flag(page->set_kb, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void settings_screen_click_cb(lv_event_t *e)
+{
+    store_page_t *page = lv_event_get_user_data(e);
+    if (page && lv_event_get_target_obj(e) == page->screen)
+        settings_kb_hide(page);
+}
+
 static void settings_save_cb(lv_event_t *e)
 {
     store_page_t *page = lv_event_get_user_data(e);
@@ -1403,6 +1671,7 @@ static void settings_save_cb(lv_event_t *e)
     epd_pkg_err_t err = epd_pkg_repo_url_set(text ? text : "");
     if (err == EPD_PKG_OK)
     {
+        settings_kb_hide(page);
         epd_app_toast(epd_get_str(store_toast_saved), 2000);
         store_service_request_refresh(true);
         render_settings(page);
@@ -1419,6 +1688,7 @@ static void settings_reset_cb(lv_event_t *e)
     if (!page) return;
     if (epd_pkg_repo_url_set("") == EPD_PKG_OK)
     {
+        settings_kb_hide(page);
         lv_textarea_set_text(page->set_url_ta, STORE_DEFAULT_URL);
         epd_app_toast(epd_get_str(store_toast_saved), 2000);
         store_service_request_refresh(true);
@@ -1429,12 +1699,13 @@ static void settings_reset_cb(lv_event_t *e)
 static void settings_clear_cache_cb(lv_event_t *e)
 {
     (void)e;
+    detach_all_page_icons();
     store_icon_cache_clear();
     store_service_request_clear_cache();
     epd_app_toast(epd_get_str(store_toast_cache_cleared), 2000);
 }
 
-static void build_settings_ui(store_page_t *page)
+static void layout_settings_ui(store_page_t *page)
 {
     lv_obj_t *scr = page->screen;
     lv_area_t area;
@@ -1451,41 +1722,78 @@ static void build_settings_ui(store_page_t *page)
     int title_x = area.x1 + epd_ui_touch(60) + epd_ui_px(16);
     lv_obj_set_pos(page->title_lbl, title_x, title_y);
     lv_obj_set_size(page->title_lbl, area.x2 + 1 - title_x, lv_font_get_line_height(f_title) + epd_ui_px(8));
-    epd_app_text(page->title_lbl, epd_get_str(store_settings_title));
+    lv_obj_set_style_text_font(page->title_lbl, f_title, 0);
 
     int y = area.y1 + epd_ui_px(16);
-    page->set_url_hdr = epd_app_label(scr, epd_get_str(store_settings_url), area.x1, y, w, f_small);
+    set_label_layout(page->set_url_hdr, area.x1, y, w, f_small);
     y += lv_font_get_line_height(f_small) + epd_ui_px(8);
+
+    int ta_h = epd_ui_touch(68);
+    lv_obj_set_pos(page->set_url_ta, area.x1, y);
+    lv_obj_set_size(page->set_url_ta, w, ta_h);
+    lv_obj_set_style_radius(page->set_url_ta, epd_ui_px(10), 0);
+    lv_obj_set_style_text_font(page->set_url_ta, f_small, 0);
+    lv_obj_set_style_pad_left(page->set_url_ta, epd_ui_px(12), 0);
+    lv_obj_set_style_pad_top(page->set_url_ta, epd_ui_px(14), 0);
+    y += ta_h + epd_ui_px(14);
+
+    int bw = (w - epd_ui_px(16)) / 2;
+    int btn_h = epd_ui_touch(60);
+    set_pill_layout(page->set_save_btn, NULL, area.x1, y, bw, btn_h, f_body);
+    set_pill_layout(page->set_reset_btn, NULL, area.x1 + bw + epd_ui_px(16), y, bw, btn_h, f_body);
+    y += btn_h + epd_ui_px(18);
+
+    int info_h = epd_ui_px(130);
+    lv_obj_set_pos(page->set_info_lbl, area.x1, y);
+    lv_obj_set_size(page->set_info_lbl, w, info_h);
+    lv_obj_set_style_text_font(page->set_info_lbl, f_cap, 0);
+    y += info_h + epd_ui_px(12);
+
+    set_pill_layout(page->set_clear_btn, NULL, area.x1, y, w, btn_h, f_small);
+
+    if (page->set_kb)
+    {
+        epd_keyboard_refresh(page->set_kb);
+        int32_t kb_h = epd_keyboard_preferred_height(page->set_kb);
+        lv_obj_set_size(page->set_kb, lv_obj_get_width(scr), kb_h);
+        lv_obj_set_pos(page->set_kb, 0, LV_MAX(0, area.y2 + 1 - kb_h));
+    }
+}
+
+static void build_settings_ui(store_page_t *page)
+{
+    lv_obj_t *scr = page->screen;
+    const lv_font_t *f_body = epd_app_font_role(EPD_FONT_BODY);
+    const lv_font_t *f_small = epd_app_font_role(EPD_FONT_SMALL);
+    const lv_font_t *f_cap = epd_app_font_role(EPD_FONT_CAPTION);
+
+    lv_obj_add_flag(scr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(scr, settings_screen_click_cb, LV_EVENT_CLICKED, page);
+    epd_app_text(page->title_lbl, epd_get_str(store_settings_title));
+
+    page->set_url_hdr = epd_app_label(scr, epd_get_str(store_settings_url), 0, 0, 1, f_small);
 
     lv_obj_t *ta = lv_textarea_create(scr);
     style_clean_box(ta, epd_ui_px(10), 2, 0x141414);
-    lv_obj_set_pos(ta, area.x1, y);
-    lv_obj_set_size(ta, w, epd_ui_touch(68));
     lv_obj_set_style_text_font(ta, f_small, 0);
     lv_obj_set_style_text_color(ta, lv_color_hex(0x141414), 0);
-    lv_obj_set_style_pad_left(ta, epd_ui_px(12), 0);
-    lv_obj_set_style_pad_top(ta, epd_ui_px(14), 0);
     lv_textarea_set_one_line(ta, true);
     lv_textarea_set_max_length(ta, EPD_PKG_URL_MAX - 1u);
     lv_textarea_set_placeholder_text(ta, epd_get_str(store_settings_url_hint));
+    lv_obj_add_event_cb(ta, settings_ta_click_cb, LV_EVENT_CLICKED, page);
     page->set_url_ta = ta;
-    y += epd_ui_touch(68) + epd_ui_px(14);
 
-    int bw = (w - epd_ui_px(16)) / 2;
-    page->set_save_btn = make_pill_btn(scr, area.x1, y, bw, epd_ui_touch(60),
+    page->set_save_btn = make_pill_btn(scr, 0, 0, 1, 1,
                                        epd_get_str(store_btn_save), f_body, true,
                                        settings_save_cb, page, NULL);
-    page->set_reset_btn = make_pill_btn(scr, area.x1 + bw + epd_ui_px(16), y, bw, epd_ui_touch(60),
+    page->set_reset_btn = make_pill_btn(scr, 0, 0, 1, 1,
                                         epd_get_str(store_btn_reset), f_body, false,
                                         settings_reset_cb, page, NULL);
-    y += epd_ui_touch(60) + epd_ui_px(18);
 
-    page->set_info_lbl = epd_app_label(scr, "", area.x1, y, w, f_cap);
+    page->set_info_lbl = epd_app_label(scr, "", 0, 0, 1, f_cap);
     lv_label_set_long_mode(page->set_info_lbl, LV_LABEL_LONG_WRAP);
-    lv_obj_set_height(page->set_info_lbl, epd_ui_px(130));
-    y += epd_ui_px(136);
 
-    page->set_clear_btn = make_pill_btn(scr, area.x1, y, w, epd_ui_touch(60),
+    page->set_clear_btn = make_pill_btn(scr, 0, 0, 1, 1,
                                         epd_get_str(store_btn_clear_cache), f_small, false,
                                         settings_clear_cache_cb, page, NULL);
 
@@ -1493,19 +1801,20 @@ static void build_settings_ui(store_page_t *page)
     lv_obj_t *kb = epd_keyboard_create(scr, ta, &kb_cfg);
     if (kb)
     {
-        epd_keyboard_refresh(kb);
-        int32_t kb_h = epd_keyboard_preferred_height(kb);
-        lv_obj_set_size(kb, lv_obj_get_width(scr), kb_h);
-        lv_obj_set_pos(kb, 0, area.y2 + 1 - kb_h);
         lv_obj_add_event_cb(kb, settings_save_cb, LV_EVENT_READY, page);
+        lv_obj_add_event_cb(kb, settings_kb_cancel_cb, LV_EVENT_CANCEL, page);
+        lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
         page->set_kb = kb;
     }
+
+    layout_settings_ui(page);
 }
 
 static void render_settings(store_page_t *page)
 {
     if (!page || page->kind != STORE_PAGE_SETTINGS) return;
     sync_locale(page);
+    (void)sync_layout(page);
     char url[EPD_PKG_URL_MAX];
     store_effective_repo_url(url, sizeof(url));
     if (page->set_url_ta && strcmp(lv_textarea_get_text(page->set_url_ta), url) != 0)
@@ -1532,6 +1841,9 @@ static void system_ui_event_cb(uint32_t events, void *user)
     if (!page || !page->foreground) return;
     if (events & EPD_SERVICE_UI_SETTINGS)
         epd_app_header_refresh(page->screen);
+    bool layout_changed = sync_layout(page);
+    if (!layout_changed && !(events & (EPD_SERVICE_UI_SETTINGS | EPD_SERVICE_UI_STORAGE)))
+        return;
     if (page->kind == STORE_PAGE_HOME) render_home(page);
     else if (page->kind == STORE_PAGE_DETAIL) render_detail(page);
     else if (page->kind == STORE_PAGE_SETTINGS) render_settings(page);
@@ -1583,11 +1895,14 @@ static void store_ui_handle_message(store_page_kind_t kind, gui_app_msg_type_t m
         page->title_lbl = epd_app_label(scr, "", 104, 81, 460, epd_app_font_role(EPD_FONT_TITLE));
         page->foreground = true;
         active_page = page;
+        live_pages_add(page);
 
         store_service_set_ui_notify(store_ui_notify_from_service);
         store_service_ensure_started();
 
         page->last_locale_rev = epd_locale_revision();
+        page->last_scale_rev = epd_ui_scale_revision();
+        epd_ui_content_area(scr, &page->last_area);
         if (kind == STORE_PAGE_HOME)
         {
             build_home_ui(page);
@@ -1606,13 +1921,15 @@ static void store_ui_handle_message(store_page_kind_t kind, gui_app_msg_type_t m
             render_settings(page);
         }
 
-        epd_app_ui_listen(scr, EPD_SERVICE_UI_SETTINGS | EPD_SERVICE_UI_STORAGE,
+        epd_app_ui_listen(scr, EPD_SERVICE_UI_SETTINGS | EPD_SERVICE_UI_STORAGE | EPD_SERVICE_UI_DISPLAY,
                           system_ui_event_cb, page);
     }
     else if (message == GUI_APP_MSG_ONRESUME)
     {
         page->foreground = true;
         active_page = page;
+        epd_app_header_refresh(page->screen);
+        (void)sync_layout(page);
         if (page->kind == STORE_PAGE_HOME) render_home(page);
         else if (page->kind == STORE_PAGE_DETAIL) render_detail(page);
         else render_settings(page);
@@ -1626,6 +1943,8 @@ static void store_ui_handle_message(store_page_kind_t kind, gui_app_msg_type_t m
     {
         page->foreground = false;
         if (active_page == page) active_page = NULL;
+        live_pages_remove(page);
+        detach_page_icons(page);
         epd_app_input_unlisten(page->screen);
         epd_app_ui_listen(page->screen, 0, NULL, NULL);
         close_vol_modal(page);

@@ -902,6 +902,10 @@ static bool fast_epic_scale_to_cover(document_t *d, const uint8_t *src, unsigned
             memcpy((uint8_t *)d->cover.image.data + (size_t)row * dst_stride,
                    src + (size_t)row * src_stride, dst_w);
         fast_cover_polish((uint8_t *)d->cover.image.data, dst_w, dst_h, dst_stride);
+        {
+            lv_draw_buf_t clean_buf = {.data = (uint8_t *)d->cover.image.data, .data_size = d->cover.image.data_size};
+            epd_app_clean_draw_buffer(&clean_buf);
+        }
         return true;
     }
     size_t dst_cap = RT_ALIGN(d->cover.image.data_size, 32u);
@@ -911,6 +915,10 @@ static bool fast_epic_scale_to_cover(document_t *d, const uint8_t *src, unsigned
                                           dst_w, dst_h, dst_stride, dst_cap,
                                           false, false, fast_cancelled, d)) {
             fast_cover_polish((uint8_t *)d->cover.image.data, dst_w, dst_h, dst_stride);
+            {
+                lv_draw_buf_t clean_buf = {.data = (uint8_t *)d->cover.image.data, .data_size = d->cover.image.data_size};
+                epd_app_clean_draw_buffer(&clean_buf);
+            }
             return true;
         }
         if (cancelled(d)) break;

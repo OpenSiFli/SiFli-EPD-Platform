@@ -756,10 +756,10 @@ static bool open_current(bool play, bool restore_position)
     working.current_id = item->id;
     working.state = MUSIC_OPENING;
     publish();
-    if (!path_valid(item->path)) { result(MUSIC_ERR_STORAGE, 0, item->path); return false; }
+    if (!path_valid(item->path)) { result(MUSIC_ERR_STORAGE, 0, item->path); working.state = MUSIC_ERROR; return false; }
     music_file_stamp_t stamp;
     music_model_result_t code = music_library_stat(item->path, false, &stamp);
-    if (code != MUSIC_MODEL_OK) { model_result(code, item->path); return false; }
+    if (code != MUSIC_MODEL_OK) { model_result(code, item->path); working.state = MUSIC_ERROR; return false; }
     if (!music_library_stamp_equal(&stamp, &item->stamp)) {
         store.queue.position_ms = 0;
         structure_changed();
@@ -878,6 +878,7 @@ static void open_path(const music_command_t *command)
         if (music_queue_select(&store.queue, command->id) == MUSIC_MODEL_OK) {
             structure_changed();
             bool ok = open_current(false, true);
+            if (!ok) working.state = MUSIC_ERROR;
             save();
             if (ok && !controls_waiting() && music_backend_play(backend) < 0) {
                 backend_result();
@@ -897,7 +898,7 @@ static void open_path(const music_command_t *command)
     music_model_result_t code = MUSIC_MODEL_OK;
     if (music_library_extension(command->path) == MUSIC_FORMAT_M3U8) {
         code = music_library_import_m3u8(command->path, &next);
-    } else if (working.list == MUSIC_LIST_FAVORITES) {
+    } else if (command->list == MUSIC_LIST_FAVORITES) {
         for (size_t i = 0; code == MUSIC_MODEL_OK && i < store.favorites.count; ++i)
             code = music_queue_append(&next, store.favorites.paths[i], NULL);
     } else {
@@ -1009,7 +1010,10 @@ static void execute(const music_command_t *command)
     case MUSIC_CMD_SEEK: {
         if (command->value < 0 || (command->id && command->id != store.queue.current_id)) break;
         bool opened_for_seek = !session_active;
-        if (opened_for_seek && !open_current(false, false)) break;
+        if (opened_for_seek && !open_current(false, false)) {
+            working.state = MUSIC_ERROR;
+            break;
+        }
         music_backend_snapshot_t current;
         music_backend_snapshot(backend, &current);
         if (!current.can_seek) break;
@@ -1045,8 +1049,9 @@ static void execute(const music_command_t *command)
         code = music_queue_remove(&store.queue, command->id);
         if (code == MUSIC_MODEL_OK && current) {
             close_track(false);
-            if (store.queue.current_id && !epd_service_background_cancelled(worker)) open_current(play, true);
-            else { play_intent = false; clear_current(); }
+            if (store.queue.current_id && !epd_service_background_cancelled(worker)) {
+                if (!open_current(play, true)) working.state = MUSIC_ERROR;
+            } else { play_intent = false; clear_current(); }
         }
         persist = code == MUSIC_MODEL_OK;
         if (persist) structure_changed();
@@ -1275,8 +1280,9 @@ static rt_int32_t settle(epd_service_t *service)
                 flush_requested == flush_completed;
     settled = idle;
     /* A restored queue is saved data, not an active playback session. */
-    retire_ready = idle && !dirty && !save_failed && !session_active && !play_intent &&
-                   working.state == MUSIC_IDLE;
+    retire_ready = idle && !dirty && !save_failed && !session_active &&
+                   ((!play_intent && working.state == MUSIC_IDLE) ||
+                    working.state == MUSIC_ERROR);
     if (retire_ready && !ui_active) epd_service_ui_request(service, 0);
     if (idle) { app_work_release(&work); epd_service_sleep_release(service); }
     rt_int32_t delay = idle && !timer_ticks ? RT_WAITING_FOREVER :

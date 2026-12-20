@@ -116,12 +116,40 @@ bool store_resolve_url(const char *base_url, const char *ref, store_url_t *out)
     return true;
 }
 
+static void copy_utf8_safe(char *dst, size_t cap, const char *src)
+{
+    if (!dst || !cap) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t len = strlen(src);
+    if (len >= cap)
+    {
+        len = cap - 1u;
+        while (len > 0 && ((unsigned char)src[len] & 0xC0u) == 0x80u)
+            --len;
+        if (len > 0)
+        {
+            size_t back = len - 1u;
+            while (back > 0 && ((unsigned char)src[back] & 0xC0u) == 0x80u)
+                --back;
+            unsigned char lead = (unsigned char)src[back];
+            size_t seq = (lead < 0x80u) ? 1u :
+                         ((lead & 0xE0u) == 0xC0u) ? 2u :
+                         ((lead & 0xF0u) == 0xE0u) ? 3u :
+                         ((lead & 0xF8u) == 0xF0u) ? 4u : 1u;
+            if (back + seq > len) len = back;
+        }
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 static void json_copy_str(const cJSON *obj, const char *key, char *dst, size_t cap)
 {
+    if (!dst || !cap) return;
     dst[0] = '\0';
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
     if (cJSON_IsString(v) && v->valuestring)
-        snprintf(dst, cap, "%s", v->valuestring);
+        copy_utf8_safe(dst, cap, v->valuestring);
 }
 
 static uint64_t json_get_u64(const cJSON *obj, const char *key)

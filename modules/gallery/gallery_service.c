@@ -26,6 +26,7 @@ static epd_resource_cache_t prefetch_resource;
 static size_t prefetch_bytes;
 static size_t prefetch_published_total, prefetch_published_idle;
 static uint32_t prefetch_publication;
+static uint32_t ui_storage_revision;
 static void prefetch_publish(void);
 
 static void activity_wake(void *unused)
@@ -34,6 +35,11 @@ static void activity_wake(void *unused)
     rt_base_t level = rt_hw_interrupt_disable();
     if (worker) epd_service_wake(worker);
     rt_hw_interrupt_enable(level);
+}
+
+void gallery_wake(void)
+{
+    activity_wake(NULL);
 }
 
 static epd_activity_work_t *activity_new(epd_resource_kind_t kind, epd_resource_activity_t parent)
@@ -452,6 +458,11 @@ static bool ui_process(epd_service_t *service, bool stopping)
     if (stopping) return true;
     epd_service_ui_watch(service, EPD_SERVICE_UI_STORAGE | EPD_SERVICE_UI_FILES |
                          EPD_SERVICE_UI_SETTINGS | EPD_SERVICE_UI_DISPLAY);
+    uint32_t storage_rev = gallery_storage_revision();
+    if (storage_rev != ui_storage_revision) {
+        ui_storage_revision = storage_rev;
+        gallery_wake();
+    }
     gallery_ui_update();
     return false;
 }
@@ -462,6 +473,7 @@ static const epd_background_t definition = {
 
 bool gallery_start(void)
 {
+    ui_storage_revision = gallery_storage_revision();
     epd_resource_cache_open(&prefetch_resource, EPD_RESOURCE_WORKER, prefetch_shrink, NULL);
     worker = app_service_start("gallery", &definition, dlmodule_find("gallery"));
     if (!worker) epd_resource_cache_close(&prefetch_resource);

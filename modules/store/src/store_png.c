@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "store_png.h"
 #include "epd_memory.h"
+#include "platform/epd_app.h"
+#include "src/draw/lv_image_decoder_private.h"
+#include "src/misc/cache/instance/lv_image_cache.h"
 #include "storage.h"
 #include <dfs_posix.h>
 #include <miniz.h>
@@ -486,6 +489,14 @@ void store_icon_cache_init(void)
 
 static void release_slot(icon_slot_t *slot)
 {
+    if (slot->used || slot->dsc.data || slot->raw_alloc)
+    {
+        lv_draw_wait_for_finish();
+        lv_image_cache_drop(&slot->dsc);
+        lv_image_header_cache_drop(&slot->dsc);
+        slot->dsc.data = NULL;
+        slot->dsc.data_size = 0;
+    }
     if (slot->raw_alloc)
     {
         epd_app_free(slot->raw_alloc);
@@ -606,11 +617,13 @@ const lv_image_dsc_t *store_icon_cache_get(const char *app_id, const char *png_p
     if (!decoded)
         store_png_placeholder_l8(app_id, pixels, size_px, size_px);
 
-    if (slot->used)
     {
-        lv_draw_wait_for_finish();
-        release_slot(slot);
+        lv_draw_buf_t clean_buf = {.data = pixels, .data_size = (uint32_t)l8_bytes};
+        epd_app_clean_draw_buffer(&clean_buf);
     }
+
+    if (slot->used)
+        release_slot(slot);
 
     slot->used = true;
     slot->real_icon = decoded;

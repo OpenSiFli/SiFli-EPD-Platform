@@ -35,7 +35,16 @@ static int metadata_output(document_remote_host_t *host, const book_document_eve
         return BOOK_OK;
     }
     if (e->type == BOOK_DOCUMENT_IMAGE_END && host->image_id && e->a == host->image_id &&
-        host->image_row == host->image_height) { host->image_id = 0; return BOOK_OK; }
+        host->image_row == host->image_height) {
+        host->image_id = 0;
+#ifdef BUILD_DLMODULE
+        if (d->cover.image.data && d->cover.image.data_size) {
+            lv_draw_buf_t clean_buf = {.data = (uint8_t *)d->cover.image.data, .data_size = d->cover.image.data_size};
+            epd_app_clean_draw_buffer(&clean_buf);
+        }
+#endif
+        return BOOK_OK;
+    }
     return BOOK_ERROR;
 }
 

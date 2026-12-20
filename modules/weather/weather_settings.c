@@ -473,6 +473,7 @@ void city_input_create(lv_obj_t *screen)
 
 bool weather_settings_render(void)
 {
+    if (!current || !current->weather_config_label) return true;
     weather_config_t cfg;
     char text[128];
     weather_get_config(&cfg);
@@ -481,8 +482,11 @@ bool weather_settings_render(void)
              configured ? epd_get_str(weather_configured) : epd_get_str(weather_not_configured),
              cfg.city[0] ? cfg.city : epd_get_str(weather_not_set));
     memset(&cfg, 0, sizeof(cfg));
+    const char *prev = lv_label_get_text(current->weather_config_label);
+    bool changed = !prev || strcmp(prev, text) != 0;
     bool translated = text_update(current->weather_config_label, text);
     if (!translated) current->locale_retry = true;
+    if (changed && current->form[0]) weather_settings_layout();
     return translated;
 }
 
@@ -532,7 +536,10 @@ void weather_settings_layout(void)
         }
         weather_label_layout(current->weather_config_label, area.x1, y, width, ui_font_small());
         lv_label_set_long_mode(current->weather_config_label, LV_LABEL_LONG_WRAP);
-        lv_obj_set_height(current->weather_config_label, label_height);
+        lv_obj_set_height(current->weather_config_label, LV_SIZE_CONTENT);
+        lv_obj_update_layout(current->weather_config_label);
+        int actual_h = lv_obj_get_height(current->weather_config_label);
+        if (actual_h > label_height) label_height = actual_h;
         y += label_height;
         if (current->form[4])
         {
@@ -542,7 +549,10 @@ void weather_settings_layout(void)
             y += epd_ui_px(8);
             weather_label_layout(current->form[4], area.x1, y, width, ui_font_small());
             lv_label_set_long_mode(current->form[4], LV_LABEL_LONG_WRAP);
-            lv_obj_set_height(current->form[4], hint_h);
+            lv_obj_set_height(current->form[4], LV_SIZE_CONTENT);
+            lv_obj_update_layout(current->form[4]);
+            int actual_hint_h = lv_obj_get_height(current->form[4]);
+            if (actual_hint_h > hint_h) hint_h = actual_hint_h;
             y += hint_h;
         }
         y += epd_ui_px(28);

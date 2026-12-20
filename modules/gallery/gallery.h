@@ -85,6 +85,7 @@ static inline const gallery_job_t *gallery_decoder_job(const gallery_decoder_t *
 { return (const gallery_job_t *)decoder->context; }
 
 bool gallery_start(void);
+void gallery_wake(void);
 void gallery_ui_update(void);
 void gallery_stop(void);
 uint32_t gallery_submit(gallery_job_kind_t kind, const char *path, unsigned first);

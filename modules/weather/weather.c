@@ -71,6 +71,8 @@ static bool locale_refresh_pending, locale_refresh_job_queued;
 static epd_service_t *locale_refresh_job_service;
 static uint32_t last_shared_rev;
 static bool shared_rev_initialized;
+static bool last_eval_managed, applied_eval_managed;
+static uint64_t last_eval_hash, applied_eval_hash;
 static weather_city_candidate_t pending_selected_city;
 static weather_city_candidate_t search_scratch[WEATHER_SEARCH_MAX];
 
@@ -106,6 +108,39 @@ static void wipe_secret(void *data, size_t size)
 {
     volatile unsigned char *p = data;
     while (size--) *p++ = 0;
+}
+
+static uint64_t fnv1a_update(uint64_t hash, const void *data, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    while (len--)
+    {
+        hash ^= *p++;
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static uint64_t weather_eval_fingerprint(bool *managed_out)
+{
+    bool managed = epd_eval_is_weather_managed();
+    if (managed_out) *managed_out = managed;
+    if (!managed) return 0;
+    char host[128] = {0}, key[128] = {0}, fb[32] = {0};
+    if (!epd_eval_get_weather_creds(host, sizeof(host), key, sizeof(key), fb, sizeof(fb)))
+    {
+        if (managed_out) *managed_out = false;
+        return 0;
+    }
+    uint64_t h = UINT64_C(14695981039346656037);
+    const unsigned char sep = 0xffu;
+    h = fnv1a_update(h, host, strlen(host));
+    h = fnv1a_update(h, &sep, 1);
+    h = fnv1a_update(h, key, strlen(key));
+    h = fnv1a_update(h, &sep, 1);
+    h = fnv1a_update(h, fb, strlen(fb));
+    wipe_secret(key, sizeof(key));
+    return h ? h : 1;
 }
 
 static void overlay_eval_creds(weather_config_t *cfg, char *fallback_city, size_t fallback_cap)
@@ -670,25 +705,30 @@ static void reload_shared_config_worker(void)
         memset(new_key, 0, sizeof(new_key));
         weather_shared_status_t st = weather_store_shared_load(new_host, sizeof(new_host),
                                                                new_key, sizeof(new_key));
+        bool eval_managed = false;
+        uint64_t eval_hash = weather_eval_fingerprint(&eval_managed);
+        bool eval_changed = (eval_managed != applied_eval_managed) || (eval_hash != applied_eval_hash);
         if (st == WEATHER_SHARED_INVALID)
         {
             LOG_W("shared weather config reload skipped: invalid or unreadable");
-            continue;
+            if (!eval_changed) continue;
         }
-        if (st != WEATHER_SHARED_OK)
+        else if (st != WEATHER_SHARED_OK)
         {
             new_host[0] = '\0';
             new_key[0] = '\0';
         }
 
-        bool eval_managed = epd_eval_is_weather_managed();
-        weather_config_t prev_eff, active;
+        weather_config_t active;
         weather_info_t snap;
 
         rt_mutex_take(lock, RT_WAITING_FOREVER);
-        prev_eff = config;
-        rt_snprintf(user_api_host, sizeof(user_api_host), "%s", new_host);
-        rt_snprintf(user_api_key, sizeof(user_api_key), "%s", new_key);
+        if (st == WEATHER_SHARED_OK || st == WEATHER_SHARED_CLEARED ||
+            (st == WEATHER_SHARED_NOT_FOUND && !legacy_creds_in_config_bin))
+        {
+            rt_snprintf(user_api_host, sizeof(user_api_host), "%s", new_host);
+            rt_snprintf(user_api_key, sizeof(user_api_key), "%s", new_key);
+        }
         rt_snprintf(config.api_host, sizeof(config.api_host), "%s", user_api_host);
         rt_snprintf(config.api_key, sizeof(config.api_key), "%s", user_api_key);
         active = config;
@@ -698,10 +738,12 @@ static void reload_shared_config_worker(void)
         if (st == WEATHER_SHARED_OK || st == WEATHER_SHARED_CLEARED)
             legacy_creds_in_config_bin = false;
 
-        overlay_eval_creds(&prev_eff, NULL, 0);
         overlay_eval_creds(&active, NULL, 0);
-        bool eff_changed = strcmp(prev_eff.api_host, active.api_host) != 0 ||
-                           strcmp(prev_eff.api_key, active.api_key) != 0;
+        bool creds_changed = strcmp(retry_owner.api_host, active.api_host) != 0 ||
+                             strcmp(retry_owner.api_key, active.api_key) != 0;
+        bool eff_changed = creds_changed || eval_changed;
+        applied_eval_managed = eval_managed;
+        applied_eval_hash = eval_hash;
         bool has_valid = weather_config_valid(&active);
 
         if (has_valid)
@@ -725,6 +767,7 @@ static void reload_shared_config_worker(void)
             retry_owner = active;
             retry_initialized = true;
             last_period = rt_tick_get();
+            save_retries();
             empty_info(&snap, &active);
             snap.state = WEATHER_STATE_IDLE;
             publish(&active, &snap);
@@ -733,7 +776,6 @@ static void reload_shared_config_worker(void)
 
         wipe_secret(new_key, sizeof(new_key));
         wipe_secret(active.api_key, sizeof(active.api_key));
-        wipe_secret(prev_eff.api_key, sizeof(prev_eff.api_key));
     }
 
     rt_mutex_take(lock, RT_WAITING_FOREVER);
@@ -983,9 +1025,19 @@ static bool run_request(const weather_request_t *request)
     if (!ok) rt_snprintf(completed.detail, sizeof(completed.detail), "%s", server_detail);
     rt_mutex_take(lock, RT_WAITING_FOREVER);
     result = completed;
+    bool run_pending_search = !weather_cancelled() &&
+                              search_pending_seq != search_handled_seq &&
+                              (!search_job_queued || search_job_service != service);
+    if (run_pending_search)
+    {
+        search_job_queued = true;
+        search_job_service = service;
+    }
     rt_mutex_release(lock);
     wipe_secret(candidate.api_key, sizeof(candidate.api_key));
     epd_service_ui_request(service, 0);
+    if (run_pending_search)
+        search_cities_worker();
     return ok;
 }
 
@@ -1027,6 +1079,7 @@ static void worker_entry(epd_service_t *context)
 
     while (!weather_cancelled())
     {
+        weather_check_shared_config();
         weather_request_t request;
         if (rt_mq_recv(requests, &request, sizeof(request), 0) == RT_EOK)
         {
@@ -1065,6 +1118,8 @@ static void worker_entry(epd_service_t *context)
             }
         }
         schedule_next_refresh(context);
+        rt_tick_t eval_poll = rt_tick_from_millisecond(15000);
+        if (wait > (rt_int32_t)eval_poll) wait = (rt_int32_t)eval_poll;
         epd_service_wait(service, wait);
     }
     weather_request_t abandoned;
@@ -1080,6 +1135,13 @@ static void worker_entry(epd_service_t *context)
     result.success = false;
     result.code = WEATHER_RESULT_CANCELLED;
     result.city[0] = result.detail[0] = '\0';
+    if (search_state.status == WEATHER_SEARCH_LOADING)
+    {
+        search_state.status = WEATHER_SEARCH_FAILED;
+        ++search_state.revision;
+    }
+    search_job_queued = false;
+    search_job_service = NULL;
     rt_mutex_release(lock);
 }
 
@@ -1165,14 +1227,23 @@ static rt_err_t weather_service_init(void)
     wipe_secret(sh_key, sizeof(sh_key));
 
     last_shared_rev = rev;
+    last_eval_hash = weather_eval_fingerprint(&last_eval_managed);
+    applied_eval_managed = last_eval_managed;
+    applied_eval_hash = last_eval_hash;
     shared_rev_initialized = true;
 
     {
         weather_config_t eff = config;
         overlay_eval_creds(&eff, NULL, 0);
-        if (!weather_config_valid(&eff) || strcmp(info.city_id, config.city_id) ||
+        bool eff_valid = weather_config_valid(&eff);
+        bool had_valid_info = info.valid;
+        if (!eff_valid || strcmp(info.city_id, config.city_id) ||
             info.forecast_count < 0 || info.forecast_count > WEATHER_FORECAST_MAX)
+        {
             empty_info(&info, &config);
+            if (had_valid_info && !eff_valid && !last_eval_managed)
+                (void)store_save_safe(&config, &info);
+        }
         info.state = info.valid ? WEATHER_STATE_CACHED : WEATHER_STATE_IDLE;
         retry_owner = eff;
         retry_initialized = weather_store_retry_load(&eff, retries, &last_period);
@@ -1246,6 +1317,10 @@ static void weather_module_cleanup(void)
     locale_refresh_job_service = NULL;
     shared_rev_initialized = false;
     last_shared_rev = 0;
+    last_eval_managed = false;
+    applied_eval_managed = false;
+    last_eval_hash = 0;
+    applied_eval_hash = 0;
     legacy_creds_in_config_bin = false;
     last_refresh_ok_valid = false;
     last_refresh_ok_tick = 0;
@@ -1303,14 +1378,19 @@ void weather_check_shared_config(void)
 {
     if (!requests || !lock) return;
     uint32_t rev = storage_path_revision(WEATHER_SHARED_CONFIG_PATH);
+    bool eval_managed = false;
+    uint64_t eval_hash = weather_eval_fingerprint(&eval_managed);
     rt_mutex_take(lock, RT_WAITING_FOREVER);
-    bool unchanged = shared_rev_initialized && rev == last_shared_rev;
+    bool unchanged = shared_rev_initialized && rev == last_shared_rev &&
+                     eval_managed == last_eval_managed && eval_hash == last_eval_hash;
     rt_mutex_release(lock);
     if (unchanged) return;
     if (weather_request_reload() == RT_EOK)
     {
         rt_mutex_take(lock, RT_WAITING_FOREVER);
         last_shared_rev = rev;
+        last_eval_managed = eval_managed;
+        last_eval_hash = eval_hash;
         shared_rev_initialized = true;
         rt_mutex_release(lock);
     }
@@ -1534,10 +1614,16 @@ rt_err_t weather_search_cities(const char *query)
     search_state.count = 0;
     ++search_state.revision;
     rt_err_t ret = RT_EOK;
-    if (!search_job_queued || search_job_service != service)
+    if (result.busy)
+    {
+        /* Active job will drain this pending search upon completion. */
+        epd_service_wake(service);
+    }
+    else if (!search_job_queued || search_job_service != service)
     {
         if (!epd_service_reclaim_hold(service))
         {
+            search_handled_seq = search_pending_seq;
             search_state.status = WEATHER_SEARCH_FAILED;
             ++search_state.revision;
             rt_mutex_release(lock);
@@ -1555,9 +1641,14 @@ rt_err_t weather_search_cities(const char *query)
         else
         {
             epd_service_reclaim_release(service);
+            search_handled_seq = search_pending_seq;
             search_state.status = WEATHER_SEARCH_FAILED;
             ++search_state.revision;
         }
+    }
+    else
+    {
+        epd_service_wake(service);
     }
     rt_mutex_release(lock);
     return ret;

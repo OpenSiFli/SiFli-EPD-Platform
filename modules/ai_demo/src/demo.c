@@ -1100,12 +1100,15 @@ static void read_current_locked(void)
 
 /* ---------- UI-Thread Hardware Sync for Tools ---------- */
 
-static void ui_device_sync_on_ui_thread(void)
+static void ui_device_sync_on_ui_thread(epd_service_t *service)
 {
 #ifndef AI_DEMO_HOST_TEST
     if (!state) return;
     int op = UI_OP_NONE, bright = -1, mode = -1;
-    if (rt_mutex_take(state->lock, 0) != RT_EOK) return;
+    if (rt_mutex_take(state->lock, 0) != RT_EOK) {
+        if (service) epd_service_ui_request(service, 10);
+        return;
+    }
     if (state->ui_op_pending) {
         op = state->ui_op_kind;
         bright = state->ui_op_brightness;
@@ -1141,6 +1144,8 @@ static void ui_device_sync_on_ui_thread(void)
         }
         unlock();
     }
+#else
+    (void)service;
 #endif
 }
 
@@ -1169,10 +1174,9 @@ static bool run_ui_device_op(int kind, int brightness, int mode, chat_ui_device_
     epd_service_t *svc = state->service;
     unlock();
 
-    epd_service_ui_request(svc, 0);
-
     bool completed = false;
     for (unsigned step = 0; step < 15 && !cancelled(); ++step) {
+        epd_service_ui_request(svc, 0);
         rt_uint32_t recv = 0;
         if (rt_event_recv(&state->ui_op_done, 1, RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
                           rt_tick_from_millisecond(100), &recv) == RT_EOK) {
@@ -2025,7 +2029,7 @@ static bool ui_process(epd_service_t *service, bool stopping)
     if (!stopping) {
         epd_service_ui_watch(service, EPD_SERVICE_UI_DISPLAY | EPD_SERVICE_UI_SETTINGS);
         if (!state) return false;
-        ui_device_sync_on_ui_thread();
+        ui_device_sync_on_ui_thread(service);
         if (demo_ui_present()) { demo_ui_process(); return false; }
         if (rt_mutex_take(state->lock, 0) != RT_EOK) {
             epd_service_ui_request(service, 100); return false;

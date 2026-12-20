@@ -28,11 +28,11 @@ typedef struct {
     bool thumb_failed[GALLERY_ROWS];
     char path[STORAGE_PATH_MAX], anchor[STORAGE_PATH_MAX], albums_anchor[STORAGE_PATH_MAX];
     unsigned first, albums_first, count, total, directories, thumb_next, thumb_row;
-    uint32_t request, revision, catalog_revision, card_session, locale_revision, scale_revision;
+    uint32_t request, revision, catalog_revision, storage_revision, card_session, locale_revision, scale_revision;
     lv_area_t area;
     gallery_job_kind_t job;
     gallery_status_t status;
-    bool started, photos_mode, album_open, current, complete;
+    bool started, photos_mode, album_open, current, complete, keys_listening;
 } browser_t;
 
 typedef struct {
@@ -40,15 +40,16 @@ typedef struct {
     lv_obj_t *bar, *btn_back, *btn_wall, *btn_cover, *btn_rotate, *btn_refresh, *btn_del;
     char path[STORAGE_PATH_MAX], root[STORAGE_PATH_MAX];
     char previous_path[STORAGE_PATH_MAX], next_path[STORAGE_PATH_MAX];
-    uint32_t request, work_serial, card_session, locale_revision;
+    uint32_t request, work_serial, card_session, locale_revision, scale_revision;
     uint32_t catalog_revision, catalog_generation;
+    lv_area_t area;
     int direction;
     reader_view_touch_t touch;
     gallery_result_t *displayed;
     uint16_t rot_deg;
     lv_image_dsc_t rot_dsc;
     uint8_t *rot_pixels;
-    bool recursive, unavailable, locating, complete, bar_open, del_armed;
+    bool recursive, unavailable, locating, complete, bar_open, del_armed, keys_listening;
     gallery_status_t status_code;
 } viewer_t;
 
@@ -304,7 +305,22 @@ static void browser_gesture(lv_event_t *event)
 }
 static void browser_key(epd_app_key_t key, epd_app_key_event_t event, void *data)
 {
-    if (event == EPD_APP_KEY_CLICKED) browser_move(data, key == EPD_APP_KEY3);
+    browser_t *page = data;
+    if (!page || page != browser_active || event != EPD_APP_KEY_CLICKED) return;
+    browser_move(page, key == EPD_APP_KEY3);
+}
+
+static void browser_sync_keys(browser_t *page)
+{
+    if (!page || !page->screen) return;
+    bool want = page == browser_active && page->current && page->total > GALLERY_ROWS;
+    if (want == page->keys_listening) return;
+    if (want) {
+        if (!epd_app_input_listen(page->screen, browser_key, page)) return;
+    } else {
+        epd_app_input_unlisten(page->screen);
+    }
+    page->keys_listening = want;
 }
 
 static uint32_t browser_revision(const browser_t *page)
@@ -331,6 +347,7 @@ static void browser_show(browser_t *page)
     epd_app_text(page->counter, counter);
     browser_status(page, page->count ? GALLERY_STATUS_NONE :
                    page->complete ? GALLERY_STATUS_EMPTY : GALLERY_STATUS_LOADING);
+    browser_sync_keys(page);
 }
 static void browser_scan(browser_t *page)
 {
@@ -339,6 +356,7 @@ static void browser_scan(browser_t *page)
     page->current = false;
     page->complete = false;
     page->count = page->total = page->directories = page->thumb_next = 0;
+    browser_sync_keys(page);
     memset(page->thumb_failed, 0, sizeof(page->thumb_failed));
     for (unsigned i = 0; i < GALLERY_ROWS; ++i) {
         drop_image(page->images[i], &page->thumbs[i]);
@@ -350,6 +368,7 @@ static void browser_scan(browser_t *page)
     browser_text(page);
     page->revision = browser_revision(page);
     page->catalog_revision = gallery_catalog_revision();
+    page->storage_revision = gallery_storage_revision();
     page->card_session = storage_card_session();
     if (!page->started) { browser_status(page, GALLERY_STATUS_SERVICE); return; }
     if (!storage_path_available(page->path)) { browser_status(page, GALLERY_STATUS_STORAGE); return; }
@@ -427,10 +446,13 @@ static void browser_update(browser_t *page)
         browser_scan(page);
         return;
     }
-    if (page->path[0] && page->current && page->revision != browser_revision(page)) {
+    uint32_t storage_rev = gallery_storage_revision();
+    if (page->path[0] && page->current &&
+        (page->revision != browser_revision(page) || page->storage_revision != storage_rev)) {
         gallery_cancel_request(page->request);
         page->complete = false;
         page->revision = browser_revision(page);
+        page->storage_revision = storage_rev;
         page->job = !page->photos_mode && !page->album_open ? GALLERY_ALBUMS : GALLERY_SCAN;
         page->request = gallery_submit_page(page->job, page->path, page->first, page->photos_mode, page->anchor);
         return;
@@ -518,7 +540,6 @@ static void browser_message(gui_app_msg_type_t message, void *parameter)
         page->counter = epd_app_centered_label(page->screen, "", 0, 0, 1, epd_app_font());
         lv_obj_add_event_cb(page->screen, browser_gesture, LV_EVENT_GESTURE, page);
         lv_obj_remove_flag(page->screen, LV_OBJ_FLAG_GESTURE_BUBBLE);
-        epd_app_input_listen(page->screen, browser_key, page);
         page->scale_revision = ~epd_ui_scale_revision();
         browser_scale(page);
         page->started = gallery_start();
@@ -526,6 +547,7 @@ static void browser_message(gui_app_msg_type_t message, void *parameter)
     } else if (message == GUI_APP_MSG_ONRESUME) {
         epd_app_header_refresh(page->screen);
         browser_active = page;
+        browser_sync_keys(page);
         if (launch_error != RT_EOK) {
             epd_app_text(page->empty, app_content_error(launch_error));
             visible(page->empty, true);
@@ -547,14 +569,33 @@ static void browser_message(gui_app_msg_type_t message, void *parameter)
         browser_update(page);
     } else if (message == GUI_APP_MSG_ONPAUSE) {
         if (browser_active == page) browser_active = NULL;
+        browser_sync_keys(page);
         gallery_cancel_request(page->request);
         if (page->request && page->job == GALLERY_THUMB) page->thumb_next = page->thumb_row;
         page->request = 0;
     } else if (message == GUI_APP_MSG_ONSTOP) {
         if (browser_active == page) browser_active = NULL;
+        browser_sync_keys(page);
         gallery_stop();
         for (unsigned i = 0; i < GALLERY_ROWS; ++i) drop_image(page->images[i], &page->thumbs[i]);
     }
+}
+
+static void viewer_key(epd_app_key_t key, epd_app_key_event_t event, void *data);
+
+static void viewer_sync_keys(viewer_t *page)
+{
+    if (!page || !page->screen) return;
+    bool want = page == viewer_active &&
+                (page->bar_open || page->del_armed ||
+                 (!page->unavailable && (!page->complete || page->previous_path[0] || page->next_path[0])));
+    if (want == page->keys_listening) return;
+    if (want) {
+        if (!epd_app_input_listen(page->screen, viewer_key, page)) return;
+    } else {
+        epd_app_input_unlisten(page->screen);
+    }
+    page->keys_listening = want;
 }
 
 static void viewer_status(viewer_t *page, gallery_status_t status)
@@ -568,6 +609,7 @@ static void viewer_request(viewer_t *page)
     page->locating = false;
     page->complete = false;
     page->previous_path[0] = page->next_path[0] = 0;
+    viewer_sync_keys(page);
     page->request = gallery_submit(GALLERY_IMAGE, page->path, 0);
     page->work_serial = page->request;
     viewer_status(page, page->request ? (page->displayed ? GALLERY_STATUS_NONE : GALLERY_STATUS_LOADING) : GALLERY_STATUS_SERVICE);
@@ -626,6 +668,8 @@ static void viewer_bar_set(viewer_t *page, bool show)
     }
     if (page->bar) visible(page->bar, show);
     if (page->btn_back) visible(page->btn_back, show);
+    if (page->screen) epd_app_input_back(page->screen, show ? page->btn_back : NULL);
+    viewer_sync_keys(page);
 }
 
 static void viewer_back_cb(lv_event_t *event)
@@ -682,41 +726,48 @@ static void viewer_apply_rotation(viewer_t *page)
     uint32_t sw = src->header.w, sh = src->header.h, stride = src->header.stride;
     uint32_t dw = (page->rot_deg == 90 || page->rot_deg == 270) ? sh : sw;
     uint32_t dh = (page->rot_deg == 90 || page->rot_deg == 270) ? sw : sh;
-    uint8_t *dst = epd_app_alloc((size_t)dw * dh, EPD_APP_PSRAM);
-    if (!dst)
+    uint32_t dstride = RT_ALIGN(dw, 4);
+    size_t data_bytes = (size_t)dstride * dh;
+    size_t alloc_bytes = RT_ALIGN(data_bytes, 32) + 31;
+    uint8_t *raw = epd_app_alloc(alloc_bytes, EPD_APP_PSRAM);
+    if (!raw)
     {
         page->rot_deg = 0;
         lv_image_set_src(page->image, src);
         return;
     }
+    uint8_t *dst = (uint8_t *)RT_ALIGN((uintptr_t)raw, 32);
+    memset(dst, 0xff, data_bytes);
     const uint8_t *sp = src->data;
     if (page->rot_deg == 90)
     {
         for (uint32_t y = 0; y < sh; ++y)
             for (uint32_t x = 0; x < sw; ++x)
-                dst[x * dw + (sh - 1u - y)] = sp[y * stride + x];
+                dst[(size_t)x * dstride + (sh - 1u - y)] = sp[(size_t)y * stride + x];
     }
     else if (page->rot_deg == 180)
     {
         for (uint32_t y = 0; y < sh; ++y)
             for (uint32_t x = 0; x < sw; ++x)
-                dst[(sh - 1u - y) * dw + (sw - 1u - x)] = sp[y * stride + x];
+                dst[(size_t)(sh - 1u - y) * dstride + (sw - 1u - x)] = sp[(size_t)y * stride + x];
     }
     else
     {
         for (uint32_t y = 0; y < sh; ++y)
             for (uint32_t x = 0; x < sw; ++x)
-                dst[(sw - 1u - x) * dw + y] = sp[y * stride + x];
+                dst[(size_t)(sw - 1u - x) * dstride + y] = sp[(size_t)y * stride + x];
     }
-    page->rot_pixels = dst;
+    page->rot_pixels = raw;
     memset(&page->rot_dsc, 0, sizeof(page->rot_dsc));
     page->rot_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
     page->rot_dsc.header.cf = LV_COLOR_FORMAT_L8;
     page->rot_dsc.header.w = (uint32_t)dw;
     page->rot_dsc.header.h = (uint32_t)dh;
-    page->rot_dsc.header.stride = (uint32_t)dw;
-    page->rot_dsc.data_size = (uint32_t)(dw * dh);
+    page->rot_dsc.header.stride = dstride;
+    page->rot_dsc.data_size = (uint32_t)data_bytes;
     page->rot_dsc.data = dst;
+    lv_draw_buf_t clean_buf = {.data = dst, .data_size = (uint32_t)RT_ALIGN(data_bytes, 32)};
+    epd_app_clean_draw_buffer(&clean_buf);
     lv_image_set_src(page->image, &page->rot_dsc);
 }
 
@@ -742,6 +793,7 @@ static void viewer_del_cb(lv_event_t *event)
     if (!page || !page->path[0]) return;
     if (!page->del_armed) {
         page->del_armed = true;
+        viewer_sync_keys(page);
         lv_obj_set_style_bg_color(page->btn_del, lv_color_black(), 0);
         lv_obj_t *lbl = lv_obj_get_child(page->btn_del, 0);
         if (lbl) {
@@ -757,6 +809,7 @@ static void viewer_del_cb(lv_event_t *event)
     storage_unlock();
     viewer_bar_set(page, false);
     if (rc == 0) {
+        gallery_wake();
         epd_app_toast(viewer_en() ? "Image deleted" : "图片已删除", 1800);
         if (page->next_path[0]) viewer_move(page, true);
         else if (page->previous_path[0]) viewer_move(page, false);
@@ -797,15 +850,71 @@ static void viewer_touch(lv_event_t *event)
         viewer_bar_set(page, !page->bar_open);
     }
 }
+static void viewer_layout(viewer_t *page)
+{
+    if (!page || !page->screen) return;
+    lv_area_t area;
+    epd_ui_content_area(page->screen, &area);
+    if (page->scale_revision == epd_ui_scale_revision() &&
+        !memcmp(&page->area, &area, sizeof(area))) return;
+
+    int sw = lv_obj_get_width(page->screen);
+    int pad = epd_ui_px(14), bh = epd_ui_touch(64), gap = epd_ui_px(8);
+    int bar_w = sw - epd_ui_px(28), bar_h = bh + pad * 2;
+    int bar_y = area.y2 + 1 - bar_h - epd_ui_px(24);
+    if (bar_y < epd_ui_px(24)) bar_y = epd_ui_px(24);
+
+    if (page->btn_back) {
+        epd_app_back_button_layout(page->btn_back, epd_ui_px(24),
+            epd_ui_px(81) + epd_app_font_role(EPD_FONT_TITLE)->line_height / 2);
+        lv_obj_set_style_bg_color(page->btn_back, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(page->btn_back, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(page->btn_back, lv_color_black(), 0);
+        lv_obj_set_style_border_width(page->btn_back, 2, 0);
+        lv_obj_set_style_radius(page->btn_back, LV_RADIUS_CIRCLE, 0);
+    }
+    if (page->status) {
+        lv_obj_set_style_text_font(page->status, epd_app_font(), 0);
+        lv_obj_set_width(page->status, LV_MAX(1, sw - epd_ui_px(64)));
+        lv_obj_center(page->status);
+    }
+    if (page->bar) {
+        box(page->bar, epd_ui_px(14), bar_y, bar_w, bar_h);
+        lv_obj_set_style_radius(page->bar, epd_ui_px(28), 0);
+        int bw = (bar_w - pad * 2 - gap * 4) / 5;
+        lv_obj_t *btns[5] = {
+            page->btn_wall, page->btn_cover, page->btn_rotate,
+            page->btn_refresh, page->btn_del
+        };
+        for (int i = 0; i < 5; ++i) {
+            if (!btns[i]) continue;
+            box(btns[i], pad + (bw + gap) * i, pad, bw, bh);
+            lv_obj_set_style_radius(btns[i], epd_ui_px(16), 0);
+            lv_obj_t *lbl = lv_obj_get_child(btns[i], 0);
+            if (lbl) {
+                lv_obj_set_style_text_font(lbl, epd_app_font_role(EPD_FONT_CAPTION), 0);
+                lv_obj_set_width(lbl, LV_MAX(1, bw - epd_ui_px(8)));
+                lv_obj_center(lbl);
+            }
+        }
+    }
+    page->area = area;
+    page->scale_revision = epd_ui_scale_revision();
+}
+
 static void viewer_key(epd_app_key_t key, epd_app_key_event_t event, void *data)
 {
     viewer_t *page = data;
-    if (!page || event != EPD_APP_KEY_CLICKED) return;
-    if (page->bar_open || page->del_armed) viewer_bar_set(page, false);
+    if (!page || page != viewer_active || event != EPD_APP_KEY_CLICKED) return;
+    if (page->bar_open || page->del_armed) {
+        viewer_bar_set(page, false);
+        return;
+    }
     viewer_move(page, key == EPD_APP_KEY3);
 }
 static void viewer_update(viewer_t *page)
 {
+    viewer_layout(page);
     if (page->locale_revision != epd_locale_revision()) {
         page->locale_revision = epd_locale_revision();
         viewer_status(page, page->status_code);
@@ -824,6 +933,7 @@ static void viewer_update(viewer_t *page)
             page->rot_deg = 0;
             drop_image(page->image, &page->displayed);
             page->unavailable = true;
+            viewer_sync_keys(page);
             viewer_status(page, GALLERY_STATUS_UNAVAILABLE);
         }
         if (!available) return;
@@ -868,6 +978,7 @@ static void viewer_update(viewer_t *page)
             memcpy(page->previous_path, result->previous, sizeof(page->previous_path));
             memcpy(page->next_path, result->next, sizeof(page->next_path));
         }
+        viewer_sync_keys(page);
         if (result->error_code && !page->displayed) viewer_status(page, result->error_code);
         else if (!result->located && result->complete) {
             viewer_drop_rot(page);
@@ -936,46 +1047,39 @@ static void viewer_message(gui_app_msg_type_t message, void *parameter)
         page->status = epd_app_centered_label(page->screen, "", 0, 0, GALLERY_WIDTH - 64, epd_app_font());
         lv_obj_center(page->status);
         lv_obj_add_event_cb(page->screen, viewer_touch, LV_EVENT_ALL, page);
-        epd_app_input_listen(page->screen, viewer_key, page);
 
         /* Bloom Option A full-screen viewer overlay bar (toggled by tap) */
         page->btn_back = epd_app_back_button_cb(page->screen, viewer_back_cb, page);
-        lv_obj_set_style_bg_color(page->btn_back, lv_color_white(), 0);
-        lv_obj_set_style_bg_opa(page->btn_back, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(page->btn_back, lv_color_black(), 0);
-        lv_obj_set_style_border_width(page->btn_back, 2, 0);
-        lv_obj_set_style_radius(page->btn_back, LV_RADIUS_CIRCLE, 0);
-        visible(page->btn_back, false);
 
-        int sw = lv_obj_get_width(page->screen), sh = lv_obj_get_height(page->screen);
-        int pad = epd_ui_px(14), bh = epd_ui_touch(64), gap = epd_ui_px(8);
-        int bar_w = sw - epd_ui_px(28), bar_h = bh + pad * 2;
-        page->bar = epd_app_panel(page->screen, epd_ui_px(14), sh - bar_h - epd_ui_px(24), bar_w, bar_h);
+        page->bar = epd_app_panel(page->screen, 0, 0, 1, 1);
         lv_obj_set_style_bg_color(page->bar, lv_color_white(), 0);
         lv_obj_set_style_bg_opa(page->bar, LV_OPA_COVER, 0);
         lv_obj_set_style_border_color(page->bar, lv_color_black(), 0);
         lv_obj_set_style_border_width(page->bar, 2, 0);
-        lv_obj_set_style_radius(page->bar, epd_ui_px(28), 0);
-        int bw = (bar_w - pad * 2 - gap * 4) / 5;
         bool en = viewer_en();
-        page->btn_wall = viewer_bar_btn(page->bar, pad, pad, bw, bh, en ? "Wall" : "设壁纸", viewer_wall_cb, page, true);
-        page->btn_cover = viewer_bar_btn(page->bar, pad + bw + gap, pad, bw, bh, en ? "Cover" : "设封面", viewer_cover_cb, page, false);
-        page->btn_rotate = viewer_bar_btn(page->bar, pad + (bw + gap) * 2, pad, bw, bh, en ? "Rotate" : "旋转", viewer_rotate_cb, page, false);
-        page->btn_refresh = viewer_bar_btn(page->bar, pad + (bw + gap) * 3, pad, bw, bh, en ? "Clean" : "精刷", viewer_refresh_cb, page, false);
-        page->btn_del = viewer_bar_btn(page->bar, pad + (bw + gap) * 4, pad, bw, bh, en ? "Delete" : "删除", viewer_del_cb, page, false);
+        page->btn_wall = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Wall" : "设壁纸", viewer_wall_cb, page, true);
+        page->btn_cover = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Cover" : "设封面", viewer_cover_cb, page, false);
+        page->btn_rotate = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Rotate" : "旋转", viewer_rotate_cb, page, false);
+        page->btn_refresh = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Clean" : "精刷", viewer_refresh_cb, page, false);
+        page->btn_del = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Delete" : "删除", viewer_del_cb, page, false);
         page->locale_revision = epd_locale_revision();
-        visible(page->bar, false);
+        page->scale_revision = ~epd_ui_scale_revision();
+        viewer_layout(page);
+        viewer_bar_set(page, false);
     } else if (message == GUI_APP_MSG_ONRESUME) {
         viewer_active = page;
+        viewer_sync_keys(page);
         if (!page->displayed && !page->request) viewer_request(page);
         viewer_update(page);
     } else if (message == GUI_APP_MSG_ONPAUSE) {
         if (viewer_active == page) viewer_active = NULL;
+        viewer_sync_keys(page);
         reader_view_touch_reset(&page->touch);
         gallery_cancel_request(page->work_serial);
         page->request = 0;
     } else if (message == GUI_APP_MSG_ONSTOP) {
         if (viewer_active == page) viewer_active = NULL;
+        viewer_sync_keys(page);
         gallery_cancel_request(page->work_serial);
         viewer_drop_rot(page);
         drop_image(page->image, &page->displayed);

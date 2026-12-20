@@ -8,6 +8,7 @@
 #include "platform/epd_locale.h"
 #include "platform/epd_i18n.h"
 #include "epd_file_picker.h"
+#include "src/draw/lv_image_decoder_private.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -145,6 +146,7 @@ static void notebook_event(lv_event_t *event)
 {
     if (!page || page->retired) return;
     page->action = A_BOOK_SELECT; page->value = (uint32_t)(uintptr_t)lv_event_get_user_data(event);
+    ui_request(0);
 }
 static lv_obj_t *label(lv_obj_t *parent, const char *text, int x, int y, int width, bool small)
 {
@@ -187,9 +189,12 @@ static void keyboard_open(lv_obj_t *input)
     lv_obj_add_event_cb(page->keyboard, keyboard_event, LV_EVENT_READY, NULL);
     lv_obj_add_event_cb(page->keyboard, keyboard_event, LV_EVENT_CANCEL, NULL);
     epd_keyboard_refresh(page->keyboard);
+    epd_ui_content_area(page->screen, &page->area);
+    int bottom = page->area.y2 + 1;
     int h = epd_keyboard_preferred_height(page->keyboard);
-    lv_obj_set_pos(page->keyboard, 0, lv_obj_get_height(page->screen)-h);
-    lv_obj_set_size(page->keyboard, lv_obj_get_width(page->screen), h);
+    int kb_y = LV_MAX(epd_ui_px(174), bottom - h);
+    lv_obj_set_pos(page->keyboard, 0, kb_y);
+    lv_obj_set_size(page->keyboard, lv_obj_get_width(page->screen), bottom - kb_y);
     design_keyboard_layout();
     notes_sync_key_listener(page);
 }
@@ -321,11 +326,24 @@ static void menus_render(void)
     menu_button(page->note.deleted?tr("恢复笔记","Restore note"):tr("移到回收站","Move to trash"),page->note.deleted?A_RESTORE:A_DELETE,page->note.id,i++);
     if(page->note.deleted)menu_button(tr("永久删除","Delete permanently"),A_PURGE,page->note.id,i++);
 }
+static void image_release(void)
+{
+    if(!page)return;
+    if(!page->pixels&&!page->image.data)return;
+#ifndef NOTES_HOST
+    lv_draw_wait_for_finish();
+    lv_image_cache_drop(&page->image);
+    lv_image_header_cache_drop(&page->image);
+#endif
+    page->image.data=NULL;
+    note_free(page->pixels);
+    page->pixels=NULL;
+}
 static void image_render(void)
 {
     uint8_t *gray=NULL;unsigned width,height;
     if(notes_take_image(&gray,&width,&height)){
-        note_free(page->pixels);page->pixels=NULL;unsigned stride=(width+3u)&~3u;
+        image_release();unsigned stride=(width+3u)&~3u;
         page->pixels=note_alloc(stride*height+31);
         if(page->pixels){
             uint8_t *pixels=(uint8_t*)(((uintptr_t)page->pixels+31)&~(uintptr_t)31);
@@ -353,7 +371,8 @@ static void rebuild(void)
     page->rebuilding=true;keyboard_close();page->composer=NULL;page->input=page->meta_book=page->progress=page->toolbar=page->editor_host=NULL;
     page->audio_time=page->audio_fill=NULL;
     lv_obj_clean(page->body);page->binding_count=0;
-    page->width=lv_obj_get_width(page->screen);page->height=lv_obj_get_height(page->screen);
+    epd_ui_content_area(page->screen,&page->area);
+    page->width=lv_obj_get_width(page->screen);page->height=page->area.y2+1;
     lv_obj_set_pos(page->body,0,0);lv_obj_set_size(page->body,page->width,page->height);
     lv_obj_remove_flag(page->body,LV_OBJ_FLAG_SCROLLABLE);epd_app_text(page->title,tr("笔记","Notes"));lv_obj_add_flag(page->title,LV_OBJ_FLAG_HIDDEN);
     /* Reuse shared 7-tier MiSans role fonts instead of allocating private TinyTTF fonts */
@@ -380,8 +399,9 @@ static void rebuild(void)
     case EXPORT_MENU:design_note(false);design_export();break;
     default:{
         design_background(0xffffff);design_topbar(false);
-        lv_obj_t *outer=page->body;page->body=box(outer,epd_ui_px(32),epd_ui_px(174),page->width-epd_ui_px(64),page->height-epd_ui_px(222),0,0xffffff,0);
-        int ow=page->width,oh=page->height;page->width-=epd_ui_px(64);page->height-=epd_ui_px(222);
+        int inner_h=LV_MAX(100,page->height-epd_ui_px(190));
+        lv_obj_t *outer=page->body;page->body=box(outer,epd_ui_px(32),epd_ui_px(174),page->width-epd_ui_px(64),inner_h,0,0xffffff,0);
+        int ow=page->width,oh=page->height;page->width-=epd_ui_px(64);page->height=inner_h;
         switch(page->mode){
         case IMAGE:image_render();break;
         default:lv_obj_add_flag(page->body,LV_OBJ_FLAG_SCROLLABLE);lv_obj_set_scroll_dir(page->body,LV_DIR_VER);menus_render();break;
@@ -516,7 +536,8 @@ static void do_action(action_t action,uint32_t value)
     case A_RESTORE:command(N_RESTORE,value,0,NULL);page->mode=LIST;break;
     case A_IMPORT:case A_ATTACH:
         page->attach_mode=action==A_ATTACH;
-        if(!epd_file_picker_open(page->screen,page->attach_mode?".png;.jpg;.jpeg":".mp3;.wav;.md;.markdown;.txt",picked_file,page))message(tr("文件选择器暂时无法打开","Cannot open the file picker"));
+        if(!epd_file_picker_open(page->screen,page->attach_mode?".png;.jpg;.jpeg":".mp3;.wav;.md;.markdown;.txt;.zip",picked_file,page))message(tr("文件选择器暂时无法打开","Cannot open the file picker"));
+        else if(action==A_IMPORT&&page->mode==MENU){page->mode=page->return_mode;page->needs_rebuild=true;}
         return;
     case A_EXPORT:command(N_EXPORT,0,value,NULL);break;
     case A_RESCAN:command(N_SCAN,0,0,NULL);page->mode=LIST;break;
@@ -545,7 +566,7 @@ static void do_action(action_t action,uint32_t value)
     case A_ADOPT:if(command(N_ADOPT,0,0,NULL))page->adopt_pending=true;break;
     case A_REVERT:command(N_REVERT,page->note.id,0,NULL);page->mode=READ;break;
     case A_DISCARD_AI:if(command(N_DISCARD_AI,0,0,NULL))page->mode=READ;break;
-    case A_IMAGE:note_free(page->pixels);page->pixels=NULL;command(N_IMAGE,page->block,0,NULL);page->mode=IMAGE;break;
+    case A_IMAGE:image_release();command(N_IMAGE,page->block,0,NULL);page->mode=IMAGE;break;
     case A_SELECT:
         if(!value){page->selecting=!page->selecting;page->selected_count=0;page->mode=LIST;}
         else{size_t i;for(i=0;i<page->selected_count&&page->selected[i]!=value;++i){}if(i<page->selected_count)memmove(page->selected+i,page->selected+i+1,(--page->selected_count-i)*sizeof(uint32_t));else if(page->selected_count<64)page->selected[page->selected_count++]=value;}break;
@@ -659,7 +680,8 @@ void notes_ui_update(void)
         }
     }
     if(page->composer&&page->mode==EDIT&&(status.recording!=old_recording||status.paused!=old_paused||status.online!=old_online||status.playing!=old_playing)){notes_document(&page->note);page->needs_rebuild=true;}
-    if(page->scale!=epd_ui_scale_revision()||page->locale!=current_locale_revision())page->needs_rebuild=true;
+    lv_area_t area;epd_ui_content_area(page->screen,&area);
+    if(page->scale!=epd_ui_scale_revision()||page->locale!=current_locale_revision()||memcmp(&page->area,&area,sizeof(area))!=0)page->needs_rebuild=true;
     if(page->needs_rebuild)rebuild();update_notice();
     uint32_t now=lv_tick_get();
     int32_t search_remaining=(int32_t)(page->search_due-now);
@@ -698,7 +720,7 @@ bool notes_ui_present(void) { return page != NULL; }
 void notes_ui_retire(void)
 {
     if(!page)return;page->retired=true;epd_file_picker_cancel(page->screen);commit_editor();keyboard_close();notes_sync_key_listener(page);if(page->timer)lv_timer_delete(page->timer);page->timer=NULL;
-    lv_obj_clean(page->body);page->composer=NULL;page->input=page->meta_book=page->progress=NULL;page->pending=false;
+    lv_obj_clean(page->body);page->composer=NULL;page->input=page->meta_book=page->progress=NULL;page->pending=false;image_release();
     message(tr("笔记服务已停止，请返回后重新打开。","Notes stopped. Go back and reopen."));
 }
 static void page_message(gui_app_msg_type_t message_type,void *parameter)
@@ -723,7 +745,7 @@ static void page_message(gui_app_msg_type_t message_type,void *parameter)
     else if(message_type==GUI_APP_MSG_ONSTOP){
         page=*slot;epd_file_picker_cancel(page->screen);commit_editor();notes_save_now();page->retired=true;keyboard_close();notes_sync_key_listener(page);if(page->timer)lv_timer_delete(page->timer);
         if(page->clock_font)epd_app_font_destroy(page->clock_font);if(page->clock_fallback)epd_app_font_destroy(page->clock_fallback);
-        lv_obj_clean(page->body);page->composer=NULL;if(page->heading)epd_app_font_destroy(page->heading);if(page->heading_fallback)epd_app_font_destroy(page->heading_fallback);note_clear(&page->note);note_clear(&page->preview);note_clear(&page->original);note_free(page->pixels);note_free(page);page=NULL;*slot=NULL;
+        lv_obj_clean(page->body);page->composer=NULL;if(page->heading)epd_app_font_destroy(page->heading);if(page->heading_fallback)epd_app_font_destroy(page->heading_fallback);note_clear(&page->note);note_clear(&page->preview);note_clear(&page->original);image_release();note_free(page);page=NULL;*slot=NULL;
         notes_runtime_ui_closed();
     }
 }

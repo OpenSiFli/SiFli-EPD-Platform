@@ -447,6 +447,12 @@ static bool entry_worker_step(epd_service_t *service, bool reader_worked, bool p
     if (!ok) goto abort;
     if (!done) goto progressed;
     if (!job->writing && !entry_job_cancelled(job, service) && entry_job_source_valid(job)) {
+#ifdef BUILD_DLMODULE
+        if (job->pixels && job->header.bytes) {
+            lv_draw_buf_t clean_buf = {.data = job->pixels->data, .data_size = job->header.bytes};
+            epd_app_clean_draw_buffer(&clean_buf);
+        }
+#endif
         reader_entry_t *ready = entry_job_result(job);
         level = rt_hw_interrupt_disable();
         if (entry_read_current(job) && !entry_store.ready) { entry_store.ready = ready; ready = NULL; }

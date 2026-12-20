@@ -228,6 +228,12 @@ static bool page_input_move(const epd_input_event_t *events, unsigned count)
     return false;
 }
 
+static void request_pending_page(int target)
+{
+    pending_page = target;
+    if (books_service) epd_service_ui_request(books_service, 0);
+}
+
 static bool page_input_key(uint32_t key)
 {
     if (epd_reader_note_visible()) {
@@ -240,30 +246,30 @@ static bool page_input_key(uint32_t key)
     {
         if (current->reader_confirm_pending)
         {
-            if (key == LV_KEY_ESC || key == LV_KEY_ENTER) pending_page = NAV_BACK;
+            if (key == LV_KEY_ESC || key == LV_KEY_ENTER) request_pending_page(NAV_BACK);
             return true;
         }
         if (!current->reader_panel && !current->popup)
         {
             switch (key)
             {
-            case LV_KEY_ENTER: pending_page = READER_MENU; break;
-            case LV_KEY_ESC: pending_page = NAV_BACK; break;
+            case LV_KEY_ENTER: request_pending_page(READER_MENU); break;
+            case LV_KEY_ESC: request_pending_page(NAV_BACK); break;
             default: break;
             }
             return true;
         }
         if (current->reader_panel && key == LV_KEY_ESC)
         {
-            pending_page = BOOKS_MENU_BACK;
+            request_pending_page(BOOKS_MENU_BACK);
             return true;
         }
     }
     if (key == LV_KEY_ESC)
     {
-        if (current->popup) pending_page = POPUP_CLOSE;
-        else if (current->bookshelf_sheet) pending_page = BOOKSHELF_SHEET_CLOSE;
-        else pending_page = NAV_BACK;
+        if (current->popup) request_pending_page(POPUP_CLOSE);
+        else if (current->bookshelf_sheet) request_pending_page(BOOKSHELF_SHEET_CLOSE);
+        else request_pending_page(NAV_BACK);
         return true;
     }
     return false;
@@ -282,7 +288,7 @@ static void reader_key(epd_app_key_t key, epd_app_key_event_t event, void *data)
         if (page->bookshelf_sheet || pending_page != NAV_IDLE) return;
         bool swap = books_prefs_get()->key_swap != 0;
         bool prev = (key == EPD_APP_KEY2) != swap;
-        pending_page = prev ? BOOKSHELF_PREVIOUS : BOOKSHELF_NEXT;
+        request_pending_page(prev ? BOOKSHELF_PREVIOUS : BOOKSHELF_NEXT);
         return;
     }
     if (page->id != UI_PAGE_READER || page->reader_panel) return;

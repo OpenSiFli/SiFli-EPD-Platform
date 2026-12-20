@@ -501,9 +501,10 @@ typedef struct {
 } history_pending_t;
 static struct {
     history_pending_t pending[HISTORY_PENDING_MAX];
-    uint32_t generations[BOOKSHELF_MAX_ITEMS + 1], ticket;
+    uint32_t generations[BOOKSHELF_MAX_ITEMS + 1], ticket, reset_gen;
+    char active_path[BOOKSHELF_PATH_MAX];
     unsigned count;
-    bool active, stopping, flushing;
+    bool active, active_cancelled, stopping, flushing;
 } writer;
 
 static bool history_defer_for_audio(const char *path)
@@ -598,39 +599,62 @@ static bool history_write(epd_service_t *service, history_pending_t *selected)
     }
     history_pending_t copy = *pending;
     writer.active = true;
+    writer.active_cancelled = false;
+    memcpy(writer.active_path, copy.record.path, sizeof(writer.active_path));
     rt_hw_interrupt_enable(level);
     unsigned slot = copy.slot ^ 1u;
     copy.path[strlen(copy.path) - 1] = slot ? 'b' : 'a';
     storage_volume_t volume = !strcmp(storage_path_root(copy.path), STORAGE_SD_ROOT) ? STORAGE_SD : STORAGE_FLASH;
     bool available = storage_session_valid(volume, copy.session) && storage_app_available("books");
+    level = rt_hw_interrupt_disable();
+    bool skip = writer.active_cancelled;
+    rt_hw_interrupt_enable(level);
     errno = 0;
-    bool ok = available && storage_file_replace(copy.path, &copy.record, sizeof(copy.record));
+    bool ok = !skip && available && storage_file_replace(copy.path, &copy.record, sizeof(copy.record));
     int error = errno;
     level = rt_hw_interrupt_disable();
+    bool cancelled = writer.active_cancelled;
+    rt_hw_interrupt_enable(level);
+#ifdef BUILD_DLMODULE
+    if (cancelled && ok) {
+        storage_lock();
+        if (!storage_changing() && storage_app_available("books"))
+            (void)unlink(copy.path);
+        storage_unlock();
+    }
+#else
+    (void)cancelled;
+#endif
+    level = rt_hw_interrupt_disable();
+    cancelled = writer.active_cancelled;
     /* DFS also reports ENOMEM when its file descriptors are temporarily busy. */
-    bool retry = !ok && available && !selected && !writer.stopping && !copy.retried &&
+    bool retry = !cancelled && !ok && available && !selected && !writer.stopping && !copy.retried &&
         (error == -ENOMEM || error == ENOMEM || error == -EBUSY || error == EBUSY);
-    bool report = !ok && !retry && !pending->failed;
+    bool report = !cancelled && !ok && !retry && pending->used && !pending->failed;
     writer.active = false;
-    if (ok) {
-        pending->slot = slot;
-        if (pending->generation == writer.generations[pending->index])
-            saved_slots[pending->index] = slot;
-        if (pending->record.sequence == copy.record.sequence) {
-            memset(pending, 0, sizeof(*pending));
-            --writer.count;
+    writer.active_cancelled = false;
+    writer.active_path[0] = '\0';
+    if (!cancelled && pending->used && !strcmp(pending->record.path, copy.record.path)) {
+        if (ok) {
+            pending->slot = slot;
+            if (pending->generation == writer.generations[pending->index])
+                saved_slots[pending->index] = slot;
+            if (pending->record.sequence == copy.record.sequence) {
+                memset(pending, 0, sizeof(*pending));
+                --writer.count;
+            } else {
+                uint32_t done_at = (uint32_t)rt_tick_get();
+                pending->ticket = ++writer.ticket;
+                pending->deadline = done_at + rt_tick_from_millisecond(HISTORY_COALESCE_MS);
+                pending->max_deadline = done_at + rt_tick_from_millisecond(HISTORY_MAX_DEFER_MS);
+            }
+        } else if (retry) {
+            pending->retried = true;
+            pending->deadline = (uint32_t)rt_tick_get() + rt_tick_from_millisecond(100);
         } else {
-            uint32_t done_at = (uint32_t)rt_tick_get();
-            pending->ticket = ++writer.ticket;
-            pending->deadline = done_at + rt_tick_from_millisecond(HISTORY_COALESCE_MS);
-            pending->max_deadline = done_at + rt_tick_from_millisecond(HISTORY_MAX_DEFER_MS);
+            pending->failed = true;
+            pending->blocked = true;
         }
-    } else if (retry) {
-        pending->retried = true;
-        pending->deadline = (uint32_t)rt_tick_get() + rt_tick_from_millisecond(100);
-    } else {
-        pending->failed = true;
-        pending->blocked = true;
     }
     rt_hw_interrupt_enable(level);
     if (report) rt_kprintf("books: history save failed: %s available=%u errno=%d\n",
@@ -1292,6 +1316,16 @@ static bool process_scan(void)
         epd_app_set_recent_reading(recent->file.name, recent->position.progress);
         ui_bookshelf_publish_book(recent_idx);
     }
+    else
+    {
+        epd_app_set_recent_reading("", 0);
+#ifdef BUILD_DLMODULE
+        widget_publish_pending = false;
+        widget_published_cover_path[0] = '\0';
+        widget_published_cover_is_image = false;
+        (void)epd_widget_clear("books", "now_reading");
+#endif
+    }
     ++shelf_generation;
     return true;
 }
@@ -1669,6 +1703,108 @@ bool ui_bookshelf_publish_book(unsigned index)
     return true;
 }
 
+#ifdef BUILD_DLMODULE
+static bool delete_dir_tree(const char *root)
+{
+    if (!root || !root[0]) return false;
+    char *path = epd_app_alloc(STORAGE_PATH_MAX, EPD_APP_PSRAM);
+    if (!path) return false;
+    size_t root_len = strlen(root);
+    while (root_len > 1u && root[root_len - 1u] == '/') --root_len;
+    if (!root_len || root_len >= STORAGE_PATH_MAX) { epd_app_free(path); return false; }
+    memcpy(path, root, root_len);
+    path[root_len] = '\0';
+    bool ok = true;
+    for (;;)
+    {
+        storage_lock();
+        if (storage_changing() || !storage_path_available(root))
+        {
+            storage_unlock();
+            ok = false;
+            break;
+        }
+        struct stat st;
+        if (stat(path, &st) != 0)
+        {
+            storage_unlock();
+            if (strlen(path) == root_len) { ok = false; break; }
+            char *slash = strrchr(path, '/');
+            if (!slash) { ok = false; break; }
+            *slash = '\0';
+            continue;
+        }
+        bool descend = false;
+        if (S_ISDIR(st.st_mode))
+        {
+            DIR *dir = opendir(path);
+            if (!dir)
+            {
+                storage_unlock();
+                ok = false;
+                break;
+            }
+            struct dirent *entry;
+            while ((entry = readdir(dir)) != NULL)
+            {
+                if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+                size_t cur_len = strlen(path), name_len = strlen(entry->d_name);
+                if (cur_len + name_len + 2u > STORAGE_PATH_MAX) { ok = false; break; }
+                path[cur_len] = '/';
+                memcpy(path + cur_len + 1u, entry->d_name, name_len + 1u);
+                descend = true;
+                break;
+            }
+            if (closedir(dir) != 0) ok = false;
+            if (!ok || descend)
+            {
+                storage_unlock();
+                if (!ok) break;
+                continue;
+            }
+        }
+        int rc = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
+        storage_unlock();
+        if (rc != 0) { ok = false; break; }
+        if (strlen(path) == root_len) break;
+        char *slash = strrchr(path, '/');
+        if (!slash) { ok = false; break; }
+        *slash = '\0';
+    }
+    epd_app_free(path);
+    return ok;
+}
+#endif
+
+static void refresh_recent_widget(void)
+{
+    const ui_bookshelf_book_t *recent = NULL;
+    unsigned recent_idx = 0;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        if (has_reading_position(&books[i]) && (!recent || (int32_t)(books[i].order - recent->order) > 0))
+        {
+            recent = &books[i];
+            recent_idx = i;
+        }
+    }
+    if (recent)
+    {
+        epd_app_set_recent_reading(recent->file.name, recent->position.progress);
+        ui_bookshelf_publish_book(recent_idx);
+    }
+    else
+    {
+        epd_app_set_recent_reading("", 0);
+#ifdef BUILD_DLMODULE
+        widget_publish_pending = false;
+        widget_published_cover_path[0] = '\0';
+        widget_published_cover_is_image = false;
+        (void)epd_widget_clear("books", "now_reading");
+#endif
+    }
+}
+
 bool ui_bookshelf_reset_progress(unsigned index)
 {
     ui_bookshelf_book_t *book = index < count ? &books[index] : NULL;
@@ -1677,8 +1813,12 @@ bool ui_bookshelf_reset_progress(unsigned index)
     cache_path(book, pa, sizeof(pa), "a");
     cache_path(book, pb, sizeof(pb), "b");
     rt_base_t level = rt_hw_interrupt_disable();
+    ++writer.reset_gen;
+    if (index <= BOOKSHELF_MAX_ITEMS) ++writer.generations[index];
     history_pending_t *p = history_find(book->file.path);
     if (p) { memset(p, 0, sizeof(*p)); if (writer.count) --writer.count; }
+    if (writer.active && !strcmp(writer.active_path, book->file.path))
+        writer.active_cancelled = true;
     rt_hw_interrupt_enable(level);
     storage_lock();
     if (!storage_changing() && storage_app_available("books"))
@@ -1687,11 +1827,13 @@ bool ui_bookshelf_reset_progress(unsigned index)
         if (pb[0]) unlink(pb);
     }
     storage_unlock();
+    if (index <= BOOKSHELF_MAX_ITEMS) saved_slots[index] = 0;
     memset(&book->position, 0, sizeof(book->position));
     book->order = 0;
     book->last_read_kind = BOOK_LAST_READ_NONE;
     book->last_read[0] = '\0';
     ui_bookshelf_sort_rebuild(active_sort_mode);
+    refresh_recent_widget();
     return true;
 }
 
@@ -1699,12 +1841,35 @@ bool ui_bookshelf_delete_book(unsigned index)
 {
     ui_bookshelf_book_t *book = index < count ? &books[index] : NULL;
     if (!book || !book->file.path[0]) return false;
-    ui_bookshelf_reset_progress(index);
+    bool is_split_dir = book->file.format == DOCUMENT_SPLIT_EPUB;
     char target[BOOKSHELF_PATH_MAX];
     snprintf(target, sizeof(target), "%s", book->file.path);
-    storage_lock();
-    bool ok = !storage_changing() && storage_path_available(target) && unlink(target) == 0;
-    storage_unlock();
+    ui_bookshelf_metadata_cancel();
+    ui_bookshelf_reset_progress(index);
+    bool ok = false;
+#ifdef BUILD_DLMODULE
+    bool is_dir = is_split_dir;
+    if (!is_dir)
+    {
+        struct stat st;
+        storage_lock();
+        is_dir = !storage_changing() && storage_path_available(target) &&
+                 stat(target, &st) == 0 && S_ISDIR(st.st_mode);
+        storage_unlock();
+    }
+    if (is_dir)
+    {
+        ok = delete_dir_tree(target);
+    }
+    else
+#else
+    (void)is_split_dir;
+#endif
+    {
+        storage_lock();
+        ok = !storage_changing() && storage_path_available(target) && unlink(target) == 0;
+        storage_unlock();
+    }
     if (ok) ui_bookshelf_refresh();
     return ok;
 }

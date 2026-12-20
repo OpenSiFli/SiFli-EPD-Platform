@@ -570,10 +570,15 @@ static void bookshelf_sheet_open(unsigned book_index)
     lv_group_t *sheet_group = epd_app_input_group(mask);
     if (sheet_group) epd_input_set_ops(sheet_group, &sheet_ops);
 
+    lv_area_t area;
+    epd_ui_content_area(current->screen, &area);
+    int content_bottom = (int)(area.y2 + 1);
     int sw = WIDTH - epd_ui_px(48);
     int pad = epd_ui_px(24), row_h = epd_ui_touch(66), gap = epd_ui_px(10);
     int sh = epd_ui_px(110) + 3 * row_h + 2 * gap + pad;
-    lv_obj_t *sheet = panel_create(mask, (WIDTH - sw) / 2, HEIGHT - sh - epd_ui_px(36), sw, sh);
+    int sy = content_bottom - sh - epd_ui_px(20);
+    if (sy < (int)area.y1) sy = (int)area.y1;
+    lv_obj_t *sheet = panel_create(mask, (WIDTH - sw) / 2, sy, sw, sh);
     lv_obj_set_style_bg_color(sheet, lv_color_white(), 0);
     lv_obj_set_style_bg_opa(sheet, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(sheet, 2, 0);
@@ -970,8 +975,18 @@ static void bookshelf_card_long_cb(lv_event_t *event)
 {
     if (!current || !current->foreground || current->id != UI_PAGE_BOOKSHELF ||
         current->popup || current->bookshelf_sheet || pending_page != NAV_IDLE) return;
-    unsigned slot = (unsigned)(uintptr_t)lv_event_get_user_data(event);
     lv_indev_t *indev = lv_event_get_indev(event);
+    if (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER && current->shelf_touch_tracking)
+    {
+        lv_point_t pt = {0};
+        lv_indev_get_point(indev, &pt);
+        int32_t dx = pt.x - current->shelf_touch_x;
+        int32_t dy = pt.y - current->shelf_touch_y;
+        int32_t slop = epd_ui_px(24);
+        if (dx < -slop || dx > slop || dy < -slop || dy > slop) return;
+    }
+    current->shelf_touch_tracking = false;
+    unsigned slot = (unsigned)(uintptr_t)lv_event_get_user_data(event);
     if (indev) lv_indev_wait_release(indev);
     pending_page = BOOK_MENU_BASE - (int)slot;
     if (books_service) epd_service_ui_request(books_service, 0);
@@ -979,9 +994,14 @@ static void bookshelf_card_long_cb(lv_event_t *event)
 
 static void bookshelf_swipe_cb(lv_event_t *event)
 {
+    lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_PRESS_LOST)
+    {
+        if (current) current->shelf_touch_tracking = false;
+        return;
+    }
     if (!current || !current->foreground || current->id != UI_PAGE_BOOKSHELF ||
         current->popup || current->bookshelf_sheet || pending_page != NAV_IDLE) return;
-    lv_event_code_t code = lv_event_get_code(event);
     lv_indev_t *indev = lv_event_get_indev(event);
     if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) return;
     lv_point_t pt = {0};
@@ -1178,6 +1198,7 @@ static void bookshelf_create(lv_obj_t *screen)
     lv_obj_add_flag(screen, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(screen, bookshelf_swipe_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(screen, bookshelf_swipe_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(screen, bookshelf_swipe_cb, LV_EVENT_PRESS_LOST, NULL);
 
     current->bookshelf_title = page_title_create(screen, epd_get_str(books_title), ui_font_title());
     lv_obj_set_style_text_color(current->bookshelf_title, lv_color_black(), 0);
@@ -1212,7 +1233,7 @@ static void bookshelf_create(lv_obj_t *screen)
     {
         lv_obj_t *card = button_create(screen, MARGIN, 178, 190, 260, NULL, BOOK_OPEN_BASE + (int)slot);
         current->books[slot].card = card;
-        lv_obj_add_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_add_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_EVENT_BUBBLE);
         lv_obj_add_event_cb(card, bookshelf_card_long_cb, LV_EVENT_LONG_PRESSED, (void *)(uintptr_t)slot);
         lv_obj_set_style_border_width(card, 1, 0);
         lv_obj_set_style_border_color(card, lv_color_hex(0x555555), 0);
@@ -1747,6 +1768,13 @@ void books_scale_refresh(void)
         bookshelf_layout();
         epd_app_back_button_layout(current->back, epd_ui_px(24),
             epd_ui_px(PAGE_TITLE_Y) + ui_font_title()->line_height / 2);
+        if (current->bookshelf_sheet)
+        {
+            unsigned menu_book = current->bookshelf_menu_book;
+            bool delete_armed = current->bookshelf_delete_armed;
+            bookshelf_sheet_open(menu_book);
+            current->bookshelf_delete_armed = delete_armed;
+        }
     }
     else
     {
