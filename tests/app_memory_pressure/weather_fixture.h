@@ -6,6 +6,7 @@ typedef uint32_t rt_tick_t;
 typedef struct {
     weather_job_t job;
     uint32_t ticket;
+    rt_tick_t enqueued_tick;
     char city_id[WEATHER_CITY_ID_MAX];
 } weather_request_t;
 static epd_service_t *service;
