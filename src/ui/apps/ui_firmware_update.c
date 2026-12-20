@@ -135,28 +135,64 @@ static void fw_layout(fw_update_view_t *v)
 
     const lv_font_t *title_f = epd_app_font_role(EPD_FONT_TITLE);
     const lv_font_t *sub_f   = epd_app_font_role(EPD_FONT_SUBTITLE);
+    const lv_font_t *body_f  = epd_app_font_role(EPD_FONT_BODY);
     const lv_font_t *small_f = epd_app_font_role(EPD_FONT_SMALL);
 
     /* Hero Card */
-    int32_t hero_h = epd_ui_px(250);
-    lv_obj_set_pos(v->hero_card, margin, top);
-    lv_obj_set_size(v->hero_card, card_w, hero_h);
     int32_t pad = epd_ui_px(24);
     int32_t iw = LV_MAX(1, card_w - 2 * pad);
-    lv_obj_set_style_text_font(v->hero_status, title_f, 0);
+    lv_obj_set_pos(v->hero_card, margin, top);
+    lv_obj_set_width(v->hero_card, card_w);
+    lv_point_t sz = {0};
+    const char *st_txt = lv_label_get_text(v->hero_status);
+    const lv_font_t *st_f = title_f;
+    if (st_txt && st_txt[0])
+    {
+        lv_text_get_size(&sz, st_txt, title_f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (sz.x > iw) st_f = sub_f;
+    }
+    lv_obj_set_style_text_font(v->hero_status, st_f, 0);
     lv_obj_set_pos(v->hero_status, pad, pad);
-    lv_obj_set_size(v->hero_status, iw, title_f->line_height + epd_ui_px(6));
+    lv_obj_set_size(v->hero_status, iw, st_f->line_height + epd_ui_px(6));
 
-    lv_obj_set_style_text_font(v->hero_version, sub_f, 0);
-    lv_obj_set_pos(v->hero_version, pad, pad + title_f->line_height + epd_ui_px(14));
-    lv_obj_set_size(v->hero_version, iw, sub_f->line_height + epd_ui_px(4));
+    const char *ver_txt = lv_label_get_text(v->hero_version);
+    const lv_font_t *ver_f = sub_f;
+    if (ver_txt && ver_txt[0])
+    {
+        const lv_font_t *cands[3] = {sub_f, body_f, small_f};
+        ver_f = small_f;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            lv_text_get_size(&sz, ver_txt, cands[i], 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            if (sz.x <= iw) { ver_f = cands[i]; break; }
+        }
+    }
+    int32_t ver_y = pad + st_f->line_height + epd_ui_px(12);
+    lv_obj_set_style_text_font(v->hero_version, ver_f, 0);
+    lv_obj_set_pos(v->hero_version, pad, ver_y);
+    lv_obj_set_width(v->hero_version, iw);
+    lv_obj_set_height(v->hero_version, LV_SIZE_CONTENT);
+    lv_obj_update_layout(v->hero_version);
+    int32_t ver_h = LV_MAX(ver_f->line_height, lv_obj_get_height(v->hero_version));
 
+    int32_t det_y = ver_y + ver_h + epd_ui_px(10);
     lv_obj_set_style_text_font(v->hero_detail, small_f, 0);
-    lv_obj_set_pos(v->hero_detail, pad, pad + title_f->line_height + sub_f->line_height + epd_ui_px(28));
-    lv_obj_set_size(v->hero_detail, iw, small_f->line_height * 2 + epd_ui_px(8));
+    lv_obj_set_pos(v->hero_detail, pad, det_y);
+    lv_obj_set_width(v->hero_detail, iw);
+    lv_obj_set_height(v->hero_detail, LV_SIZE_CONTENT);
+    lv_obj_update_layout(v->hero_detail);
+    const char *det_txt = lv_label_get_text(v->hero_detail);
+    int32_t det_h = (det_txt && det_txt[0]) ? LV_MAX(small_f->line_height, lv_obj_get_height(v->hero_detail)) : 0;
 
-    lv_obj_set_pos(v->progress_bar, pad, hero_h - epd_ui_px(36));
-    lv_obj_set_size(v->progress_bar, iw, epd_ui_px(16));
+    bool bar_vis = !lv_obj_has_flag(v->progress_bar, LV_OBJ_FLAG_HIDDEN);
+    int32_t bar_h = epd_ui_px(16);
+    int32_t need_hero = det_y + det_h + (bar_vis ? epd_ui_px(16) + bar_h + pad : pad);
+    int32_t hero_h = LV_MAX(epd_ui_px(250), need_hero);
+    lv_obj_set_pos(v->hero_card, margin, top);
+    lv_obj_set_size(v->hero_card, card_w, hero_h);
+
+    lv_obj_set_pos(v->progress_bar, pad, hero_h - pad - bar_h);
+    lv_obj_set_size(v->progress_bar, iw, bar_h);
 
     /* Low-contrast Footer Links at bottom */
     int32_t link_h = epd_ui_touch(48);
@@ -218,6 +254,25 @@ static void fw_layout(fw_update_view_t *v)
     lv_obj_set_style_text_font(v->notes_body, small_f, 0);
     lv_obj_set_pos(v->notes_body, pad, epd_ui_px(24) + sub_f->line_height + epd_ui_px(8));
     lv_obj_set_width(v->notes_body, iw);
+    lv_obj_set_height(v->notes_body, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_bottom(v->notes_card, epd_ui_px(18), 0);
+}
+
+static const char *ota_error_headline(epd_ota_error_t err)
+{
+    switch (err)
+    {
+    case EPD_OTA_ERR_OFFLINE:
+    case EPD_OTA_ERR_NETWORK:      return epd_get_str(ota_status_offline);
+    case EPD_OTA_ERR_UNCONFIGURED:
+    case EPD_OTA_ERR_UNOFFICIAL:   return epd_get_str(ota_status_unavailable);
+    case EPD_OTA_ERR_NO_SDCARD:
+    case EPD_OTA_ERR_NO_SPACE:     return epd_get_str(platform_storage_unavailable);
+    case EPD_OTA_ERR_LOW_BATTERY:  return epd_get_str(ota_status_cannot_install);
+    case EPD_OTA_ERR_SHA256:
+    case EPD_OTA_ERR_SIGNATURE:    return epd_get_str(ota_status_verify_failed);
+    default:                       return epd_get_str(ota_status_error);
+    }
 }
 
 static const char *ota_error_text(epd_ota_error_t err)
@@ -325,10 +380,15 @@ static void fw_render(fw_update_view_t *v)
             pri_txt = epd_get_str(ota_status_rebooting);
             break;
         case EPD_OTA_ERROR:
-            status_txt = epd_get_str(ota_status_offline);
-            snprintf(detail_txt, sizeof(detail_txt), "%s", ota_error_text(snap.error));
-            pri_txt = epd_get_str(ota_btn_retry);
+        {
+            status_txt = ota_error_headline(snap.error);
+            const char *err_txt = ota_error_text(snap.error);
+            if (strcmp(err_txt, status_txt) != 0)
+                snprintf(detail_txt, sizeof(detail_txt), "%s", err_txt);
+            pri_txt = (snap.error == EPD_OTA_ERR_UNOFFICIAL || snap.error == EPD_OTA_ERR_UNCONFIGURED)
+                      ? epd_get_str(ota_btn_check) : epd_get_str(ota_btn_retry);
             break;
+        }
         case EPD_OTA_IDLE:
         case EPD_OTA_UP_TO_DATE:
         default:
@@ -416,8 +476,11 @@ void ui_firmware_update_create(lv_obj_t *screen)
     v->hero_version = label_create(v->hero_card, "", 0, 0, 1, epd_app_font_role(EPD_FONT_SUBTITLE));
     v->hero_detail  = label_create(v->hero_card, "", 0, 0, 1, epd_app_font_role(EPD_FONT_SMALL));
     lv_obj_set_style_text_color(v->hero_version, BLOOM_COLOR_INK_SUB, 0);
+    lv_label_set_long_mode(v->hero_version, LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(v->hero_version, LV_SIZE_CONTENT);
     lv_obj_set_style_text_color(v->hero_detail, BLOOM_COLOR_INK_MUTED, 0);
     lv_label_set_long_mode(v->hero_detail, LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(v->hero_detail, LV_SIZE_CONTENT);
 
     v->progress_bar = lv_bar_create(v->hero_card);
     lv_bar_set_range(v->progress_bar, 0, 100);
@@ -438,6 +501,7 @@ void ui_firmware_update_create(lv_obj_t *screen)
     v->notes_body  = label_create(v->notes_card, "", 0, 0, 1, epd_app_font_role(EPD_FONT_SMALL));
     lv_obj_set_style_text_color(v->notes_body, BLOOM_COLOR_INK_SUB, 0);
     lv_label_set_long_mode(v->notes_body, LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(v->notes_body, LV_SIZE_CONTENT);
 
     v->btn_primary     = fw_make_btn(screen, OTA_ACT_PRIMARY, true);
     v->btn_secondary   = fw_make_btn(screen, OTA_ACT_SECONDARY, false);

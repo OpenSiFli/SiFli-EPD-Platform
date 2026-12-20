@@ -40,6 +40,8 @@
 #define HOME_DOCK_VERSION 1u
 
 #define HOME_MAX_TRACKED_CANVAS 6u
+#define HOME_MAX_CLOCK_WIDGETS 8u
+#define HOME_MAX_MEDIA_WIDGETS 8u
 
 /* Action codes dispatched via pending_page */
 #define HOME_ACT_PREV_PAGE      (-410)
@@ -93,6 +95,31 @@ typedef struct
 
 typedef struct
 {
+    lv_obj_t *card;
+    lv_obj_t *time_lbl;
+    lv_obj_t *date_lbl;
+    int32_t card_h;
+    int32_t lbl_w;
+} home_clock_slot_t;
+
+typedef struct
+{
+    lv_obj_t *play_icon;
+    lv_obj_t *title_lbl;
+    lv_obj_t *artist_lbl;
+} home_media_slot_t;
+
+typedef struct
+{
+    int width, bottom, margin;
+    int top_y, grid_w, grid_h;
+    int cell_w, cell_h, gap_x, gap_y, x0, rows;
+    int pager_y, pager_h;
+    int dock_y, dock_h;
+} home_metrics_t;
+
+typedef struct
+{
     ui_home_layout_t layout;
     bool layout_loaded;
 
@@ -102,11 +129,10 @@ typedef struct
     lv_obj_t *dock_bar;
     lv_obj_t *edit_bar;
     lv_obj_t *move_banner;
-    lv_obj_t *clock_time_lbl;
-    lv_obj_t *clock_date_lbl;
-    lv_obj_t *media_play_icon;
-    lv_obj_t *media_title_lbl;
-    lv_obj_t *media_artist_lbl;
+    home_clock_slot_t clock_widgets[HOME_MAX_CLOCK_WIDGETS];
+    unsigned clock_widget_count;
+    home_media_slot_t media_widgets[HOME_MAX_MEDIA_WIDGETS];
+    unsigned media_widget_count;
 
     home_canvas_slot_t tracked_canvases[HOME_MAX_TRACKED_CANVAS];
     unsigned tracked_canvas_count;
@@ -148,7 +174,7 @@ typedef struct
     int32_t touch_start_x, touch_start_y;
 
     /* Grid geometry & 42 Hz edit-mode direct drag + 350ms hover-to-merge + edge auto-flip */
-    int grid_x0, grid_top_y, grid_h, grid_cell_w, grid_cell_h, grid_gap, grid_rows;
+    int grid_x0, grid_top_y, grid_h, grid_cell_w, grid_cell_h, grid_gap_x, grid_gap_y, grid_rows;
     int drag_idx, drag_hover_idx, drag_target_col, drag_target_row, drag_edge_dir;
     int32_t drag_start_x, drag_start_y;
     uint32_t drag_hover_since, drag_suppress_tick, drag_edge_since, drag_edge_wait_ms;
@@ -266,6 +292,33 @@ static void home_release_canvases(home_state_t *home)
     home->tracked_canvas_count = 0;
 }
 
+static void home_free_str_on_delete(lv_event_t *event)
+{
+    lv_free(lv_event_get_user_data(event));
+}
+
+static char *home_bind_owned_id(lv_obj_t *obj, const char *id)
+{
+    if (!obj || !id || !id[0]) return NULL;
+    char *copy = lv_strdup(id);
+    if (!copy) return NULL;
+    if (!lv_obj_add_event_cb(obj, home_free_str_on_delete, LV_EVENT_DELETE, copy))
+    {
+        lv_free(copy);
+        return NULL;
+    }
+    return copy;
+}
+
+static void home_clear_widget_refs(home_state_t *home)
+{
+    if (!home) return;
+    memset(home->clock_widgets, 0, sizeof(home->clock_widgets));
+    home->clock_widget_count = 0;
+    memset(home->media_widgets, 0, sizeof(home->media_widgets));
+    home->media_widget_count = 0;
+}
+
 /* Detach any cached widget child pointers (clock labels, book cover canvases,
  * press target) before lv_obj_clean() destroys a dragged widget's children. */
 static void home_detach_subtree_refs(home_state_t *home, lv_obj_t *root)
@@ -273,16 +326,33 @@ static void home_detach_subtree_refs(home_state_t *home, lv_obj_t *root)
     if (!home || !root) return;
     if (home->press_target && home_obj_in_subtree(home->press_target, root))
         home_press_clear(home, false);
-    if (home_obj_in_subtree(home->clock_time_lbl, root) ||
-        home_obj_in_subtree(home->clock_date_lbl, root))
+    for (unsigned i = 0; i < home->clock_widget_count; )
     {
-        home->clock_time_lbl = home->clock_date_lbl = NULL;
+        home_clock_slot_t *cs = &home->clock_widgets[i];
+        if (home_obj_in_subtree(cs->card, root) ||
+            home_obj_in_subtree(cs->time_lbl, root) ||
+            home_obj_in_subtree(cs->date_lbl, root))
+        {
+            --home->clock_widget_count;
+            if (i < home->clock_widget_count)
+                memmove(cs, cs + 1, (home->clock_widget_count - i) * sizeof(*cs));
+            memset(&home->clock_widgets[home->clock_widget_count], 0, sizeof(*cs));
+        }
+        else ++i;
     }
-    if (home_obj_in_subtree(home->media_play_icon, root) ||
-        home_obj_in_subtree(home->media_title_lbl, root) ||
-        home_obj_in_subtree(home->media_artist_lbl, root))
+    for (unsigned i = 0; i < home->media_widget_count; )
     {
-        home->media_play_icon = home->media_title_lbl = home->media_artist_lbl = NULL;
+        home_media_slot_t *ms = &home->media_widgets[i];
+        if (home_obj_in_subtree(ms->play_icon, root) ||
+            home_obj_in_subtree(ms->title_lbl, root) ||
+            home_obj_in_subtree(ms->artist_lbl, root))
+        {
+            --home->media_widget_count;
+            if (i < home->media_widget_count)
+                memmove(ms, ms + 1, (home->media_widget_count - i) * sizeof(*ms));
+            memset(&home->media_widgets[home->media_widget_count], 0, sizeof(*ms));
+        }
+        else ++i;
     }
     bool has_canvas = false;
     for (unsigned i = 0; i < home->tracked_canvas_count; ++i)
@@ -439,8 +509,7 @@ static void home_clear_layers(home_state_t *home)
     home_drag_cancel_ex(home, false);
     home_release_canvases(home);
     home_invalidate_page_cache(home);
-    home->clock_time_lbl = home->clock_date_lbl = NULL;
-    home->media_play_icon = home->media_title_lbl = home->media_artist_lbl = NULL;
+    home_clear_widget_refs(home);
     if (current) current->popup_previous_focus = NULL;
     if (home->grid_layer) lv_obj_clean(home->grid_layer);
     if (home->dock_bar) lv_obj_clean(home->dock_bar);
@@ -724,7 +793,10 @@ static void home_launch_app(const char *app_id)
 {
     if (!app_id || !app_id[0]) return;
     if (!ui_navigation_run(app_id) && current && current->foreground)
+    {
+        home_press_clear(home_state(), true);
         popup_open_i18n(LV_EXT_STR_ID(platform_app_open_failed), NULL);
+    }
 }
 
 static void home_launch_widget(const ui_home_item_t *it)
@@ -737,6 +809,7 @@ static void home_launch_widget(const ui_home_item_t *it)
     }
     if (!home_find(it->app_id))
     {
+        home_press_clear(home_state(), true);
         epd_app_toast(epd_get_str(home_widget_card_unmounted), 1800);
         return;
     }
@@ -779,20 +852,13 @@ static const lv_font_t *home_fit_font(const char *text, int32_t max_w, int32_t m
     return chosen;
 }
 
-static void home_update_clock_widget(home_state_t *home)
+static const char *home_format_clock_text(char *tbuf, size_t tcap, char *dbuf, size_t dcap)
 {
-    if (!home || !home->clock_time_lbl) return;
-    if (!lv_obj_is_valid(home->clock_time_lbl))
-    {
-        home->clock_time_lbl = home->clock_date_lbl = NULL;
-        return;
-    }
-    char tbuf[32], dbuf[64];
     const char *clock_str = status.clock_text[0] ? status.clock_text : NULL;
     if (!clock_str)
     {
         const char *locale = epd_locale_get();
-        system_time_format(system_time_get_utc(), locale, false, tbuf, sizeof(tbuf));
+        system_time_format(system_time_get_utc(), locale, false, tbuf, tcap);
         clock_str = tbuf;
     }
 
@@ -805,38 +871,48 @@ static void home_update_clock_widget(home_state_t *home)
             LV_EXT_STR_ID(platform_weekday_thu), LV_EXT_STR_ID(platform_weekday_fri),
             LV_EXT_STR_ID(platform_weekday_sat)
         };
-        EPD_FMT_platform_lock_date(dbuf, sizeof(dbuf), (unsigned)cal.tm_mon + 1,
+        EPD_FMT_platform_lock_date(dbuf, dcap, (unsigned)cal.tm_mon + 1,
                                    (unsigned)cal.tm_mday, LV_EXT_STR_GET(wds[cal.tm_wday]));
     }
-    else snprintf(dbuf, sizeof(dbuf), "----");
+    else snprintf(dbuf, dcap, "----");
+    return clock_str;
+}
 
-    lv_obj_t *card = lv_obj_get_parent(home->clock_time_lbl);
+static bool home_update_clock_slot(home_clock_slot_t *slot, const char *clock_str, const char *dbuf)
+{
+    if (!slot || !slot->time_lbl || !lv_obj_is_valid(slot->time_lbl)) return false;
+
+    lv_obj_t *card = (slot->card && lv_obj_is_valid(slot->card)) ? slot->card : lv_obj_get_parent(slot->time_lbl);
+    if (card) lv_obj_update_layout(card);
+
     int32_t card_h = card ? lv_obj_get_height(card) : 0;
+    if (card_h <= 0) card_h = slot->card_h;
     int32_t date_y = card_h;
 
-    if (home->clock_date_lbl && lv_obj_is_valid(home->clock_date_lbl))
+    if (slot->date_lbl && lv_obj_is_valid(slot->date_lbl))
     {
         static const epd_font_role_t date_roles[] = {
             EPD_FONT_SUBTITLE, EPD_FONT_BODY, EPD_FONT_SMALL
         };
-        int32_t dw = lv_obj_get_width(home->clock_date_lbl);
+        int32_t dw = lv_obj_get_width(slot->date_lbl);
+        if (dw <= 0) dw = slot->lbl_w;
         const lv_font_t *df = home_fit_font(dbuf, dw, 0, date_roles,
                                             (unsigned)(sizeof(date_roles) / sizeof(date_roles[0])));
-        if (lv_obj_get_style_text_font(home->clock_date_lbl, 0) != df)
+        if (lv_obj_get_style_text_font(slot->date_lbl, 0) != df)
         {
-            lv_obj_set_style_text_font(home->clock_date_lbl, df, 0);
-            lv_obj_set_height(home->clock_date_lbl, df->line_height);
+            lv_obj_set_style_text_font(slot->date_lbl, df, 0);
+            lv_obj_set_height(slot->date_lbl, df->line_height);
         }
         if (card_h > 0)
         {
             date_y = card_h - epd_ui_px(18) - df->line_height;
-            lv_obj_set_y(home->clock_date_lbl, date_y);
+            lv_obj_set_y(slot->date_lbl, date_y);
         }
-        text_update(home->clock_date_lbl, dbuf);
+        text_update(slot->date_lbl, dbuf);
     }
     else
     {
-        home->clock_date_lbl = NULL;
+        slot->date_lbl = NULL;
     }
 
     if (card)
@@ -845,33 +921,66 @@ static void home_update_clock_widget(home_state_t *home)
             EPD_FONT_TEMPERATURE, EPD_FONT_HEADLINE, EPD_FONT_TITLE,
             EPD_FONT_SUBTITLE, EPD_FONT_BODY
         };
-        int32_t lbl_w = lv_obj_get_width(home->clock_time_lbl);
+        int32_t lbl_w = lv_obj_get_width(slot->time_lbl);
+        if (lbl_w <= 0) lbl_w = slot->lbl_w;
         int32_t top_pad = epd_ui_px(14);
         int32_t band_h = date_y > top_pad ? date_y - top_pad : 0;
         const lv_font_t *tf = home_fit_font(clock_str, lbl_w, band_h > 0 ? band_h + epd_ui_px(4) : 0,
                                             time_roles, (unsigned)(sizeof(time_roles) / sizeof(time_roles[0])));
-        if (lv_obj_get_style_text_font(home->clock_time_lbl, 0) != tf)
+        if (lv_obj_get_style_text_font(slot->time_lbl, 0) != tf)
         {
-            lv_obj_set_style_text_font(home->clock_time_lbl, tf, 0);
-            lv_obj_set_height(home->clock_time_lbl, tf->line_height);
+            lv_obj_set_style_text_font(slot->time_lbl, tf, 0);
+            lv_obj_set_height(slot->time_lbl, tf->line_height);
         }
         if (band_h > 0)
         {
             int32_t ty = top_pad + LV_MAX(0, (band_h - tf->line_height) / 2);
-            lv_obj_set_y(home->clock_time_lbl, ty);
+            lv_obj_set_y(slot->time_lbl, ty);
         }
     }
-    text_update(home->clock_time_lbl, clock_str);
+    text_update(slot->time_lbl, clock_str);
 
     if (card) lv_obj_update_layout(card);
+    return true;
+}
+
+static bool home_has_visible_clock(home_state_t *home)
+{
+    if (!home) return false;
+    for (unsigned i = 0; i < home->clock_widget_count; ++i)
+    {
+        lv_obj_t *lbl = home->clock_widgets[i].time_lbl;
+        if (lbl && lv_obj_is_valid(lbl) && lv_obj_is_visible(lbl)) return true;
+    }
+    return false;
+}
+
+static void home_update_clock_widget(home_state_t *home)
+{
+    if (!home || !home->clock_widget_count) return;
+    char tbuf[32], dbuf[64];
+    const char *clock_str = home_format_clock_text(tbuf, sizeof(tbuf), dbuf, sizeof(dbuf));
+    for (unsigned i = 0; i < home->clock_widget_count; )
+    {
+        if (home_update_clock_slot(&home->clock_widgets[i], clock_str, dbuf))
+            ++i;
+        else
+        {
+            --home->clock_widget_count;
+            if (i < home->clock_widget_count)
+                memmove(&home->clock_widgets[i], &home->clock_widgets[i + 1],
+                        (home->clock_widget_count - i) * sizeof(home->clock_widgets[0]));
+            memset(&home->clock_widgets[home->clock_widget_count], 0, sizeof(home->clock_widgets[0]));
+        }
+    }
     home->clock_dirty = false;
 }
 
 void home_status_changed(void)
 {
     home_state_t *home = home_state();
-    if (!home || !current->foreground || !home->clock_time_lbl) return;
-    if (current->popup || home->drag_active || !lv_obj_is_visible(home->clock_time_lbl))
+    if (!home || !current->foreground || !home->clock_widget_count) return;
+    if (current->popup || home->drag_active || !home_has_visible_clock(home))
     {
         home->clock_dirty = true;
         return;
@@ -953,7 +1062,7 @@ static void home_drag_update_edge_hint(home_state_t *home, int edge_dir)
     }
     int hw = epd_ui_px(44), hh = epd_ui_px(120);
     int hx = edge_dir < 0 ? epd_ui_px(6) : WIDTH - hw - epd_ui_px(6);
-    int hy = home->grid_top_y + (home->grid_rows * (home->grid_cell_h + home->grid_gap) - hh) / 2;
+    int hy = home->grid_top_y + (home->grid_rows * (home->grid_cell_h + home->grid_gap_y) - hh) / 2;
     if (!home->drag_edge_hint)
     {
         home->drag_edge_hint = panel_create(current->screen, hx, hy, hw, hh);
@@ -1050,6 +1159,8 @@ static void home_item_event(lv_event_t *event)
     if (!home->edit_mode && (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESSING ||
                              code == LV_EVENT_PRESS_LOST || code == LV_EVENT_RELEASED))
     {
+        if (code == LV_EVENT_PRESS_LOST && home->press_target && !home->deferred_act)
+            home_press_clear(home, true);
         (void)home_swipe_step(home, code, lv_event_get_indev(event));
         return;
     }
@@ -1169,8 +1280,8 @@ static void home_item_event(lv_event_t *event)
                     home_drag_update_edge_hint(home, 0);
                 }
 
-                int pitch_x = home->grid_cell_w + home->grid_gap;
-                int pitch_y = home->grid_cell_h + home->grid_gap;
+                int pitch_x = home->grid_cell_w + home->grid_gap_x;
+                int pitch_y = home->grid_cell_h + home->grid_gap_y;
                 int col = (pt.x - home->grid_x0) / pitch_x;
                 int row = (pt.y - home->grid_top_y) / pitch_y;
                 if (col < 0) col = 0;
@@ -1201,8 +1312,8 @@ static void home_item_event(lv_event_t *event)
                     const ui_home_item_t *t = &home->layout.items[hit];
                     int hx = home->grid_x0 + (int)t->col * pitch_x;
                     int hy = (int)t->row * pitch_y;
-                    int hw = (int)t->span_x * home->grid_cell_w + ((int)t->span_x - 1) * home->grid_gap;
-                    int hh = (int)t->span_y * home->grid_cell_h + ((int)t->span_y - 1) * home->grid_gap;
+                    int hw = (int)t->span_x * home->grid_cell_w + ((int)t->span_x - 1) * home->grid_gap_x;
+                    int hh = (int)t->span_y * home->grid_cell_h + ((int)t->span_y - 1) * home->grid_gap_y;
                     if (home->drag_highlight && lv_obj_is_valid(home->drag_highlight))
                     {
                         lv_obj_set_pos(home->drag_highlight, hx, hy);
@@ -1223,8 +1334,8 @@ static void home_item_event(lv_event_t *event)
                     if (row > max_r) row = max_r;
                     int hx = home->grid_x0 + col * pitch_x;
                     int hy = row * pitch_y;
-                    int hw = (int)src->span_x * home->grid_cell_w + ((int)src->span_x - 1) * home->grid_gap;
-                    int hh = (int)src->span_y * home->grid_cell_h + ((int)src->span_y - 1) * home->grid_gap;
+                    int hw = (int)src->span_x * home->grid_cell_w + ((int)src->span_x - 1) * home->grid_gap_x;
+                    int hh = (int)src->span_y * home->grid_cell_h + ((int)src->span_y - 1) * home->grid_gap_y;
                     if (home->drag_highlight && lv_obj_is_valid(home->drag_highlight))
                     {
                         lv_obj_set_pos(home->drag_highlight, hx, hy);
@@ -1336,6 +1447,11 @@ static void home_dock_event(lv_event_t *event)
     if (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESS_LOST || code == LV_EVENT_RELEASED)
     {
         if (code == LV_EVENT_PRESS_LOST) home_press_clear(home, true);
+        else if (code == LV_EVENT_RELEASED && home->press_target && !home->deferred_act && !home->press_released_tick)
+        {
+            uint32_t now = lv_tick_get();
+            home->press_released_tick = now ? now : 1u;
+        }
         return;
     }
     if (code == LV_EVENT_SHORT_CLICKED)
@@ -1373,8 +1489,10 @@ static void home_direct_app_click(lv_event_t *event)
     const char *app_id = lv_event_get_user_data(event);
     if (app_id && app_id[0])
     {
+        char id[UI_HOME_ID_CAPACITY];
+        snprintf(id, sizeof(id), "%s", app_id);
         lv_event_stop_bubbling(event);
-        home_launch_app(app_id);
+        home_launch_app(id);
     }
 }
 
@@ -1650,7 +1768,9 @@ static void home_render_folder_tile(home_state_t *home, lv_obj_t *parent, unsign
                 lv_obj_add_event_cb(btn, home_screen_touch, LV_EVENT_PRESSING, NULL);
                 lv_obj_add_event_cb(btn, home_screen_touch, LV_EVENT_RELEASED, NULL);
                 lv_obj_add_event_cb(btn, home_screen_touch, LV_EVENT_PRESS_LOST, NULL);
-                lv_obj_add_event_cb(btn, home_direct_app_click, LV_EVENT_SHORT_CLICKED, (void *)members[i]->id);
+                char *owned_id = home_bind_owned_id(btn, members[i]->id);
+                if (owned_id)
+                    lv_obj_add_event_cb(btn, home_direct_app_click, LV_EVENT_SHORT_CLICKED, owned_id);
                 lv_obj_add_event_cb(btn, home_item_event, LV_EVENT_LONG_PRESSED, (void *)(uintptr_t)item_idx);
             }
             else
@@ -1715,8 +1835,10 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
     const lv_font_t *small_f = epd_app_font_role(EPD_FONT_SMALL);
     const lv_font_t *cap_f = epd_app_font_role(EPD_FONT_CAPTION);
 
+    int card_y_pad = epd_ui_px(4);
     int card_h = LV_MAX(epd_ui_px(120), h - epd_ui_px(12));
-    lv_obj_t *card = home_create_box(parent, x, y + epd_ui_px(4), w, card_h);
+    if (card_y_pad + card_h > h) card_h = LV_MAX(1, h - card_y_pad);
+    lv_obj_t *card = home_create_box(parent, x, y + card_y_pad, w, card_h);
     home_style_card_flat(card, it->span_x >= 4u || it->span_y >= 2u ? BLOOM_RADIUS_SHEET : BLOOM_RADIUS_CARD);
     home_style_border(card, home->moving_idx == (int)item_idx);
     lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
@@ -1733,16 +1855,26 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
     /* Built-in System Clock & Date Widget (zero .so, live time) */
     if (!strcmp(it->app_id, "system") && !strcmp(it->widget_id, "clock"))
     {
-        home->clock_time_lbl = label_create(card, "", pad, epd_ui_px(18), w - 2 * pad, temp_f);
-        lv_obj_set_style_text_color(home->clock_time_lbl, BLOOM_COLOR_INK, 0);
-        lv_obj_remove_flag(home->clock_time_lbl, LV_OBJ_FLAG_CLICKABLE);
+        int32_t lbl_w = LV_MAX(1, w - 2 * pad);
+        lv_obj_t *time_lbl = label_create(card, "", pad, epd_ui_px(18), lbl_w, temp_f);
+        lv_obj_set_style_text_color(time_lbl, BLOOM_COLOR_INK, 0);
+        lv_obj_remove_flag(time_lbl, LV_OBJ_FLAG_CLICKABLE);
 
-        home->clock_date_lbl = label_create(card, "", pad, card_h - epd_ui_px(18) - sub_f->line_height,
-                                            w - 2 * pad, sub_f);
-        lv_obj_set_style_text_color(home->clock_date_lbl, BLOOM_COLOR_INK_PRESS, 0);
-        lv_obj_remove_flag(home->clock_date_lbl, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t *date_lbl = label_create(card, "", pad, card_h - epd_ui_px(18) - sub_f->line_height,
+                                          lbl_w, sub_f);
+        lv_obj_set_style_text_color(date_lbl, BLOOM_COLOR_INK_PRESS, 0);
+        lv_obj_remove_flag(date_lbl, LV_OBJ_FLAG_CLICKABLE);
 
-        home_update_clock_widget(home);
+        home_clock_slot_t slot = {
+            .card = card, .time_lbl = time_lbl, .date_lbl = date_lbl,
+            .card_h = card_h, .lbl_w = lbl_w
+        };
+        if (home->clock_widget_count < HOME_MAX_CLOCK_WIDGETS)
+            home->clock_widgets[home->clock_widget_count++] = slot;
+
+        char tbuf[32], dbuf[64];
+        const char *clock_str = home_format_clock_text(tbuf, sizeof(tbuf), dbuf, sizeof(dbuf));
+        home_update_clock_slot(&slot, clock_str, dbuf);
         return;
     }
 
@@ -1788,6 +1920,7 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
         const int32_t msizes[3] = {epd_ui_px(40), epd_ui_px(44), epd_ui_px(40)};
         const epd_media_command_t mcmds[3] = {EPD_MEDIA_PREVIOUS, EPD_MEDIA_PLAY, EPD_MEDIA_NEXT};
         bool media_direct = !home->edit_mode && home->moving_idx < 0;
+        lv_obj_t *play_ic = NULL;
         for (unsigned b = 0; b < 3; ++b)
         {
             lv_obj_t *bt = home_create_box(card, bx + (int)b * (btn_s + btn_gap), (card_h - btn_s) / 2, btn_s, btn_s);
@@ -1810,7 +1943,7 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
             lv_obj_set_size(ic, msizes[b], msizes[b]);
             lv_image_set_inner_align(ic, LV_IMAGE_ALIGN_CONTAIN);
             lv_obj_center(ic);
-            if (b == 1) home->media_play_icon = ic;
+            if (b == 1) play_ic = ic;
         }
 
         int tx = pad + badge_s + epd_ui_px(16);
@@ -1826,8 +1959,12 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
         lv_obj_t *t2 = label_create(card, martist, tx, ty + body_f->line_height + epd_ui_px(8), tw, cap_f);
         lv_obj_set_style_text_color(t2, BLOOM_COLOR_INK_SUB, 0);
         lv_obj_remove_flag(t2, LV_OBJ_FLAG_CLICKABLE);
-        home->media_title_lbl = t1;
-        home->media_artist_lbl = t2;
+        if (home->media_widget_count < HOME_MAX_MEDIA_WIDGETS)
+        {
+            home->media_widgets[home->media_widget_count++] = (home_media_slot_t){
+                .play_icon = play_ic, .title_lbl = t1, .artist_lbl = t2
+            };
+        }
         return;
     }
 
@@ -2135,21 +2272,102 @@ static void home_render_pager(home_state_t *home, int width, int pager_y, int pa
     }
 }
 
+static void home_compute_metrics(home_metrics_t *m)
+{
+    int width = current && current->screen ? lv_obj_get_width(current->screen) : WIDTH;
+    int bottom = ui_shell_content_bottom();
+    int margin = epd_ui_px(16);
+    int top_y = epd_ui_px(60);
+    int dock_h = epd_ui_px(112);
+    int dock_pad = epd_ui_px(24);
+    int pager_h = epd_ui_px(14);
+    int pager_gap = epd_ui_px(18);
+    int grid_bot_gap = epd_ui_px(10);
+    int gap_x = epd_ui_px(12);
+    int gap_y = epd_ui_px(12);
+    int rows = (int)UI_HOME_ROWS;
+
+    /* Always keep all 5 rows (UI_HOME_ROWS) visible across 90%..120% scales and both
+     * gesture & 84px 3-button nav bars by tightening vertical gaps/chrome proportionally. */
+    int min_cell_h = epd_ui_px(142);
+    int avail_grid_h = bottom - dock_pad - dock_h - pager_gap - pager_h - grid_bot_gap - top_y;
+    int need_h = rows * min_cell_h + (rows - 1) * gap_y;
+    if (avail_grid_h < need_h)
+    {
+        int deficit = need_h - avail_grid_h;
+        int max_gap_cut = (rows - 1) * LV_MAX(0, gap_y - 6);
+        int cut = LV_MIN(deficit, max_gap_cut);
+        int per_gap = cut / (rows - 1);
+        gap_y -= per_gap;
+        deficit -= per_gap * (rows - 1);
+
+        if (deficit > 0)
+        {
+            cut = LV_MIN(deficit, LV_MAX(0, dock_pad - 12));
+            dock_pad -= cut;
+            deficit -= cut;
+        }
+        if (deficit > 0)
+        {
+            cut = LV_MIN(deficit, LV_MAX(0, pager_gap - 10));
+            pager_gap -= cut;
+            deficit -= cut;
+        }
+        if (deficit > 0)
+        {
+            cut = LV_MIN(deficit, LV_MAX(0, grid_bot_gap - 6));
+            grid_bot_gap -= cut;
+            deficit -= cut;
+        }
+        if (deficit > 0)
+        {
+            int min_dock = LV_MAX(epd_ui_touch(68) + 20, 104);
+            cut = LV_MIN(deficit, LV_MAX(0, dock_h - min_dock));
+            dock_h -= cut;
+        }
+    }
+
+    int dock_y = bottom - dock_pad - dock_h;
+    int pager_y = dock_y - pager_gap - pager_h;
+    int grid_h = LV_MAX(epd_ui_px(400), pager_y - grid_bot_gap - top_y);
+    int grid_w = width - 2 * margin;
+    int cell_w = (grid_w - ((int)UI_HOME_COLS - 1) * gap_x) / (int)UI_HOME_COLS;
+    int cell_h = (grid_h - (rows - 1) * gap_y) / rows;
+    int x0 = margin + (grid_w - ((int)UI_HOME_COLS * cell_w + ((int)UI_HOME_COLS - 1) * gap_x)) / 2;
+
+    m->width = width;
+    m->bottom = bottom;
+    m->margin = margin;
+    m->top_y = top_y;
+    m->grid_w = grid_w;
+    m->grid_h = grid_h;
+    m->cell_w = cell_w;
+    m->cell_h = cell_h;
+    m->gap_x = gap_x;
+    m->gap_y = gap_y;
+    m->x0 = x0;
+    m->rows = rows;
+    m->pager_y = pager_y;
+    m->pager_h = pager_h;
+    m->dock_y = dock_y;
+    m->dock_h = dock_h;
+}
+
 /* Re-render grid and pager mid-drag without cancelling drag_ghost or drag_tile. */
 static void home_rebuild_grid_for_drag(home_state_t *home)
 {
     if (!home || !current || !current->screen || !home->grid_layer) return;
     home_release_canvases(home);
     home_invalidate_page_cache(home);
-    home->clock_time_lbl = home->clock_date_lbl = NULL;
-    home->media_play_icon = home->media_title_lbl = home->media_artist_lbl = NULL;
+    home_clear_widget_refs(home);
     home->drag_highlight = NULL;
     lv_obj_clean(home->grid_layer);
 
     int x0 = home->grid_x0;
     int cell_w = home->grid_cell_w;
     int cell_h = home->grid_cell_h;
-    int gap = home->grid_gap;
+    int gap_x = home->grid_gap_x;
+    int gap_y = home->grid_gap_y;
     int rows = home->grid_rows;
 
     home->drag_highlight = panel_create(home->grid_layer, 0, 0, cell_w, cell_h);
@@ -2166,11 +2384,11 @@ static void home_rebuild_grid_for_drag(home_state_t *home)
         if ((int)i == home->drag_idx) continue;
         const ui_home_item_t *it = &home->layout.items[i];
         if (it->page != home->page) continue;
-        if (it->row >= (unsigned)rows) continue;
-        int ix = x0 + (int)it->col * (cell_w + gap);
-        int iy = (int)it->row * (cell_h + gap);
-        int iw = (int)it->span_x * cell_w + ((int)it->span_x - 1) * gap;
-        int ih = (int)it->span_y * cell_h + ((int)it->span_y - 1) * gap;
+        if (it->row >= (unsigned)rows || (unsigned)it->row + it->span_y > (unsigned)rows) continue;
+        int ix = x0 + (int)it->col * (cell_w + gap_x);
+        int iy = (int)it->row * (cell_h + gap_y);
+        int iw = (int)it->span_x * cell_w + ((int)it->span_x - 1) * gap_x;
+        int ih = (int)it->span_y * cell_h + ((int)it->span_y - 1) * gap_y;
 
         if (it->kind == UI_HOME_ITEM_APP)
             home_render_app_tile(home, home->grid_layer, i, ix, iy, cell_w, cell_h);
@@ -2180,14 +2398,10 @@ static void home_rebuild_grid_for_drag(home_state_t *home)
             home_render_widget_tile(home, home->grid_layer, i, ix, iy, iw, ih);
     }
 
-    int width = lv_obj_get_width(current->screen);
-    int bottom = ui_shell_content_bottom();
-    int dock_h = epd_ui_px(112);
-    int dock_y = bottom - epd_ui_px(24) - dock_h;
-    int pager_h = epd_ui_px(14);
-    int pager_y = dock_y - epd_ui_px(18) - pager_h;
+    home_metrics_t m;
+    home_compute_metrics(&m);
     unsigned pages = LV_MAX((unsigned)home->layout.page_count, home->page + 1u);
-    home_render_pager(home, width, pager_y, pager_h, pages);
+    home_render_pager(home, m.width, m.pager_y, m.pager_h, pages);
     if (home->drag_ghost) lv_obj_move_foreground(home->drag_ghost);
 }
 
@@ -2216,7 +2430,8 @@ static void home_build_page_layer(home_state_t *home, unsigned page, bool hidden
     int x0 = home->grid_x0;
     int cell_w = home->grid_cell_w;
     int cell_h = home->grid_cell_h;
-    int gap = home->grid_gap;
+    int gap_x = home->grid_gap_x;
+    int gap_y = home->grid_gap_y;
     int rows = home->grid_rows;
 
     /* Subtle clickable cell guides when moving an item in Edit Mode */
@@ -2226,8 +2441,8 @@ static void home_build_page_layer(home_state_t *home, unsigned page, bool hidden
         {
             for (unsigned c = 0; c < UI_HOME_COLS; ++c)
             {
-                int cx = x0 + (int)c * (cell_w + gap);
-                int cy = (int)r * (cell_h + gap);
+                int cx = x0 + (int)c * (cell_w + gap_x);
+                int cy = (int)r * (cell_h + gap_y);
                 lv_obj_t *cell = home_create_box(layer, cx + epd_ui_px(14), cy + epd_ui_px(4),
                                                  cell_w - epd_ui_px(28), cell_h - epd_ui_px(36));
                 lv_obj_set_style_bg_color(cell, BLOOM_COLOR_PAPER, 0);
@@ -2246,11 +2461,11 @@ static void home_build_page_layer(home_state_t *home, unsigned page, bool hidden
     {
         const ui_home_item_t *it = &home->layout.items[i];
         if (it->page != page) continue;
-        if (it->row >= (unsigned)rows) continue;
-        int ix = x0 + (int)it->col * (cell_w + gap);
-        int iy = (int)it->row * (cell_h + gap);
-        int iw = (int)it->span_x * cell_w + ((int)it->span_x - 1) * gap;
-        int ih = (int)it->span_y * cell_h + ((int)it->span_y - 1) * gap;
+        if (it->row >= (unsigned)rows || (unsigned)it->row + it->span_y > (unsigned)rows) continue;
+        int ix = x0 + (int)it->col * (cell_w + gap_x);
+        int iy = (int)it->row * (cell_h + gap_y);
+        int iw = (int)it->span_x * cell_w + ((int)it->span_x - 1) * gap_x;
+        int ih = (int)it->span_y * cell_h + ((int)it->span_y - 1) * gap_y;
 
         if (it->kind == UI_HOME_ITEM_APP)
             home_render_app_tile(home, layer, i, ix, iy, cell_w, cell_h);
@@ -2290,16 +2505,12 @@ static void home_switch_page(home_state_t *home, unsigned prev_page)
             lv_obj_remove_flag(home->page_layers[home->page], LV_OBJ_FLAG_HIDDEN);
     }
 
-    if (home->clock_dirty && home->clock_time_lbl && lv_obj_is_visible(home->clock_time_lbl))
+    if (home->clock_dirty && home_has_visible_clock(home))
         home_update_clock_widget(home);
 
-    int width = lv_obj_get_width(current->screen);
-    int bottom = ui_shell_content_bottom();
-    int dock_h = epd_ui_px(112);
-    int dock_y = bottom - epd_ui_px(24) - dock_h;
-    int pager_h = epd_ui_px(14);
-    int pager_y = dock_y - epd_ui_px(18) - pager_h;
-    home_render_pager(home, width, pager_y, pager_h, home->layout.page_count ? home->layout.page_count : 1u);
+    home_metrics_t m;
+    home_compute_metrics(&m);
+    home_render_pager(home, m.width, m.pager_y, m.pager_h, home->layout.page_count ? home->layout.page_count : 1u);
 
     /* Invalidate the full screen (matching drv_epic's full-screen ow_area) so
      * LVGL merges grid_layer + home_pager into ONE fast overwrite EPIC pass
@@ -2315,28 +2526,26 @@ static void home_rebuild(home_state_t *home)
     if (!home || !current || !current->screen) return;
     home_clear_layers(home);
 
-    int width = lv_obj_get_width(current->screen);
-    int bottom = ui_shell_content_bottom();
-    int margin = epd_ui_px(16);
-    int gap = epd_ui_px(12);
-    int dock_h = epd_ui_px(112);
-    int dock_y = bottom - epd_ui_px(24) - dock_h;
-    int pager_h = epd_ui_px(14);
-    int pager_y = dock_y - epd_ui_px(18) - pager_h;
-    int top_y = epd_ui_px(60);
-    int grid_w = width - 2 * margin;
-    int grid_h = LV_MAX(epd_ui_px(400), pager_y - epd_ui_px(10) - top_y);
-    int rows = epd_ui_scale_percent() > 115u ? 4 : (int)UI_HOME_ROWS;
-    int cell_w = (grid_w - ((int)UI_HOME_COLS - 1) * gap) / (int)UI_HOME_COLS;
-    int cell_h = (grid_h - (rows - 1) * gap) / rows;
-    int x0 = margin + (grid_w - ((int)UI_HOME_COLS * cell_w + ((int)UI_HOME_COLS - 1) * gap)) / 2;
-    home->grid_x0 = x0;
+    home_metrics_t m;
+    home_compute_metrics(&m);
+    int width = m.width;
+    int bottom = m.bottom;
+    int margin = m.margin;
+    int dock_h = m.dock_h;
+    int dock_y = m.dock_y;
+    int pager_h = m.pager_h;
+    int pager_y = m.pager_y;
+    int top_y = m.top_y;
+    int grid_w = m.grid_w;
+    int grid_h = m.grid_h;
+    home->grid_x0 = m.x0;
     home->grid_top_y = top_y;
     home->grid_h = grid_h;
-    home->grid_cell_w = cell_w;
-    home->grid_cell_h = cell_h;
-    home->grid_gap = gap;
-    home->grid_rows = rows;
+    home->grid_cell_w = m.cell_w;
+    home->grid_cell_h = m.cell_h;
+    home->grid_gap_x = m.gap_x;
+    home->grid_gap_y = m.gap_y;
+    home->grid_rows = m.rows;
 
     lv_obj_set_pos(home->grid_layer, 0, top_y);
     lv_obj_set_size(home->grid_layer, width, grid_h);
@@ -2403,8 +2612,8 @@ static void home_rebuild(home_state_t *home)
         }
         bool show_drawer = (home->layout.mode == UI_HOME_MODE_DRAWER);
         unsigned total_slots = dcount + (show_drawer ? 1u : 0u);
-        int tile_s = epd_ui_px(88);
-        int icon_s = epd_ui_px(68);
+        int tile_s = LV_MIN(epd_ui_px(88), LV_MAX(epd_ui_px(56), dock_h - epd_ui_px(16)));
+        int icon_s = LV_MIN(epd_ui_px(68), tile_s * 68 / 88);
         int dgap_x = total_slots ? (grid_w - (int)total_slots * tile_s) / ((int)total_slots + 1) : 0;
 
         for (unsigned i = 0; i < dcount; ++i)
@@ -2612,26 +2821,43 @@ static void home_open_folder_target_menu(home_state_t *home)
     int sw = WIDTH - epd_ui_px(48);
     int pad = epd_ui_px(24), row_h = epd_ui_touch(72), rgap = epd_ui_px(12);
     unsigned fcount = home->layout.folder_count;
-    if (fcount > 5u) fcount = 5u;
-    unsigned rows = 1u + fcount;
-    int sh = epd_ui_px(96) + (int)rows * row_h + (int)(rows - 1u) * rgap + pad;
+    if (fcount > UI_HOME_MAX_FOLDERS) fcount = UI_HOME_MAX_FOLDERS;
+    int list_y = epd_ui_px(96) + row_h + rgap;
+    int list_content_h = fcount ? ((int)fcount * row_h + (int)(fcount - 1u) * rgap) : 0;
+    int want_sh = list_y + (fcount ? list_content_h : -rgap) + pad;
+    int max_sh = LV_MAX(epd_ui_px(360), ui_shell_content_bottom() - epd_ui_px(120));
+    int sh = LV_MIN(want_sh, max_sh);
     lv_obj_t *sheet = home_begin_sheet(home, sw, sh, false);
+    home->menu_serial = current->popup_serial;
 
     const lv_font_t *tf = epd_app_font_role(EPD_FONT_SUBTITLE);
     lv_obj_t *hl = label_create(sheet, epd_get_str(home_folder_add_to), pad, epd_ui_px(32), sw - 2 * pad, tf);
     lv_obj_set_style_text_color(hl, BLOOM_COLOR_INK, 0);
 
-    int ry = epd_ui_px(96);
-    home_sheet_button(sheet, pad, ry, sw - 2 * pad, row_h, epd_get_str(home_folder_new),
+    home_sheet_button(sheet, pad, epd_ui_px(96), sw - 2 * pad, row_h, epd_get_str(home_folder_new),
                       true, home->layout.folder_count >= UI_HOME_MAX_FOLDERS,
                       home_simple_action, (void *)(intptr_t)HOME_ACT_FOLDER_NEW);
-    ry += row_h + rgap;
-    for (unsigned i = 0; i < fcount; ++i)
+    if (fcount > 0)
     {
-        home_sheet_button(sheet, pad, ry, sw - 2 * pad, row_h, home->layout.folders[i].name,
-                          false, false, home_simple_action,
-                          (void *)(intptr_t)(HOME_ACT_FOLDER_PICK_BASE - (int)i));
-        ry += row_h + rgap;
+        int list_h = LV_MAX(row_h, sh - list_y - pad);
+        bool scrollable = list_content_h > list_h;
+        lv_obj_t *list = home_create_box(sheet, pad, list_y, sw - 2 * pad, list_h);
+        lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+        lv_obj_remove_flag(list, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        if (scrollable)
+        {
+            lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_scroll_dir(list, LV_DIR_VER);
+            lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+        }
+        int btn_w = sw - 2 * pad - (scrollable ? epd_ui_px(10) : 0);
+        for (unsigned i = 0; i < fcount; ++i)
+        {
+            lv_obj_t *btn = home_sheet_button(list, 0, (int)i * (row_h + rgap), btn_w, row_h,
+                                              home->layout.folders[i].name, false, false, home_simple_action,
+                                              (void *)(intptr_t)(HOME_ACT_FOLDER_PICK_BASE - (int)i));
+            if (scrollable && btn) lv_obj_add_flag(btn, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
+        }
     }
 }
 
@@ -2656,15 +2882,19 @@ static void folder_sheet_app_event(lv_event_t *event)
         lv_indev_t *indev = lv_event_get_indev(event);
         if (indev) lv_indev_wait_release(indev);
         snprintf(home->selected_folder_app, sizeof(home->selected_folder_app), "%s", app_id);
-        const epd_app_entry_t *e = home_find(app_id);
+        const epd_app_entry_t *e = home_find(home->selected_folder_app);
         if (!e) return;
+        char app_name[sizeof(e->name)];
+        bool has_settings = e->has_settings;
+        snprintf(app_name, sizeof(app_name), "%s", e->name);
         int sw = WIDTH - epd_ui_px(64);
         int pad = epd_ui_px(24), row_h = epd_ui_touch(72), rgap = epd_ui_px(12);
-        unsigned rcnt = e->has_settings ? 3u : 2u;
+        unsigned rcnt = has_settings ? 3u : 2u;
         int sh = epd_ui_px(96) + (int)rcnt * row_h + (int)(rcnt - 1u) * rgap + pad;
         lv_obj_t *sheet = home_begin_sheet(home, sw, sh, false);
+        home->menu_serial = current->popup_serial;
         const lv_font_t *tf = epd_app_font_role(EPD_FONT_SUBTITLE);
-        lv_obj_t *hl = label_create(sheet, e->name, pad, epd_ui_px(32), sw - 2 * pad, tf);
+        lv_obj_t *hl = label_create(sheet, app_name, pad, epd_ui_px(32), sw - 2 * pad, tf);
         lv_obj_set_style_text_color(hl, BLOOM_COLOR_INK, 0);
         int ry = epd_ui_px(96);
         home_sheet_button(sheet, pad, ry, sw - 2 * pad, row_h, epd_get_str(home_folder_pin_front),
@@ -2673,7 +2903,7 @@ static void folder_sheet_app_event(lv_event_t *event)
         home_sheet_button(sheet, pad, ry, sw - 2 * pad, row_h, epd_get_str(home_folder_remove_app),
                           false, false, home_simple_action, (void *)(intptr_t)HOME_ACT_FAPP_REMOVE);
         ry += row_h + rgap;
-        if (e->has_settings)
+        if (has_settings)
             home_sheet_button(sheet, pad, ry, sw - 2 * pad, row_h, epd_get_str(platform_home_settings),
                               false, false, home_simple_action, (void *)(intptr_t)HOME_ACT_FAPP_SETTINGS);
     }
@@ -2719,9 +2949,11 @@ static void folder_manage_row_click(lv_event_t *event)
 {
     home_state_t *home = home_state();
     if (!home) return;
-    const char *app_id = lv_event_get_user_data(event);
+    const char *raw_id = lv_event_get_user_data(event);
     const ui_home_folder_t *f = ui_home_layout_find_folder_const(&home->layout, home->open_folder_id);
-    if (!f || !app_id) return;
+    if (!f || !raw_id || !raw_id[0]) return;
+    char app_id[UI_HOME_ID_CAPACITY];
+    snprintf(app_id, sizeof(app_id), "%s", raw_id);
     bool inside = false;
     for (unsigned i = 0; i < f->count; ++i)
         if (!strcmp(f->apps[i], app_id)) { inside = true; break; }
@@ -2747,6 +2979,7 @@ static void home_open_folder_sheet(home_state_t *home, uint16_t folder_id, bool 
     int sh = epd_ui_px(720);
     int pad = epd_ui_px(24);
     lv_obj_t *sheet = home_begin_sheet(home, sw, sh, true);
+    home->menu_serial = current->popup_serial;
 
     const lv_font_t *tf = epd_app_font_role(EPD_FONT_SUBTITLE);
     const lv_font_t *bf = epd_app_font_role(EPD_FONT_BODY);
@@ -2808,8 +3041,12 @@ static void home_open_folder_sheet(home_state_t *home, uint16_t folder_id, bool 
             lv_obj_t *cell = home_create_box(sheet, gx, gy, cw, ch);
             lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
             lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_add_event_cb(cell, folder_sheet_app_event, LV_EVENT_SHORT_CLICKED, (void *)e->id);
-            lv_obj_add_event_cb(cell, folder_sheet_app_event, LV_EVENT_LONG_PRESSED, (void *)e->id);
+            char *owned_id = home_bind_owned_id(cell, e->id);
+            if (owned_id)
+            {
+                lv_obj_add_event_cb(cell, folder_sheet_app_event, LV_EVENT_SHORT_CLICKED, owned_id);
+                lv_obj_add_event_cb(cell, folder_sheet_app_event, LV_EVENT_LONG_PRESSED, owned_id);
+            }
 
             lv_obj_t *pl = home_create_box(cell, (cw - sq) / 2, epd_ui_px(6), sq, sq);
             bloom_style_card(pl, BLOOM_RADIUS_CARD);
@@ -2850,7 +3087,9 @@ static void home_open_folder_sheet(home_state_t *home, uint16_t folder_id, bool 
             lv_obj_t *row = home_create_box(sheet, pad, body_y + (int)i * row_h, sw - 2 * pad, row_h - epd_ui_px(8));
             bloom_style_card(row, BLOOM_RADIUS_CTRL);
             lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_add_event_cb(row, folder_manage_row_click, LV_EVENT_SHORT_CLICKED, (void *)e->id);
+            char *owned_id = home_bind_owned_id(row, e->id);
+            if (owned_id)
+                lv_obj_add_event_cb(row, folder_manage_row_click, LV_EVENT_SHORT_CLICKED, owned_id);
 
             int rh = row_h - epd_ui_px(8);
             lv_obj_t *im = home_bind_app_icon(home, row, e, epd_ui_px(44));
@@ -3011,6 +3250,7 @@ static void home_open_widget_picker(home_state_t *home)
     int sh = epd_ui_px(760);
     int pad = epd_ui_px(24);
     lv_obj_t *sheet = home_begin_sheet(home, sw, sh, true);
+    home->menu_serial = current->popup_serial;
 
     const lv_font_t *tf = epd_app_font_role(EPD_FONT_SUBTITLE);
     const lv_font_t *bf = epd_app_font_role(EPD_FONT_BODY);
@@ -3143,6 +3383,7 @@ static void home_open_drawer(home_state_t *home)
     int sh = epd_ui_px(800);
     int pad = epd_ui_px(24);
     lv_obj_t *sheet = home_begin_sheet(home, sw, sh, true);
+    home->menu_serial = current->popup_serial;
     const lv_font_t *tf = epd_app_font_role(EPD_FONT_SUBTITLE);
     const lv_font_t *sm = epd_app_font_role(EPD_FONT_SMALL);
     const lv_font_t *cap = epd_app_font_role(EPD_FONT_CAPTION);
@@ -3170,7 +3411,9 @@ static void home_open_drawer(home_state_t *home)
         lv_obj_t *cell = home_create_box(sheet, gx, gy, cw, ch);
         lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
         lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(cell, drawer_app_click, LV_EVENT_SHORT_CLICKED, (void *)e->id);
+        char *owned_id = home_bind_owned_id(cell, e->id);
+        if (owned_id)
+            lv_obj_add_event_cb(cell, drawer_app_click, LV_EVENT_SHORT_CLICKED, owned_id);
 
         lv_obj_t *pl = home_create_box(cell, (cw - sq) / 2, epd_ui_px(4), sq, sq);
         bloom_style_card(pl, BLOOM_RADIUS_CARD);
@@ -3233,26 +3476,29 @@ static void home_update_media_widget(home_state_t *home)
     bool has_m = epd_media_read(&m, &mrev) && m.app_id[0];
     if (!home) return;
     home->media_revision = mrev;
-    if (!home->media_play_icon && !home->media_title_lbl && !home->media_artist_lbl) return;
-    if ((home->media_play_icon && !lv_obj_is_valid(home->media_play_icon)) ||
-        (home->media_title_lbl && !lv_obj_is_valid(home->media_title_lbl)) ||
-        (home->media_artist_lbl && !lv_obj_is_valid(home->media_artist_lbl)))
+    if (!home->media_widget_count) return;
+    const lv_image_dsc_t *src = (has_m && m.playing) ? &ui_icon_cc_pause : &ui_icon_cc_play;
+    const char *title = (has_m && m.title[0]) ? m.title : epd_get_str(home_widget_music);
+    const char *artist = (has_m && m.artist[0]) ? m.artist : epd_get_str(home_widget_tap_open);
+    for (unsigned i = 0; i < home->media_widget_count; )
     {
-        home->media_play_icon = home->media_title_lbl = home->media_artist_lbl = NULL;
-        return;
+        home_media_slot_t *ms = &home->media_widgets[i];
+        if ((ms->play_icon && !lv_obj_is_valid(ms->play_icon)) ||
+            (ms->title_lbl && !lv_obj_is_valid(ms->title_lbl)) ||
+            (ms->artist_lbl && !lv_obj_is_valid(ms->artist_lbl)))
+        {
+            --home->media_widget_count;
+            if (i < home->media_widget_count)
+                memmove(ms, ms + 1, (home->media_widget_count - i) * sizeof(*ms));
+            memset(&home->media_widgets[home->media_widget_count], 0, sizeof(*ms));
+            continue;
+        }
+        if (ms->play_icon && lv_image_get_src(ms->play_icon) != src)
+            lv_image_set_src(ms->play_icon, src);
+        if (ms->title_lbl) text_update(ms->title_lbl, title);
+        if (ms->artist_lbl) text_update(ms->artist_lbl, artist);
+        ++i;
     }
-    if (home->media_play_icon)
-    {
-        const lv_image_dsc_t *src = (has_m && m.playing) ? &ui_icon_cc_pause : &ui_icon_cc_play;
-        if (lv_image_get_src(home->media_play_icon) != src)
-            lv_image_set_src(home->media_play_icon, src);
-    }
-    if (home->media_title_lbl)
-        text_update(home->media_title_lbl,
-                    has_m && m.title[0] ? m.title : epd_get_str(home_widget_music));
-    if (home->media_artist_lbl)
-        text_update(home->media_artist_lbl,
-                    has_m && m.artist[0] ? m.artist : epd_get_str(home_widget_tap_open));
 }
 
 static void home_refresh(bool restore)
@@ -3326,10 +3572,15 @@ void home_process(void)
     if (home->deferred_act && pending_page == NAV_IDLE &&
         (epd_refresh_submission() != home->deferred_sub || lv_tick_elaps(home->deferred_tick) >= 120u))
     {
-        if (home->press_target && home->press_input_reg)
+        if (home->press_target)
         {
-            epd_refresh_input_objects(home->press_target, NULL, false);
-            home->press_input_reg = false;
+            if (home->press_input_reg)
+            {
+                epd_refresh_input_objects(home->press_target, NULL, false);
+                home->press_input_reg = false;
+            }
+            uint32_t now = lv_tick_get();
+            home->press_released_tick = now ? now : 1u;
         }
         pending_page = home->deferred_act;
         home->deferred_act = 0;
@@ -3398,8 +3649,7 @@ void home_process(void)
             home_update_media_widget(home);
     }
 
-    if (!current->popup && home->clock_time_lbl && home->clock_dirty &&
-        lv_obj_is_visible(home->clock_time_lbl))
+    if (!current->popup && home->clock_dirty && home_has_visible_clock(home))
     {
         epd_refresh_status_begin();
         home_update_clock_widget(home);
@@ -3449,10 +3699,25 @@ void home_process(void)
         text_update(current->popup_text, app_installer_message(home->result_message));
 }
 
+uint32_t home_next_delay(uint32_t delay)
+{
+    home_state_t *home = home_state();
+    if (!home) return delay;
+    if (home->deferred_act) return LV_MIN(delay, 40u);
+    if (home->press_target && home->press_released_tick)
+    {
+        uint32_t elapsed = lv_tick_elaps(home->press_released_tick);
+        uint32_t rem = elapsed >= 180u ? 0u : (180u - elapsed);
+        return LV_MIN(delay, rem);
+    }
+    return delay;
+}
+
 bool home_action(int target)
 {
     home_state_t *home = home_state();
     if (!home) return false;
+    if (home->ticket) return true;
 
     if (target == NAV_BACK)
     {

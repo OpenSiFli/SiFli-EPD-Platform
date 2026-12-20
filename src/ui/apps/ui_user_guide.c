@@ -35,7 +35,7 @@ typedef struct
     void *pixel_alloc;
     size_t pixel_cap;
     unsigned page_index;
-    uint32_t loaded_locale;
+    uint32_t loaded_locale, scale_rev;
     int32_t bottom, swipe_x, swipe_y;
     bool swipe_tracking, loaded, fallback_mode;
 } guide_view_t;
@@ -412,6 +412,7 @@ static void guide_layout(guide_view_t *view)
 static void guide_refresh(guide_view_t *view)
 {
     guide_layout(view);
+    view->scale_rev = epd_ui_scale_revision();
     const lv_font_t *sf = ui_font_small();
     lv_obj_set_style_text_font(view->title_lbl, guide_bold(ui_font_settings_value()), 0);
     text_update(view->title_lbl, epd_get_str(settings_manual));
@@ -423,6 +424,26 @@ static void guide_refresh(guide_view_t *view)
     if (view->fb_lbl) text_update(view->fb_lbl, epd_get_str(guide_online_scan));
     if (!view->loaded || view->loaded_locale != epd_locale_revision())
         guide_load_page(view, view->page_index);
+}
+
+void ui_user_guide_process(void)
+{
+    if (!current || !current->foreground || current->id != UI_PAGE_USER_GUIDE ||
+        current->popup || !lv_refreshing_done()) return;
+    guide_view_t *view = guide_view();
+    if (!view) return;
+    if (view->loaded_locale != epd_locale_revision() || view->scale_rev != epd_ui_scale_revision())
+    {
+        guide_toc_close(view);
+        guide_refresh(view);
+        return;
+    }
+    int32_t bottom = ui_shell_content_bottom();
+    if (view->bottom != bottom)
+    {
+        guide_toc_close(view);
+        guide_layout(view);
+    }
 }
 
 void ui_user_guide_create(lv_obj_t *screen)

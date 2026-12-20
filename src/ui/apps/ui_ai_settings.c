@@ -350,8 +350,9 @@ static void process(ai_view_t *view)
     if (!view || !current->foreground) return;
     refresh_service(view);
     if (current->popup || !service_allowed()) return;
-    if (view->candidate_id && view->confirmation == A_IMPORT) {
-        discard_import(view); view->confirmation = 0;
+    if (view->candidate_id) {
+        discard_import(view);
+        if (view->confirmation == A_IMPORT) view->confirmation = 0;
     }
     epd_ai_error_t error;
     if (view->import_pending) {
@@ -476,7 +477,12 @@ void ui_ai_settings_create(lv_obj_t *screen)
 void ui_ai_settings_process(void)
 {
     ai_view_t *view = page();
-    if (!view || !current->foreground || current->popup || !lv_refreshing_done()) return;
+    if (!view || !current->foreground || current->popup) return;
+    if (view->ticket || view->import_pending || view->candidate_id) {
+        process(view);
+        return;
+    }
+    if (!lv_refreshing_done()) return;
     int32_t bottom = LV_MIN(ui_shell_content_bottom(), lv_obj_get_height(current->screen));
     if (view->redraw || view->locale != epd_locale_revision() || view->scale != epd_ui_scale_revision() ||
         view->bottom != bottom || view->width != lv_obj_get_width(current->screen))
@@ -526,7 +532,9 @@ static bool confirmed(ai_view_t *view)
     case A_IMPORT:
         if (!view->candidate_id || !storage_session_valid(STORAGE_SD, view->card_session)) {
             discard_import(view); show_error(view, EPD_AI_CANCELLED);
-        } else submit(view, AI_SETTINGS_IMPORT);
+        } else if (!submit(view, AI_SETTINGS_IMPORT)) {
+            discard_import(view);
+        }
         break;
     case A_EXPORT:
         if (!storage_session_valid(STORAGE_SD, view->card_session)) show_error(view, EPD_AI_CANCELLED);
@@ -545,7 +553,17 @@ bool ui_ai_settings_action(int *target)
     ai_view_t *view = page(); if (!view || !target) return false;
     int key = *target;
     if (key == A_CONFIRM) return confirmed(view);
-    if (current->popup) return false;
+    if (current->popup) {
+        if (key == POPUP_CLOSE || key == NAV_BACK) {
+            popup_close();
+            if (view->candidate_id || view->confirmation == A_IMPORT) discard_import(view);
+            view->confirmation = 0;
+            view->redraw = true;
+            render(view);
+            return true;
+        }
+        return false;
+    }
     if (key == NAV_BACK) {
         if (view->mode == V_LIST) { ui_ai_settings_pause(); return false; }
         if (locked(view)) return true;

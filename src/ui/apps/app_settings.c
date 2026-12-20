@@ -461,8 +461,8 @@ static void hero_settings_layout(settings_page_t *view)
 
             if (hr->divider)
             {
-                lv_obj_set_pos(hr->divider, rx, row_h - 1);
-                lv_obj_set_size(hr->divider, card_w - rx - epd_ui_px(20), 1);
+                lv_obj_set_pos(hr->divider, rx, LV_MAX(0, row_height - 1));
+                lv_obj_set_size(hr->divider, LV_MAX(1, card_w - rx - epd_ui_px(20)), 1);
             }
         }
         y += gh + group_gap;
@@ -1569,6 +1569,7 @@ void settings_process(void)
     sound_page_process();
     scale_page_process();
     ui_firmware_update_process();
+    ui_user_guide_process();
     ui_ai_settings_process();
     ui_speech_settings_process();
     wallpaper_page_process();

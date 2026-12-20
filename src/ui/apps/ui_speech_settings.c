@@ -369,7 +369,10 @@ static void process(view_t *v)
     }
     if (v->test_revision != preview.revision) { v->test_revision = preview.revision; v->redraw = true; }
     if (current->popup) return;
-    if (v->candidate && v->confirmation == S_IMPORT) { discard_import(v); v->confirmation = 0; }
+    if (v->candidate) {
+        discard_import(v);
+        if (v->confirmation == S_IMPORT) v->confirmation = 0;
+    }
     if (v->import_pending && !v->ticket) {
         v->import_pending = false;
         strcpy(v->job.path, v->path); v->job.card_session = v->card_session;
@@ -427,7 +430,12 @@ void ui_speech_settings_create(lv_obj_t *screen)
 void ui_speech_settings_process(void)
 {
     view_t *v = page();
-    if (!v || !current->foreground || current->popup || !lv_refreshing_done()) return;
+    if (!v || !current->foreground || current->popup) return;
+    if (v->ticket || v->import_pending || v->candidate || v->test_revision != preview.revision) {
+        process(v);
+        return;
+    }
+    if (!lv_refreshing_done()) return;
     int32_t bottom = LV_MIN(ui_shell_content_bottom(), lv_obj_get_height(current->screen));
     if (v->redraw || v->locale != epd_locale_revision() || v->scale != epd_ui_scale_revision() ||
         v->bottom != bottom || v->width != lv_obj_get_width(current->screen))
@@ -486,12 +494,23 @@ bool ui_speech_settings_action(int *target)
         if (action == S_IMPORT) {
             v->job.candidate_id = v->candidate; v->job.card_session = v->card_session;
             if (submit(v, SPEECH_SETTINGS_IMPORT)) v->candidate = 0;
+            else discard_import(v);
         } else if (action == S_DELETE) {
             v->job.provider = v->draft.provider; submit(v, SPEECH_SETTINGS_REMOVE);
         }
         v->redraw = true; render(v); return true;
     }
-    if (current->popup) return false;
+    if (current->popup) {
+        if (key == POPUP_CLOSE || key == NAV_BACK) {
+            popup_close();
+            if (v->candidate || v->confirmation == S_IMPORT) discard_import(v);
+            v->confirmation = 0;
+            v->redraw = true;
+            render(v);
+            return true;
+        }
+        return false;
+    }
     if (key == NAV_BACK) {
         if (v->mode == V_ROOT) return false;
         if (v->ticket) return true;

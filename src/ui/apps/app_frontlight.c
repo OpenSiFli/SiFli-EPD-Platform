@@ -276,20 +276,20 @@ void frontlight_page_process(void)
         else if (act == FL_ACT_MODE_COOL) ok = frontlight_set_mode(FRONTLIGHT_COOL);
         else if (act == FL_ACT_MODE_MIXED) ok = frontlight_set_mode(FRONTLIGHT_MIXED);
         else if (act == FL_ACT_MODE_WARM) ok = frontlight_set_mode(FRONTLIGHT_WARM);
-        else if (act == FL_ACT_PRESET_NIGHT)
+        else if (act == FL_ACT_PRESET_NIGHT || act == FL_ACT_PRESET_INDOOR || act == FL_ACT_PRESET_BRIGHT)
         {
-            ok = frontlight_set_mode(FRONTLIGHT_WARM);
-            ok = frontlight_commit(10) && ok;
-        }
-        else if (act == FL_ACT_PRESET_INDOOR)
-        {
-            ok = frontlight_set_mode(FRONTLIGHT_MIXED);
-            ok = frontlight_commit(45) && ok;
-        }
-        else if (act == FL_ACT_PRESET_BRIGHT)
-        {
-            ok = frontlight_set_mode(FRONTLIGHT_COOL);
-            ok = frontlight_commit(85) && ok;
+            uint8_t target_pct = act == FL_ACT_PRESET_NIGHT ? 10 :
+                                 act == FL_ACT_PRESET_INDOOR ? 45 : 85;
+            frontlight_mode_t target_mode = act == FL_ACT_PRESET_NIGHT ? FRONTLIGHT_WARM :
+                                            act == FL_ACT_PRESET_INDOOR ? FRONTLIGHT_MIXED : FRONTLIGHT_COOL;
+            ok = frontlight_commit(target_pct);
+            if (ok)
+            {
+                frontlight_snapshot_t after;
+                frontlight_get(&after);
+                if (after.mode_available)
+                    ok = frontlight_set_mode(target_mode);
+            }
         }
     }
 
@@ -355,16 +355,25 @@ void frontlight_page_process(void)
         epd_get_str(settings_frontlight_bright)
     };
     char sub[3][32];
-    snprintf(sub[0], sizeof(sub[0]), "10%% · %s", epd_get_str(settings_frontlight_warm));
-    snprintf(sub[1], sizeof(sub[1]), "45%% · %s", epd_get_str(settings_frontlight_mixed));
-    snprintf(sub[2], sizeof(sub[2]), "85%% · %s", epd_get_str(settings_frontlight_cool));
+    if (light.mode_available)
+    {
+        snprintf(sub[0], sizeof(sub[0]), "10%% · %s", epd_get_str(settings_frontlight_warm));
+        snprintf(sub[1], sizeof(sub[1]), "45%% · %s", epd_get_str(settings_frontlight_mixed));
+        snprintf(sub[2], sizeof(sub[2]), "85%% · %s", epd_get_str(settings_frontlight_cool));
+    }
+    else
+    {
+        snprintf(sub[0], sizeof(sub[0]), "10%%");
+        snprintf(sub[1], sizeof(sub[1]), "45%%");
+        snprintf(sub[2], sizeof(sub[2]), "85%%");
+    }
     const int p_pct[3] = {10, 45, 85};
     const frontlight_mode_t p_mode[3] = {FRONTLIGHT_WARM, FRONTLIGHT_MIXED, FRONTLIGHT_COOL};
     for (unsigned i = 0; i < 3; ++i)
     {
         text_update(lv_obj_get_child(view->preset_btns[i], 0), preset_titles[i]);
         text_update(lv_obj_get_child(view->preset_btns[i], 1), sub[i]);
-        bool match = enabled && LV_ABS(pct - p_pct[i]) <= 2 && light.mode == p_mode[i];
+        bool match = enabled && LV_ABS(pct - p_pct[i]) <= 2 && (!light.mode_available || light.mode == p_mode[i]);
         style_selectable_card(view->preset_btns[i], match, enabled, BLOOM_RADIUS_CARD);
     }
 

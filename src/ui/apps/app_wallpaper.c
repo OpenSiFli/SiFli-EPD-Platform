@@ -43,8 +43,12 @@ void wallpaper_page_process(void)
 {
     wallpaper_page_t *view = page();
     if (!view || !current->foreground || current->popup || !lv_refreshing_done()) return;
+    wallpaper_status_t status;
+    wallpaper_get_status(&status);
     int32_t bottom = LV_MIN(ui_shell_content_bottom(), lv_obj_get_height(current->screen));
-    if (!view->valid || view->locale != epd_locale_revision() || view->scale != epd_ui_scale_revision() ||
+    if (!view->valid || view->revision != status.revision || view->busy != status.busy ||
+        view->catalog_revision != app_catalog_revision() ||
+        view->locale != epd_locale_revision() || view->scale != epd_ui_scale_revision() ||
         view->bottom != bottom)
         render();
 }
@@ -209,7 +213,11 @@ static bool folder_selected(const char *path, void *context)
 static void changed(uint32_t events, void *context)
 {
     (void)events;
-    if (current == context && current->foreground) render();
+    if (current != context) return;
+    wallpaper_page_t *view = page();
+    if (!view) return;
+    view->valid = false;
+    if (current->foreground) render();
 }
 
 void wallpaper_page_create(lv_obj_t *screen)

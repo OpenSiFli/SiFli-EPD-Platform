@@ -5,6 +5,7 @@
 #include "platform/epd_locale.h"
 #include "platform/epd_keyboard.h"
 #include "platform/app_installer.h"
+#include "platform/app_sap.h"
 #include "app_service.h"
 #include "app_files.h"
 #include "file_page_index.h"
@@ -64,6 +65,12 @@ typedef struct files_view
     lv_obj_t *rows[FILE_ROWS], *icons[FILE_ROWS], *labels[FILE_ROWS], *details[FILE_ROWS];
     lv_obj_t *vol_cards[STORAGE_COUNT], *vol_titles[STORAGE_COUNT], *vol_vals[STORAGE_COUNT];
     lv_obj_t *vol_pcts[STORAGE_COUNT], *vol_bars[STORAGE_COUNT], *vol_fills[STORAGE_COUNT];
+    int32_t vol_bar_w;
+    uint32_t install_ticket;
+    app_job_result_t install_progress;
+    uint32_t install_popup_serial;
+    app_job_message_t install_result_message;
+    uint32_t install_result_serial;
     lv_obj_t *filter_bar, *filter_btns[FILE_FILTER_COUNT];
     lv_obj_t *title, *breadcrumb_btn, *breadcrumb, *empty, *previous, *next, *pager_lbl, *select_folder;
     lv_obj_t *action_sheet, *delete_btn, *rename_input, *rename_kb;
@@ -494,6 +501,9 @@ static void files_layout(files_view_t *view)
     lv_obj_set_size(view->volumes_body, lv_obj_get_width(current->screen), LV_MAX(1, bottom - volumes_top));
     int32_t card_h = epd_ui_px(164), card_gap = epd_ui_px(18);
     int32_t badge_s = epd_ui_px(56);
+    int32_t bar_w = LV_MAX(1, width - epd_ui_px(48));
+    int32_t bar_h = epd_ui_px(10);
+    view->vol_bar_w = bar_w;
     for (unsigned i = 0; i < STORAGE_COUNT; ++i)
     {
         if (!view->vol_cards[i]) continue;
@@ -507,8 +517,8 @@ static void files_layout(files_view_t *view)
         lv_obj_set_pos(view->vol_vals[i], epd_ui_px(24) + badge_s + epd_ui_px(16), epd_ui_px(26) + ui_font_title()->line_height + epd_ui_px(6));
         lv_obj_set_size(view->vol_vals[i], width - badge_s - epd_ui_px(64), ui_font_caption()->line_height);
         lv_obj_set_pos(view->vol_bars[i], epd_ui_px(24), card_h - epd_ui_px(32));
-        lv_obj_set_size(view->vol_bars[i], width - epd_ui_px(48), epd_ui_px(10));
-        lv_obj_set_height(view->vol_fills[i], epd_ui_px(10));
+        lv_obj_set_size(view->vol_bars[i], bar_w, bar_h);
+        lv_obj_set_height(view->vol_fills[i], LV_MAX(1, bar_h - 2));
     }
 
     /* Clickable Breadcrumb Pill Bar */
@@ -585,8 +595,12 @@ static void files_layout(files_view_t *view)
         lv_obj_set_pos(view->select_folder, MARGIN, list_bottom);
         lv_obj_set_size(view->select_folder, width, footer_height);
         lv_obj_t *label = lv_obj_get_child(view->select_folder, 0);
-        lv_obj_set_style_text_font(label, files_body_font(), 0);
-        lv_obj_center(label);
+        if (label)
+        {
+            lv_obj_set_style_text_font(label, files_body_font(), 0);
+            lv_obj_set_size(label, LV_MAX(1, width - epd_ui_px(24)), files_body_font()->line_height);
+            lv_obj_center(label);
+        }
     }
 }
 
@@ -691,10 +705,10 @@ static void files_render(void)
             text_update(view->vol_titles[i], i == STORAGE_SD ? epd_get_str(platform_card) : epd_get_str(platform_internal_space));
             text_update(view->vol_vals[i], val);
             text_update(lv_obj_get_child(view->vol_pcts[i], 0), pct_txt);
-            int32_t bar_w = lv_obj_get_width(view->vol_bars[i]);
-            int32_t fw = mounted ? (bar_w * (int32_t)pct / 100) : 0;
+            int32_t track_w = LV_MAX(0, view->vol_bar_w - 2);
+            int32_t fw = (mounted && pct > 0) ? (int32_t)((int64_t)track_w * pct / 100) : 0;
             object_visible(view->vol_fills[i], fw > 0);
-            lv_obj_set_width(view->vol_fills[i], LV_MAX(epd_ui_px(8), fw));
+            if (fw > 0) lv_obj_set_width(view->vol_fills[i], LV_MIN(track_w, LV_MAX(epd_ui_px(8), fw)));
         }
         view->count = STORAGE_COUNT;
     }
@@ -1111,6 +1125,87 @@ static void files_open_action_sheet(files_view_t *view, unsigned row)
     view->delete_btn = sheet_add_action_btn(sheet, pad, by, bw, btn_h, epd_get_str(files_act_delete), false, FILE_ACT_DELETE);
 }
 
+static unsigned files_progress_percent(uint64_t completed, uint64_t total)
+{
+    if (completed >= total) return 100;
+    uint64_t whole = total / 100, remainder = total % 100;
+    unsigned low = 0, high = 100;
+    while (low < high)
+    {
+        unsigned percent = (low + high + 1) / 2;
+        uint64_t threshold = whole * percent + (remainder * percent + 99) / 100;
+        if (completed >= threshold) low = percent;
+        else high = percent - 1;
+    }
+    return low;
+}
+
+static void files_install_progress_text(const app_job_result_t *progress, char *text, size_t capacity)
+{
+    const char *phase = app_installer_phase_name(progress->phase);
+    if (progress->total_bytes)
+        snprintf(text, capacity, "%s %u%%", phase,
+                 files_progress_percent(progress->completed_bytes, progress->total_bytes));
+    else
+        snprintf(text, capacity, "%s", phase);
+}
+
+static void files_install_progress_update(files_view_t *view)
+{
+    if (!view || !view->install_ticket || !current || !current->popup ||
+        current->popup_serial != view->install_popup_serial) return;
+    char text[96];
+    files_install_progress_text(&view->install_progress, text, sizeof(text));
+    if (strcmp(lv_label_get_text(current->popup_text), text)) text_update(current->popup_text, text);
+}
+
+static app_job_message_t files_package_message(app_package_status_t status)
+{
+    switch (status)
+    {
+    case APP_PACKAGE_INCOMPATIBLE: return APP_JOB_MESSAGE_INCOMPATIBLE;
+    case APP_PACKAGE_WRONG_TARGET: return APP_JOB_MESSAGE_WRONG_TARGET;
+    case APP_PACKAGE_MISSING_IMPORT: return APP_JOB_MESSAGE_MISSING_IMPORT;
+    case APP_PACKAGE_MISSING:
+    case APP_PACKAGE_IO_ERROR: return APP_JOB_MESSAGE_READ_FAILED;
+    case APP_PACKAGE_NO_MEMORY: return APP_JOB_MESSAGE_NO_MEMORY;
+    case APP_PACKAGE_INTEGRITY_ERROR: return APP_JOB_MESSAGE_VERIFY_FAILED;
+    default: return APP_JOB_MESSAGE_BAD_PACKAGE;
+    }
+}
+
+static void files_install_show_result(files_view_t *view, app_job_message_t message)
+{
+    if (!view || !current) return;
+    view->install_result_message = message;
+    popup_open(app_installer_message(message), NULL);
+    view->install_result_serial = current->popup_serial;
+}
+
+void files_process(void)
+{
+    if (!current || !current->foreground ||
+        (current->id != UI_PAGE_FILES && current->id != UI_PAGE_STORAGE &&
+         current->id != UI_PAGE_FILE_PICKER)) return;
+    files_view_t *view = current->feature;
+    if (!view || !view->install_ticket) return;
+    app_job_result_t res;
+    app_installer_result(&res);
+    if (res.ticket != view->install_ticket) return;
+    if (res.state == APP_JOB_RUNNING)
+    {
+        view->install_progress = res;
+        files_install_progress_update(view);
+        return;
+    }
+    if (res.state != APP_JOB_DONE && res.state != APP_JOB_FAILED) return;
+    view->install_ticket = 0;
+    if (current->popup && current->popup_serial == view->install_popup_serial)
+        popup_close();
+    files_render();
+    files_install_show_result(view, res.message);
+}
+
 void files_retranslate(void)
 {
     files_view_t *view = current->feature;
@@ -1121,24 +1216,31 @@ void files_retranslate(void)
         files_sheet_close(view);
     if (view->choosing && !app_catalog_refresh()) current->locale_retry = true;
     files_render();
+    files_install_progress_update(view);
     if (current->popup && view->error_popup_serial == current->popup_serial)
         text_update(current->popup_text, app_content_error(view->popup_error));
+    if (current->popup && view->install_result_serial == current->popup_serial)
+        text_update(current->popup_text, app_installer_message(view->install_result_message));
 }
 
-void files_resume(void) { files_view_t *view = current->feature; if (view) view->paused = false; files_retranslate(); }
+void files_resume(void) { files_view_t *view = current->feature; if (view) view->paused = false; files_retranslate(); files_process(); }
 void files_storage_changed(void)
 {
     files_view_t *view = current->feature;
-    if (view) { files_sheet_close(view); view->choosing = false; }
+    if (view) { view->paused = false; files_sheet_close(view); view->choosing = false; }
     if (view && view->path[0] && !strcmp(storage_path_root(view->path), STORAGE_SD_ROOT))
     {
-        snprintf(view->path, sizeof(view->path), "%s", STORAGE_SD_ROOT);
+        if (storage_available(STORAGE_SD))
+            snprintf(view->path, sizeof(view->path), "%s", STORAGE_SD_ROOT);
+        else
+            view->path[0] = '\0';
         view->first = 0;
-        if (current->popup) popup_close();
+        files_cache_reset(view);
+        if (current->popup && !view->install_ticket) popup_close();
     }
     files_render();
 }
-void storage_page_resume(void) { files_view_t *view = current->feature; if (view) view->paused = false; files_render(); }
+void storage_page_resume(void) { files_view_t *view = current->feature; if (view) view->paused = false; files_render(); files_process(); }
 void files_stop(void)
 {
     files_view_t *view = current->feature;
@@ -1189,7 +1291,7 @@ bool files_picker_open_folder(files_picker_callback_t callback, void *context)
     if (!files_picker_open(callback, context)) return false;
     files_view_t *view = active_picker;
     view->pick_folder = true;
-    view->select_folder = button_create_i18n(current->screen, MARGIN, 0, 1, 1,
+    view->select_folder = button_create_i18n(current->screen, MARGIN, 0, CONTENT_WIDTH, epd_ui_touch(56),
         LV_EXT_STR_ID(wallpaper_use_folder), FILE_PICK_FOLDER);
     files_cache_reset(view);
     for (unsigned i = 0; i < current->text_binding_count; ++i)
@@ -1456,6 +1558,7 @@ bool files_action(int *target)
 {
     files_view_t *view = current->feature;
     if (!view) return false;
+    if (view->install_ticket) return true;
     if (*target == NAV_BACK && current->popup) { popup_close(); return true; }
     if (*target == FILE_SHEET_CLOSE || (*target == NAV_BACK && view->action_sheet))
     {
@@ -1480,12 +1583,54 @@ bool files_action(int *target)
             char path[STORAGE_PATH_MAX];
             snprintf(path, sizeof(path), "%s", view->action_path);
             files_sheet_close(view);
-            storage_volume_t vol = storage_available(STORAGE_SD) ? STORAGE_SD : STORAGE_FLASH;
-            uint32_t ticket = 0;
-            if (app_installer_start_package(path, vol, &ticket))
-                epd_app_toast(epd_get_str(files_install_started), 2200);
+            if (app_installer_busy() || storage_changing() || storage_release_requested())
+            {
+                files_install_show_result(view, APP_JOB_MESSAGE_BUSY);
+                return true;
+            }
+            epd_app_entry_t entry;
+            memset(&entry, 0, sizeof(entry));
+            app_package_status_t pkg_status = app_sap_metadata(path, &entry);
+            if (pkg_status != APP_PACKAGE_OK)
+            {
+                files_install_show_result(view, files_package_message(pkg_status));
+                return true;
+            }
+            storage_volume_t existing = STORAGE_FLASH;
+            storage_lock();
+            bool installed = storage_app_locate(entry.id, &existing);
+            storage_unlock();
+            storage_volume_t vol;
+            if (installed)
+                vol = existing;
+            else if (app_catalog_is_system_app(entry.id))
+                vol = STORAGE_FLASH;
+            else if (app_installer_volume_ready(STORAGE_SD))
+                vol = STORAGE_SD;
             else
+                vol = STORAGE_FLASH;
+            uint32_t ticket = 0;
+            if (!app_installer_start_package(path, vol, &ticket))
+            {
                 popup_open_i18n(LV_EXT_STR_ID(platform_operation_failed), NULL);
+                return true;
+            }
+            app_job_result_t res;
+            app_installer_result(&res);
+            if (res.ticket == ticket && (res.state == APP_JOB_DONE || res.state == APP_JOB_FAILED))
+            {
+                files_render();
+                files_install_show_result(view, res.message);
+                return true;
+            }
+            view->install_ticket = ticket;
+            view->install_progress = (res.ticket == ticket && res.state == APP_JOB_RUNNING) ? res :
+                (app_job_result_t){.ticket = ticket, .state = APP_JOB_RUNNING, .phase = APP_JOB_PHASE_PREPARING};
+            char text[96];
+            files_install_progress_text(&view->install_progress, text, sizeof(text));
+            popup_open(text, NULL);
+            view->install_popup_serial = current->popup_serial;
+            object_visible(current->popup_button, false);
             return true;
         }
         if (*target == FILE_ACT_WALLPAPER)

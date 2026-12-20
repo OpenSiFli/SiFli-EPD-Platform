@@ -844,6 +844,7 @@ void launcher_process(void)
     {
         page_retranslate();
         settings_process();
+        files_process();
         portal_page_process();
         if (current && current->foreground && current->id == UI_PAGE_OOBE) ui_oobe_process();
     }
@@ -858,6 +859,7 @@ uint32_t launcher_next_delay(uint32_t delay)
 {
     if (!initialized || !current || !current->foreground || board_power_pending()) return delay;
     if (pending_page != NAV_IDLE) return 0u;
+    if (current->id == UI_PAGE_HOME) delay = home_next_delay(delay);
     if (current->id == UI_PAGE_OOBE) delay = LV_MIN(delay, 1000u);
     return settings_next_delay(delay);
 }
@@ -930,8 +932,8 @@ bool launcher_storage_process(void)
             switch (current->id)
             {
             case UI_PAGE_HOME: home_resume(); break;
-            case UI_PAGE_FILES: files_storage_changed(); break;
-            case UI_PAGE_STORAGE: storage_page_resume(); break;
+            case UI_PAGE_FILES:
+            case UI_PAGE_STORAGE: files_storage_changed(); break;
             case UI_PAGE_APP_INSTALL:
             case UI_PAGE_APP_UNINSTALL:
             case UI_PAGE_APP_SETTINGS: app_list_storage_changed(); break;
