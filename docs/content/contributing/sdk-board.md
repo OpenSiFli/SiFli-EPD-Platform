@@ -41,7 +41,7 @@ python tools/prepare_build.py
 | --- | --- |
 | **主控与内存** | SF32LB57GYD7N6；16 MiB Flash、16 MiB PSRAM（HCPU 13.5 MiB / ACPU 2.5 MiB）、HCPU 445.75 KiB SRAM / ACPU 64 KiB SRAM。 |
 | **墨水屏与电源** | E0470A03 面板（684×1216，16 灰阶），电源管理芯片 TPS65185 通过 I²C 读取 PG 就绪状态。 |
-| **电池与电量计** | 505060 锂电池（2000 mAh，4.20 V 充电截止 / 3.40 V 放电截止），由 `src/boards/battery/battery_table_505060.c` 提供 101 点充放电查表曲线（0.1 mV 精度）；`battery_epd.c` 在 USB 接入、充电芯片截止且电压 ≥ 4100 mV 时执行硬件满电 100% 校准。 |
+| **电池与电量计** | 505060 锂电池（2000 mAh，4.20 V 充电截止 / 3.40 V 放电截止），由 `src/boards/battery/battery_table_505060.c` 提供 101 点充放电查表曲线（0.1 mV 精度）；`battery_epd.c` 搭配 `battery_full_latch.h` 针对 LP4056HSPF 回充迟滞实现满电 100% 锁存与滞回（停充边沿 ≥ 4000 mV 或 USB 接入未充 ≥ 4050 mV 锁存 100%，跌破 3980 mV、拔线或复充时释放）。 |
 | **触摸屏（FT5446）** | I²C2 时钟 `PA04`、数据 `PA03`、中断 `PA02`、复位 `PA01`、供电控制 `PA05`（`CTP_3.3V`）。 |
 | **TF 卡槽（SDMMC2）** | `PA51` 检测插卡，`PA52` 高电平控制 3.3 V 卡槽供电；固件在探测与插卡时上电，空槽或卸载释放完成后断电。 |
 | **无线与 USB** | AIC8800D40-N Wi-Fi、LCPU 蓝牙（音频/PAN）、CherryUSB 原生 USB TF 卡读卡器、UART1（1000000 8N1）烧录与日志。 |
