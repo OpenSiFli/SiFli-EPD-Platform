@@ -56,6 +56,7 @@ bool epd_cloud_is_configured(void);
 /** User privacy toggle ("匿名诊断与统计"). Persisted to /flash/system/cloud_prefs.json. */
 bool epd_cloud_telemetry_enabled(void);
 bool epd_cloud_set_telemetry_enabled(bool enabled);
+void epd_cloud_reload_prefs(void);
 
 /** Current firmware monotonic version code (EPD_FW_VERSION_CODE_VAL). */
 uint32_t epd_cloud_fw_version_code(void);

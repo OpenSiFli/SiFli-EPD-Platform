@@ -330,13 +330,14 @@ static bool sample(bool sample_voltage)
     }
     else
     {
+        bool charge_recovered = !prev_charge_valid;
         bool edge_changed = prev_charge_valid &&
             (next.usb_present != prev_usb_present || next.charging != prev_charging);
         battery_full_latch_observe_status(&full_latch, true, next.usb_present, next.charging);
         prev_charge_valid = true;
         prev_usb_present = next.usb_present;
         prev_charging = next.charging;
-        if (!sample_voltage && edge_changed) sample_voltage = true;
+        if (!sample_voltage && (charge_recovered || edge_changed)) sample_voltage = true;
     }
     if (!sample_voltage)
     {

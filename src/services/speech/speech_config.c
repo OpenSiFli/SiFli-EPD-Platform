@@ -145,10 +145,6 @@ epd_speech_error_t speech_config_validate(const speech_config_t *c)
 static bool build_eval_speech_config(speech_config_t *out)
 {
     if (!epd_eval_is_active()) return false;
-    bool any = false;
-    for (int i = 1; i < (int)SPEECH_PROVIDER_COUNT; ++i)
-        if (epd_eval_speech_has_provider(i)) { any = true; break; }
-    if (!any) return false;
 
     speech_config_defaults(out);
     out->revision = 0x40000000u + epd_eval_revision();

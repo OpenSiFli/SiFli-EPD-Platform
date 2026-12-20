@@ -4,6 +4,8 @@
 #include "epd_json.h"
 #include "epd_memory.h"
 #include "epd_memory_manager.h"
+#include "ai_internal.h"
+#include "speech_internal.h"
 #include "storage.h"
 #include "mem_section.h"
 #include <cJSON.h>
@@ -238,6 +240,78 @@ static void load_prefs_locked(void)
     epd_app_free(buf);
 }
 
+static void reconcile_prefs_locked(eval_payload_t *d)
+{
+    if (!d) return;
+
+    /* 1. Ensure default AI profile points to a delivered profile. */
+    bool def_ok = false;
+    for (uint32_t i = 0; i < d->ai_count; ++i)
+    {
+        if (strcmp(d->ai[i].id, d->prefs.ai_default_profile) == 0)
+        {
+            def_ok = true;
+            break;
+        }
+    }
+    if (!def_ok)
+    {
+        bool bundle_def_ok = false;
+        if (d->ai_bundle_default[0])
+        {
+            for (uint32_t i = 0; i < d->ai_count; ++i)
+            {
+                if (strcmp(d->ai[i].id, d->ai_bundle_default) == 0)
+                {
+                    bundle_def_ok = true;
+                    break;
+                }
+            }
+        }
+        if (bundle_def_ok)
+            copy_str(d->prefs.ai_default_profile, sizeof(d->prefs.ai_default_profile), d->ai_bundle_default);
+        else if (d->ai_count > 0)
+            copy_str(d->prefs.ai_default_profile, sizeof(d->prefs.ai_default_profile), d->ai[0].id);
+        else
+            d->prefs.ai_default_profile[0] = '\0';
+    }
+
+    /* 2. Ensure each selected model still exists in its matched profile. */
+    for (uint32_t i = 0; i < EPD_EVAL_MAX_AI_PROFILES; ++i)
+    {
+        if (i >= d->ai_count)
+        {
+            d->prefs.ai_selected_model[i][0] = '\0';
+            continue;
+        }
+        if (!d->prefs.ai_selected_model[i][0]) continue;
+        bool model_ok = false;
+        for (uint8_t m = 0; m < d->ai[i].model_count; ++m)
+        {
+            if (strcmp(d->ai[i].models[m], d->prefs.ai_selected_model[i]) == 0)
+            {
+                model_ok = true;
+                break;
+            }
+        }
+        if (!model_ok) d->prefs.ai_selected_model[i][0] = '\0';
+    }
+
+    /* 3. Clear stale speech defaults pointing to removed providers (preserve "none"). */
+    if (d->prefs.speech_default_asr[0] && strcmp(d->prefs.speech_default_asr, "none") != 0)
+    {
+        int idx = speech_name_to_idx(d->prefs.speech_default_asr);
+        if (idx < 1 || idx > 2 || !d->speech[idx].delivered)
+            d->prefs.speech_default_asr[0] = '\0';
+    }
+    if (d->prefs.speech_default_tts[0] && strcmp(d->prefs.speech_default_tts, "none") != 0)
+    {
+        int idx = speech_name_to_idx(d->prefs.speech_default_tts);
+        if (idx < 1 || idx > 3 || !d->speech[idx].delivered)
+            d->prefs.speech_default_tts[0] = '\0';
+    }
+}
+
 static bool parse_bundle_locked(const char *json_text, size_t len, uint32_t fallback_ver)
 {
     cJSON *root = NULL;
@@ -261,10 +335,22 @@ static bool parse_bundle_locked(const char *json_text, size_t len, uint32_t fall
     const cJSON *bundle = cJSON_GetObjectItemCaseSensitive(root, "bundle");
     if (!cJSON_IsObject(bundle)) bundle = root;
 
+    /* Snapshot prior AI model selections keyed by profile ID before replacing d->ai. */
+    uint32_t prev_ai_count = d->ai_count;
+    if (prev_ai_count > EPD_EVAL_MAX_AI_PROFILES) prev_ai_count = EPD_EVAL_MAX_AI_PROFILES;
+    char prev_ids[EPD_EVAL_MAX_AI_PROFILES][32];
+    char prev_models[EPD_EVAL_MAX_AI_PROFILES][64];
+    for (uint32_t i = 0; i < prev_ai_count; ++i)
+    {
+        copy_str(prev_ids[i], sizeof(prev_ids[i]), d->ai[i].id);
+        copy_str(prev_models[i], sizeof(prev_models[i]), d->prefs.ai_selected_model[i]);
+    }
+
     /* Clear credential fields while preserving user prefs across key rotations. */
     d->ai_count = 0;
     memset(d->ai, 0, sizeof(d->ai));
     d->ai_bundle_default[0] = '\0';
+    memset(d->prefs.ai_selected_model, 0, sizeof(d->prefs.ai_selected_model));
     memset(d->speech, 0, sizeof(d->speech));
     d->speech_bundle_asr = 0;
     d->speech_bundle_tts = 0;
@@ -415,19 +501,23 @@ static bool parse_bundle_locked(const char *json_text, size_t len, uint32_t fall
 
     epd_json_delete(root);
 
-    /* Ensure default AI profile still points to a delivered profile. */
-    bool def_ok = false;
-    for (uint32_t i = 0; i < d->ai_count; ++i)
-        if (strcmp(d->ai[i].id, d->prefs.ai_default_profile) == 0) { def_ok = true; break; }
-    if (!def_ok)
+    /* Load persisted prefs (keyed by profile ID) before validating against the new bundle. */
+    load_prefs_locked();
+
+    /* Overlay prior in-memory model selections matched by profile ID (not stale slot index). */
+    for (uint32_t i = 0; i < d->ai_count && i < EPD_EVAL_MAX_AI_PROFILES; ++i)
     {
-        if (d->ai_bundle_default[0])
-            copy_str(d->prefs.ai_default_profile, sizeof(d->prefs.ai_default_profile), d->ai_bundle_default);
-        else if (d->ai_count > 0)
-            copy_str(d->prefs.ai_default_profile, sizeof(d->prefs.ai_default_profile), d->ai[0].id);
-        else
-            d->prefs.ai_default_profile[0] = '\0';
+        for (uint32_t k = 0; k < prev_ai_count; ++k)
+        {
+            if (prev_ids[k][0] && prev_models[k][0] && strcmp(d->ai[i].id, prev_ids[k]) == 0)
+            {
+                copy_str(d->prefs.ai_selected_model[i], sizeof(d->prefs.ai_selected_model[i]), prev_models[k]);
+                break;
+            }
+        }
     }
+
+    reconcile_prefs_locked(d);
 
     s_eval.config_version = ver;
     s_eval.status = EPD_EVAL_APPROVED;
@@ -455,8 +545,7 @@ void epd_eval_init(void)
         if (epd_device_decrypt_file(EVAL_CREDS_PATH, EVAL_SALT, plain, EVAL_MAX_JSON - 1u, &len) && len > 0)
         {
             plain[len] = '\0';
-            if (parse_bundle_locked(plain, len, 1u))
-                load_prefs_locked();
+            (void)parse_bundle_locked(plain, len, 1u);
         }
         memset(plain, 0, EVAL_MAX_JSON);
         epd_app_free(plain);
@@ -528,7 +617,6 @@ bool epd_eval_apply_bundle_json(const char *bundle_json, size_t json_len, uint32
     bool ok = parse_bundle_locked(wrapped, wn, config_version);
     if (ok)
     {
-        load_prefs_locked();
         storage_lock();
         mkdir("/flash/system", 0755);
         storage_unlock();
@@ -536,6 +624,12 @@ bool epd_eval_apply_bundle_json(const char *bundle_json, size_t json_len, uint32
         save_prefs_locked();
     }
     rt_mutex_release(&s_eval.lock);
+
+    if (ok)
+    {
+        speech_config_changed(NULL, NULL);
+        ai_config_changed(NULL, NULL);
+    }
 
     memset(wrapped, 0, wrap_cap);
     epd_app_free(wrapped);
@@ -558,6 +652,9 @@ void epd_eval_clear(void)
     s_eval.revision++;
     rt_mutex_release(&s_eval.lock);
 
+    speech_config_changed(NULL, NULL);
+    ai_config_changed(NULL, NULL);
+
     epd_device_secure_delete_file(EVAL_CREDS_PATH);
     storage_lock();
     unlink(EVAL_PREFS_PATH);
@@ -573,8 +670,11 @@ uint32_t epd_eval_revision(void)
 
 size_t epd_eval_ai_profile_count(void)
 {
-    if (!s_eval_zeroed || !s_eval.active || !s_eval.d) return 0;
-    return s_eval.d->ai_count;
+    if (!s_eval_zeroed) return 0;
+    rt_mutex_take(&s_eval.lock, RT_WAITING_FOREVER);
+    size_t count = (s_eval.active && s_eval.d) ? s_eval.d->ai_count : 0u;
+    rt_mutex_release(&s_eval.lock);
+    return count;
 }
 
 bool epd_eval_ai_get_profile(size_t index, epd_eval_ai_profile_t *out)
@@ -703,10 +803,22 @@ bool epd_eval_ai_set_selected_model(const char *profile_id, const char *model)
         {
             if (strcmp(s_eval.d->ai[i].id, profile_id) == 0)
             {
-                copy_str(s_eval.d->prefs.ai_selected_model[i], sizeof(s_eval.d->prefs.ai_selected_model[i]), model);
-                save_prefs_locked();
-                s_eval.revision++;
-                ok = true;
+                bool model_valid = false;
+                for (uint8_t m = 0; m < s_eval.d->ai[i].model_count; ++m)
+                {
+                    if (strcmp(s_eval.d->ai[i].models[m], model) == 0)
+                    {
+                        model_valid = true;
+                        break;
+                    }
+                }
+                if (model_valid)
+                {
+                    copy_str(s_eval.d->prefs.ai_selected_model[i], sizeof(s_eval.d->prefs.ai_selected_model[i]), model);
+                    save_prefs_locked();
+                    s_eval.revision++;
+                    ok = true;
+                }
                 break;
             }
         }
@@ -719,8 +831,11 @@ bool epd_eval_ai_set_selected_model(const char *profile_id, const char *model)
 
 bool epd_eval_speech_has_provider(int provider_idx)
 {
-    if (!s_eval_zeroed || !s_eval.active || !s_eval.d || provider_idx < 1 || provider_idx > 3) return false;
-    return s_eval.d->speech[provider_idx].delivered;
+    if (!s_eval_zeroed || provider_idx < 1 || provider_idx > 3) return false;
+    rt_mutex_take(&s_eval.lock, RT_WAITING_FOREVER);
+    bool has = s_eval.active && s_eval.d && s_eval.d->speech[provider_idx].delivered;
+    rt_mutex_release(&s_eval.lock);
+    return has;
 }
 
 bool epd_eval_speech_get_provider(int provider_idx, epd_eval_speech_provider_t *out)
@@ -735,10 +850,10 @@ bool epd_eval_speech_get_provider(int provider_idx, epd_eval_speech_provider_t *
 
 int epd_eval_speech_get_default_asr(void)
 {
-    if (!s_eval_zeroed || !s_eval.active) return 0;
+    if (!s_eval_zeroed) return 0;
     rt_mutex_take(&s_eval.lock, RT_WAITING_FOREVER);
     int idx = 0;
-    if (s_eval.d)
+    if (s_eval.active && s_eval.d)
     {
         if (strcmp(s_eval.d->prefs.speech_default_asr, "none") == 0) idx = 0;
         else
@@ -755,10 +870,10 @@ int epd_eval_speech_get_default_asr(void)
 
 int epd_eval_speech_get_default_tts(void)
 {
-    if (!s_eval_zeroed || !s_eval.active) return 0;
+    if (!s_eval_zeroed) return 0;
     rt_mutex_take(&s_eval.lock, RT_WAITING_FOREVER);
     int idx = 0;
-    if (s_eval.d)
+    if (s_eval.active && s_eval.d)
     {
         if (strcmp(s_eval.d->prefs.speech_default_tts, "none") == 0) idx = 0;
         else
@@ -852,9 +967,11 @@ static bool caller_is_weather_or_system(void)
 
 bool epd_eval_is_weather_managed(void)
 {
-    if (!s_eval_zeroed || !s_eval.active || !s_eval.d) return false;
-    if (!caller_is_weather_or_system()) return false;
-    return s_eval.d->weather.delivered;
+    if (!s_eval_zeroed || !caller_is_weather_or_system()) return false;
+    rt_mutex_take(&s_eval.lock, RT_WAITING_FOREVER);
+    bool managed = s_eval.active && s_eval.d && s_eval.d->weather.delivered;
+    rt_mutex_release(&s_eval.lock);
+    return managed;
 }
 RTM_EXPORT(epd_eval_is_weather_managed);
 

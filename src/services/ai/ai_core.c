@@ -131,16 +131,19 @@ void ai_config_changed(const ai_config_t *previous, const ai_config_t *next)
     ai_config_watch_t watch = config_watch;
     rt_hw_interrupt_enable(level);
     if (!watch.registered || watch.cancelled) return;
-    /* Both snapshots remain immutable while the config writer owns its lock.
-     * Scan outside the interrupt guard; retain no request or profile pointers. */
-    const ai_profile_t *before = watch_profile(previous, watch.profile);
-    const ai_profile_t *after = watch_profile(next, watch.profile);
-    bool granted = false;
-    for (size_t i = 0; i < next->grant_count; ++i)
-        if (!strcmp(next->grants[i].app, watch.app) && !strcmp(next->grants[i].profile, watch.profile))
-        { granted = true; break; }
-    if (after && after->public.enabled && granted &&
-        (!before || before->public.identity_revision == after->public.identity_revision)) return;
+    if (previous && next)
+    {
+        /* Both snapshots remain immutable while the config writer owns its lock.
+         * Scan outside the interrupt guard; retain no request or profile pointers. */
+        const ai_profile_t *before = watch_profile(previous, watch.profile);
+        const ai_profile_t *after = watch_profile(next, watch.profile);
+        bool granted = false;
+        for (size_t i = 0; i < next->grant_count; ++i)
+            if (!strcmp(next->grants[i].app, watch.app) && !strcmp(next->grants[i].profile, watch.profile))
+            { granted = true; break; }
+        if (after && after->public.enabled && granted &&
+            (!before || before->public.identity_revision == after->public.identity_revision)) return;
+    }
     level = rt_hw_interrupt_disable();
     if (config_watch.registered && config_watch.serial == watch.serial)
         config_watch.cancelled = true;

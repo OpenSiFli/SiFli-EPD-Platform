@@ -387,9 +387,14 @@ static void input_worker(void *argument)
     {
         if (input_cancelled(s)) input_fail(s, EPD_SPEECH_CANCELLED);
         if (s->error || !backlog_ok(s)) break;
+        rt_base_t ts_level = rt_hw_interrupt_disable();
+        bool ready = s->ready;
+        bool finish = s->finish;
+        uint32_t ref = s->samples ? s->last_callback : s->ready_at;
         uint32_t now = speech_now_ms();
-        if ((!s->ready && now - opened_ms > 1000u) ||
-            (s->ready && !s->finish && now - (s->samples ? s->last_callback : s->ready_at) > 200u))
+        rt_hw_interrupt_enable(ts_level);
+        if ((!ready && (int32_t)(now - opened_ms) > 1000) ||
+            (ready && !finish && (int32_t)(now - ref) > 200))
         { input_fail(s, EPD_SPEECH_INPUT_OVERRUN); break; }
         if (s->finish && s->client)
         {

@@ -590,15 +590,16 @@ bool speech_flush(void) { speech_stop_all(); return speech_idle(); }
 void speech_config_changed(const speech_config_t *old, const speech_config_t *next)
 {
     (void)old;
-    if (!initialized || !next) return;
+    if (!initialized) return;
     speech_lock();
     for (unsigned p = 1; p < SPEECH_PROVIDER_COUNT; ++p)
-        if (!next->accounts[p].enabled || !next->accounts[p].secret[0]) ++revocations[p];
+        if (!next || !next->accounts[p].enabled || !next->accounts[p].secret[0]) ++revocations[p];
     for (unsigned i = 0; i < 2; ++i) {
         speech_session_t *s = sessions[i];
         if (!s || s->completed) continue;
         speech_provider_t p = s->account.provider;
-        if ((unsigned)p >= SPEECH_PROVIDER_COUNT || !next->accounts[p].enabled || !next->accounts[p].secret[0]) {
+        if ((unsigned)p >= SPEECH_PROVIDER_COUNT || !next ||
+            !next->accounts[p].enabled || !next->accounts[p].secret[0]) {
             s->cancelled = true; s->view.reason = EPD_SPEECH_SERVICE_ERROR;
             s->failure.error = EPD_SPEECH_NOT_CONFIGURED;
             speech_output_wake(s);

@@ -389,6 +389,7 @@ typedef enum
 typedef struct
 {
     struct rt_mutex lock;
+    struct rt_mutex reg_lock;
     struct rt_work init_work;
     struct rt_work adv_work;
     struct rt_work kbd_release_work;
@@ -469,6 +470,7 @@ static bt_hid_state_t *bt_hid_ensure_state(void)
     if (s)
     {
         rt_mutex_init(&s->lock, "bt_hid", RT_IPC_FLAG_PRIO);
+        rt_mutex_init(&s->reg_lock, "bt_hreg", RT_IPC_FLAG_PRIO);
         rt_work_init(&s->init_work, bt_hid_init_work_fn, s);
         rt_work_init(&s->adv_work, bt_hid_adv_work_fn, s);
         rt_work_init(&s->kbd_release_work, bt_hid_kbd_release_fn, s);
@@ -491,6 +493,7 @@ static bt_hid_state_t *bt_hid_ensure_state(void)
     if (s)
     {
         epd_memory_owner_t p2 = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
+        rt_mutex_detach(&s->reg_lock);
         rt_mutex_detach(&s->lock);
         rt_free(s);
         epd_memory_owner_leave_trusted(p2);
@@ -604,13 +607,18 @@ static uint8_t bt_hid_hids_set_cbk(uint8_t conn_idx, sibles_set_cbk_t *para)
     bt_hid_state_t *s = g_bt_hid;
     if (!s || !para || !para->value) return 0;
 
+    bool log_proto = false;
+    uint8_t proto_val = 1u;
+
+    rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
     switch (para->idx)
     {
     case HIDS_IDX_PROTO_MODE_VAL:
         if (para->len >= 1)
         {
             s->protocol_mode = para->value[0] ? 1u : 0u;
-            LOG_I("HID protocol mode=%u", (unsigned)s->protocol_mode);
+            proto_val = s->protocol_mode;
+            log_proto = true;
         }
         break;
     case HIDS_IDX_CTRL_PT_VAL:
@@ -646,6 +654,10 @@ static uint8_t bt_hid_hids_set_cbk(uint8_t conn_idx, sibles_set_cbk_t *para)
     default:
         break;
     }
+    rt_mutex_release(&s->lock);
+
+    if (log_proto)
+        LOG_I("HID protocol mode=%u", (unsigned)proto_val);
     return 0;
 }
 
@@ -655,6 +667,12 @@ static uint8_t bt_hid_adv_event_cb(uint8_t event, void *context, void *data)
     bt_hid_state_t *s = g_bt_hid;
     if (!s) return 0;
 
+    bool need_stop = false;
+    bool need_adv_work = false;
+    bool start_ok = false;
+    uint8_t err_status = 255u;
+
+    rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
     switch (event)
     {
     case SIBLES_ADV_EVT_ADV_STARTED:
@@ -662,19 +680,19 @@ static uint8_t bt_hid_adv_event_cb(uint8_t event, void *context, void *data)
         sibles_adv_evt_startted_t *evt = (sibles_adv_evt_startted_t *)data;
         if (evt && evt->status == HL_ERR_NO_ERROR)
         {
+            start_ok = true;
             s->adv_state = BT_HID_ADV_STARTED;
-            LOG_I("BLE HID adv started");
             /* If caller stopped or sleep started while starting, stop immediately. */
             if (!s->adv_wanted || !s->acquired || s->suspending ||
                 s->conn_idx != INVALID_CONN_IDX || !btpan_is_bluetooth_allowed())
             {
                 s->adv_state = BT_HID_ADV_STOPPING;
-                sibles_advertising_stop(g_bt_hid_adv_ctx);
+                need_stop = true;
             }
         }
         else
         {
-            LOG_W("BLE HID adv start failed status=%u", evt ? (unsigned)evt->status : 255u);
+            err_status = evt ? evt->status : 255u;
             s->adv_state = BT_HID_ADV_UNINIT;
             s->adv_initialized = false;
             s->adv_wanted = false;
@@ -689,7 +707,7 @@ static uint8_t bt_hid_adv_event_cb(uint8_t event, void *context, void *data)
         if (s->adv_wanted && s->acquired && !s->suspending &&
             s->conn_idx == INVALID_CONN_IDX && btpan_is_bluetooth_allowed())
         {
-            rt_work_submit(&s->adv_work, 0);
+            need_adv_work = true;
         }
         break;
     }
@@ -703,6 +721,28 @@ static uint8_t bt_hid_adv_event_cb(uint8_t event, void *context, void *data)
     default:
         break;
     }
+    rt_mutex_release(&s->lock);
+
+    if (event == SIBLES_ADV_EVT_ADV_STARTED)
+    {
+        if (start_ok) LOG_I("BLE HID adv started");
+        else LOG_W("BLE HID adv start failed status=%u", (unsigned)err_status);
+    }
+    if (need_stop)
+    {
+        epd_memory_owner_t prev = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
+        uint8_t ret = sibles_advertising_stop(g_bt_hid_adv_ctx);
+        epd_memory_owner_leave_trusted(prev);
+        if (ret != SIBLES_ADV_NO_ERR)
+        {
+            rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
+            if (s->adv_state == BT_HID_ADV_STOPPING)
+                s->adv_state = BT_HID_ADV_READY;
+            rt_mutex_release(&s->lock);
+        }
+    }
+    if (need_adv_work)
+        rt_work_submit(&s->adv_work, 0);
     return 0;
 }
 
@@ -796,66 +836,98 @@ static bool bt_hid_configure_adv_sys(bt_hid_state_t *s, const char *name, bool u
     return ret == SIBLES_ADV_NO_ERR;
 }
 
-static void bt_hid_register_services_sys(bt_hid_state_t *s)
+static void bt_hid_ensure_services_registered(bt_hid_state_t *s)
 {
-    if (s->services_registered) return;
+    /* Serialize GATT registration via reg_lock (never acquired by BLE event callbacks)
+     * so blocking sibles_register_svc() / ble_bass_init() never hold s->lock. */
+    rt_mutex_take(&s->reg_lock, RT_WAITING_FOREVER);
 
-    /* 1. Derive and install deterministic Static Random Address distinct from Classic BT MAC. */
-    bd_addr_t pub_addr;
-    memset(&pub_addr, 0, sizeof(pub_addr));
-    if (ble_get_public_address(&pub_addr) == HL_ERR_NO_ERROR)
+    rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
+    s->ble_ready = true;
+    bool already = s->services_registered;
+    sibles_hdl dis_hdl = s->dis_hdl;
+    sibles_hdl hids_hdl = s->hids_hdl;
+    rt_mutex_release(&s->lock);
+
+    if (!already)
     {
-        bt_hid_derive_static_random_addr(pub_addr.addr, s->local_addr);
-    }
-    else
-    {
-        static const uint8_t k_fallback[6] = {0x57u, 0x45u, 0x50u, 0x44u, 0x48u, 0xC1u};
-        memcpy(s->local_addr, k_fallback, 6);
-    }
-    bt_hid_random_addr_t req;
-    req.addr_type = 1u;
-    memcpy(req.addr, s->local_addr, BD_ADDR_LEN);
-    sibles_set_random_addr(0u, (uint8_t *)&req);
+        uint8_t local_addr[BD_ADDR_LEN];
+        epd_memory_owner_t prev = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
 
-    /* 2. Register Device Information Service (0x180A). */
-    sibles_register_svc_t dis_svc;
-    memset(&dis_svc, 0, sizeof(dis_svc));
-    dis_svc.uuid = ATT_SVC_DEVICE_INFO;
-    dis_svc.att_db = g_dis_att_db;
-    dis_svc.num_entry = DIS_ATT_NB;
-    dis_svc.sec_lvl = PERM(SVC_AUTH, NO_AUTH) | PERM(SVC_UUID_LEN, UUID_16);
-    s->dis_hdl = sibles_register_svc(&dis_svc);
-    if (s->dis_hdl)
-        sibles_register_cbk(s->dis_hdl, bt_hid_dis_get_cbk, bt_hid_dis_set_cbk);
+        /* 1. Derive and install deterministic Static Random Address distinct from Classic BT MAC. */
+        bd_addr_t pub_addr;
+        memset(&pub_addr, 0, sizeof(pub_addr));
+        if (ble_get_public_address(&pub_addr) == HL_ERR_NO_ERROR)
+        {
+            bt_hid_derive_static_random_addr(pub_addr.addr, local_addr);
+        }
+        else
+        {
+            static const uint8_t k_fallback[6] = {0x57u, 0x45u, 0x50u, 0x44u, 0x48u, 0xC1u};
+            memcpy(local_addr, k_fallback, 6);
+        }
+        bt_hid_random_addr_t req;
+        req.addr_type = 1u;
+        memcpy(req.addr, local_addr, BD_ADDR_LEN);
+        sibles_set_random_addr(0u, (uint8_t *)&req);
 
-    /* 3. Register Battery Service (0x180F). */
-    int pct = battery_get_percentage();
-    if (pct < 0 || pct > 100) pct = 100;
-    ble_bass_init(bt_hid_bass_cbk, (uint8_t)pct);
+        /* 2. Register Device Information Service (0x180A) and Battery Service (0x180F). */
+        if (!dis_hdl)
+        {
+            sibles_register_svc_t dis_svc;
+            memset(&dis_svc, 0, sizeof(dis_svc));
+            dis_svc.uuid = ATT_SVC_DEVICE_INFO;
+            dis_svc.att_db = g_dis_att_db;
+            dis_svc.num_entry = DIS_ATT_NB;
+            dis_svc.sec_lvl = PERM(SVC_AUTH, NO_AUTH) | PERM(SVC_UUID_LEN, UUID_16);
+            dis_hdl = sibles_register_svc(&dis_svc);
+            if (dis_hdl)
+                sibles_register_cbk(dis_hdl, bt_hid_dis_get_cbk, bt_hid_dis_set_cbk);
 
-    /* 4. Register HID Service (0x1812). */
-    sibles_register_svc_t hids_svc;
-    memset(&hids_svc, 0, sizeof(hids_svc));
-    hids_svc.uuid = ATT_SVC_HID;
-    hids_svc.att_db = g_hids_att_db;
-    hids_svc.num_entry = HIDS_ATT_NB;
-    hids_svc.sec_lvl = PERM(SVC_AUTH, NO_AUTH) | PERM(SVC_UUID_LEN, UUID_16);
-    s->hids_hdl = sibles_register_svc(&hids_svc);
-    if (s->hids_hdl)
-    {
-        sibles_register_cbk(s->hids_hdl, bt_hid_hids_get_cbk, bt_hid_hids_set_cbk);
-        s->services_registered = true;
-        LOG_I("BLE HOGP services ready (LE addr %02X:%02X:%02X:%02X:%02X:%02X)",
-              s->local_addr[5], s->local_addr[4], s->local_addr[3],
-              s->local_addr[2], s->local_addr[1], s->local_addr[0]);
+            int pct = battery_get_percentage();
+            if (pct < 0 || pct > 100) pct = 100;
+            ble_bass_init(bt_hid_bass_cbk, (uint8_t)pct);
+        }
+
+        /* 3. Register HID Service (0x1812). */
+        if (!hids_hdl)
+        {
+            sibles_register_svc_t hids_svc;
+            memset(&hids_svc, 0, sizeof(hids_svc));
+            hids_svc.uuid = ATT_SVC_HID;
+            hids_svc.att_db = g_hids_att_db;
+            hids_svc.num_entry = HIDS_ATT_NB;
+            hids_svc.sec_lvl = PERM(SVC_AUTH, NO_AUTH) | PERM(SVC_UUID_LEN, UUID_16);
+            hids_hdl = sibles_register_svc(&hids_svc);
+            if (hids_hdl)
+                sibles_register_cbk(hids_hdl, bt_hid_hids_get_cbk, bt_hid_hids_set_cbk);
+        }
+
+        epd_memory_owner_leave_trusted(prev);
+
+        uint8_t bonds = bt_hid_count_bonds();
+        rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
+        memcpy(s->local_addr, local_addr, BD_ADDR_LEN);
+        s->dis_hdl = dis_hdl;
+        s->hids_hdl = hids_hdl;
+        if (hids_hdl) s->services_registered = true;
+        s->bond_count = bonds;
+        ++s->revision;
+        rt_mutex_release(&s->lock);
+
+        if (hids_hdl)
+        {
+            LOG_I("BLE HOGP services ready (LE addr %02X:%02X:%02X:%02X:%02X:%02X)",
+                  local_addr[5], local_addr[4], local_addr[3],
+                  local_addr[2], local_addr[1], local_addr[0]);
+        }
+        else
+        {
+            LOG_E("BLE HOGP HIDS register failed");
+        }
     }
-    else
-    {
-        LOG_E("BLE HOGP HIDS register failed");
-    }
 
-    s->bond_count = bt_hid_count_bonds();
-    ++s->revision;
+    rt_mutex_release(&s->reg_lock);
 }
 
 static void bt_hid_init_work_fn(struct rt_work *work, void *work_data)
@@ -864,11 +936,9 @@ static void bt_hid_init_work_fn(struct rt_work *work, void *work_data)
     bt_hid_state_t *s = (bt_hid_state_t *)work_data;
     if (!s) return;
 
+    bt_hid_ensure_services_registered(s);
+
     rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
-    epd_memory_owner_t prev = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
-    s->ble_ready = true;
-    bt_hid_register_services_sys(s);
-    epd_memory_owner_leave_trusted(prev);
     bool need_adv = s->adv_wanted && s->acquired && !s->suspending &&
                     s->conn_idx == INVALID_CONN_IDX && btpan_is_bluetooth_allowed();
     rt_mutex_release(&s->lock);
@@ -1070,13 +1140,27 @@ static int bt_hid_ble_event_handler(uint16_t event_id, uint8_t *data, uint16_t l
         if (!ind) break;
         /* Only track slave (peripheral) links for HID remote. */
         if (ind->role != 1u) break;
+
+        bool enc = (connection_manager_get_enc_state(ind->conn_idx) == ENC_STATE_ON);
+        bool bond = (connection_manager_get_bond_state(ind->conn_idx) == BOND_STATE_BONDED);
+        bool need_disconnect = false;
+
+        rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
+        if (s->conn_idx != INVALID_CONN_IDX)
+        {
+            uint8_t active_conn = s->conn_idx;
+            rt_mutex_release(&s->lock);
+            LOG_W("BLE HID ignoring extra peripheral conn=%u (active=%u)",
+                  (unsigned)ind->conn_idx, (unsigned)active_conn);
+            break;
+        }
         s->conn_idx = ind->conn_idx;
         memcpy(s->peer_addr, ind->peer_addr.addr, BD_ADDR_LEN);
         /* Legacy connectable advertising automatically stops when a central connects. */
         if (s->adv_state == BT_HID_ADV_STARTED || s->adv_state == BT_HID_ADV_STARTING)
             s->adv_state = BT_HID_ADV_READY;
-        s->encrypted = (connection_manager_get_enc_state(ind->conn_idx) == ENC_STATE_ON);
-        s->bonded = (connection_manager_get_bond_state(ind->conn_idx) == BOND_STATE_BONDED);
+        s->encrypted = enc;
+        s->bonded = bond;
         s->protocol_mode = 1u;
         s->led_state = 0u;
         s->manual_disconnect = false;
@@ -1084,74 +1168,121 @@ static int bt_hid_ble_event_handler(uint16_t event_id, uint8_t *data, uint16_t l
         memset(s->kbd_report, 0, sizeof(s->kbd_report));
         memset(s->cons_report, 0, sizeof(s->cons_report));
         ++s->revision;
+        need_disconnect = (!s->acquired || s->suspending || !btpan_is_bluetooth_allowed());
+        rt_mutex_release(&s->lock);
+
         LOG_I("BLE HID connected conn=%u enc=%u bond=%u",
-              (unsigned)ind->conn_idx, (unsigned)s->encrypted, (unsigned)s->bonded);
-        if (!s->acquired || s->suspending || !btpan_is_bluetooth_allowed())
+              (unsigned)ind->conn_idx, (unsigned)enc, (unsigned)bond);
+        if (need_disconnect)
         {
+            epd_memory_owner_t prev = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
             connection_manager_disconnect(ind->conn_idx);
+            epd_memory_owner_leave_trusted(prev);
         }
         break;
     }
     case BLE_GAP_ENCRYPT_IND:
     {
         ble_gap_encrypt_ind_t *ind = (ble_gap_encrypt_ind_t *)data;
-        if (!ind || ind->conn_idx != s->conn_idx) break;
-        s->encrypted = true;
-        s->bonded = (connection_manager_get_bond_state(ind->conn_idx) == BOND_STATE_BONDED);
-        s->bond_count = bt_hid_count_bonds();
-        ++s->revision;
-        LOG_I("BLE HID encrypted conn=%u bonded=%u bonds=%u",
-              (unsigned)ind->conn_idx, (unsigned)s->bonded, (unsigned)s->bond_count);
-        if (!s->conn_param_requested && !s->suspending)
+        if (!ind) break;
+        bool bond = (connection_manager_get_bond_state(ind->conn_idx) == BOND_STATE_BONDED);
+        uint8_t bonds = bt_hid_count_bonds();
+        bool matched = false;
+        bool req_param = false;
+
+        rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
+        if (ind->conn_idx == s->conn_idx)
         {
-            s->conn_param_requested = true;
+            matched = true;
+            s->encrypted = true;
+            s->bonded = bond;
+            s->bond_count = bonds;
+            ++s->revision;
+            if (!s->conn_param_requested && !s->suspending)
+            {
+                s->conn_param_requested = true;
+                req_param = true;
+            }
+        }
+        rt_mutex_release(&s->lock);
+
+        if (matched)
+        {
+            LOG_I("BLE HID encrypted conn=%u bonded=%u bonds=%u",
+                  (unsigned)ind->conn_idx, (unsigned)bond, (unsigned)bonds);
+        }
+        if (req_param)
+        {
+            epd_memory_owner_t prev = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
             connection_manager_update_parameter(
                 ind->conn_idx, CONNECTION_MANAGER_INTERVAL_HIGH_PERFORMANCE, NULL);
+            epd_memory_owner_leave_trusted(prev);
         }
         break;
     }
     case CONNECTION_MANAGER_PAIRING_SUCCEED:
     {
-        s->bond_count = bt_hid_count_bonds();
+        uint8_t bonds = bt_hid_count_bonds();
+        rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
+        s->bond_count = bonds;
         if (s->conn_idx != INVALID_CONN_IDX)
         {
             s->bonded = true;
             s->encrypted = true;
         }
         ++s->revision;
-        LOG_I("BLE HID pairing succeeded (bonds=%u)", (unsigned)s->bond_count);
+        rt_mutex_release(&s->lock);
+        LOG_I("BLE HID pairing succeeded (bonds=%u)", (unsigned)bonds);
         break;
     }
     case CONNECTION_MANAGER_PAIRING_FAILED:
     {
+        rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
         ++s->revision;
+        rt_mutex_release(&s->lock);
         LOG_W("BLE HID pairing failed");
         break;
     }
     case BLE_GAP_DISCONNECTED_IND:
     {
         ble_gap_disconnected_ind_t *ind = (ble_gap_disconnected_ind_t *)data;
-        if (!ind || ind->conn_idx != s->conn_idx) break;
-        LOG_I("BLE HID disconnected conn=%u reason=0x%02X",
-              (unsigned)ind->conn_idx, (unsigned)ind->reason);
-        s->conn_idx = INVALID_CONN_IDX;
-        s->encrypted = false;
-        s->bonded = false;
-        s->led_state = 0u;
-        s->conn_param_requested = false;
-        memset(s->peer_addr, 0, sizeof(s->peer_addr));
-        memset(s->kbd_report, 0, sizeof(s->kbd_report));
-        memset(s->cons_report, 0, sizeof(s->cons_report));
-        bt_hid_cancel_taps_locked(s);
-        s->bond_count = bt_hid_count_bonds();
-        ++s->revision;
-        /* Automatically re-advertise on link drop only if caller still wants remote active. */
-        if (s->acquired && s->adv_wanted && !s->suspending &&
-            !s->manual_disconnect && btpan_is_bluetooth_allowed())
+        if (!ind) break;
+        uint8_t bonds = bt_hid_count_bonds();
+        bool matched = false;
+        bool need_adv_work = false;
+
+        rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
+        if (ind->conn_idx == s->conn_idx)
         {
-            rt_work_submit(&s->adv_work, 0);
+            matched = true;
+            s->conn_idx = INVALID_CONN_IDX;
+            s->encrypted = false;
+            s->bonded = false;
+            s->led_state = 0u;
+            s->conn_param_requested = false;
+            memset(s->peer_addr, 0, sizeof(s->peer_addr));
+            memset(s->kbd_report, 0, sizeof(s->kbd_report));
+            memset(s->cons_report, 0, sizeof(s->cons_report));
+            bt_hid_cancel_taps_locked(s);
+            s->bond_count = bonds;
+            ++s->revision;
+            /* Automatically re-advertise on link drop only if caller still wants remote active. */
+            if (s->acquired && s->adv_wanted && !s->suspending &&
+                !s->manual_disconnect && btpan_is_bluetooth_allowed())
+            {
+                need_adv_work = true;
+            }
+            s->manual_disconnect = false;
         }
-        s->manual_disconnect = false;
+        rt_mutex_release(&s->lock);
+
+        if (matched)
+        {
+            LOG_I("BLE HID disconnected conn=%u reason=0x%02X",
+                  (unsigned)ind->conn_idx, (unsigned)ind->reason);
+        }
+        if (need_adv_work)
+            rt_work_submit(&s->adv_work, 0);
         break;
     }
     default:
@@ -1181,14 +1312,10 @@ rt_err_t epd_bt_hid_acquire(void)
     if (!s) return -RT_ENOMEM;
 
     epd_memory_owner_t caller = bt_hid_caller_owner();
+    if (g_bt_hid_ble_powered)
+        bt_hid_ensure_services_registered(s);
+
     rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
-    if (g_bt_hid_ble_powered && !s->ble_ready)
-    {
-        epd_memory_owner_t prev = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
-        s->ble_ready = true;
-        bt_hid_register_services_sys(s);
-        epd_memory_owner_leave_trusted(prev);
-    }
     rt_err_t res = RT_EOK;
     if (s->acquired && s->owner != caller)
     {

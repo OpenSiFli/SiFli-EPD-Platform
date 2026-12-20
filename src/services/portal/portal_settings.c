@@ -32,6 +32,7 @@
 #include <errno.h>
 
 #define SETTINGS_CAPACITY 49152
+#define PORTAL_RESET_DELIVERY_TIMEOUT_MS 15000
 typedef enum { WAIT_NONE, WAIT_WLAN, WAIT_BT, WAIT_USB, WAIT_WALLPAPER, WAIT_INSTALL } wait_kind_t;
 typedef struct
 {
@@ -46,6 +47,7 @@ typedef struct
     uint32_t install_ticket;
     rt_tick_t accepted;
     rt_tick_t published;
+    rt_tick_t reset_queued_at;
     system_reset_target_t reset_target;
     unsigned reset_token;
     rt_tick_t reset_expiry;
@@ -100,6 +102,12 @@ static rt_err_t submit(const char *body, uint32_t *ticket, const char *path, uns
     if (!bridge || !body || !ticket || strlen(body) >= PORTAL_JSON_MAX) return -RT_EINVAL;
     rt_mutex_take(&bridge->lock, RT_WAITING_FOREVER);
     rt_err_t result = -RT_EBUSY;
+    if (bridge->reset_queued && !bridge->delivered &&
+        (rt_tick_t)(rt_tick_get() - bridge->reset_queued_at) >= rt_tick_from_millisecond(PORTAL_RESET_DELIVERY_TIMEOUT_MS))
+    {
+        bridge->reset_queued = false;
+        bridge->delivered = true;
+    }
     if (!bridge->pending && !bridge->reset_queued && (bridge->delivered ||
         (rt_tick_t)(rt_tick_get()-bridge->accepted)>rt_tick_from_millisecond(20000)))
     {
@@ -354,8 +362,9 @@ static bool oobe_setting_allowed(const char *id)
     for (unsigned i=0;i<sizeof(allowed)/sizeof(*allowed);++i) if (!strcmp(id,allowed[i])) return true;
     return false;
 }
-static bool apply(const char *id, const cJSON *value, char *extra, size_t capacity)
+static bool apply(const char *id, const cJSON *value, char *extra, size_t capacity, bool *queue_reset)
 {
+    if (queue_reset) *queue_reset = false;
     if (system_reset_busy() || storage_changing()) return false;
     if (oobe_blocks_apps() && !oobe_setting_allowed(id)) return false;
     int n=0; bool numeric=integer(value,&n); const char *string=cJSON_IsString(value)?value->valuestring:NULL;
@@ -486,7 +495,7 @@ static bool apply(const char *id, const cJSON *value, char *extra, size_t capaci
     {
         bool valid=numeric && bridge->reset_prepared && (unsigned)n==bridge->reset_token && (rt_int32_t)(bridge->reset_expiry-rt_tick_get())>0;
         bridge->reset_prepared=false;
-        bridge->reset_queued=valid;
+        if (queue_reset) *queue_reset=valid;
         if (valid) snprintf(extra,capacity,",\"disconnect\":true");
         return valid;
     }
@@ -497,9 +506,22 @@ void portal_settings_process(bool stopping)
     if (!bridge) return;
     rt_mutex_take(&bridge->lock,RT_WAITING_FOREVER);
     bool pending=bridge->pending;
+    bool reset_expired=bridge->reset_queued && !bridge->delivered &&
+        (stopping || (rt_tick_t)(rt_tick_get()-bridge->reset_queued_at)>=rt_tick_from_millisecond(PORTAL_RESET_DELIVERY_TIMEOUT_MS));
+    if (reset_expired)
+    {
+        bridge->reset_queued=false;
+        bridge->delivered=true;
+        strcpy(bridge->result,"{\"state\":\"failed\",\"message\":\"重置确认已超时\"}");
+    }
     bool reset=bridge->reset_queued && bridge->delivered;
+    if (reset && stopping)
+    {
+        bridge->reset_queued=false;
+        reset=false;
+    }
     rt_mutex_release(&bridge->lock);
-    if (reset && !stopping)
+    if (reset)
     {
         rt_err_t error=system_reset_start(&bridge->reset_target);
         rt_mutex_take(&bridge->lock,RT_WAITING_FOREVER);
@@ -517,13 +539,19 @@ void portal_settings_process(bool stopping)
         cJSON *id=request?cJSON_GetObjectItemCaseSensitive(request,"id"):NULL;
         cJSON *value=request?cJSON_GetObjectItemCaseSensitive(request,"value"):NULL;
         char extra[320]="";
-        bool success=!stopping && cJSON_IsString(id) && value && apply(id->valuestring,value,extra,sizeof(extra));
+        bool queue_reset=false;
+        bool success=!stopping && cJSON_IsString(id) && value && apply(id->valuestring,value,extra,sizeof(extra),&queue_reset);
         if (!success && bridge->package_request) portal_package_abort("安装请求未执行：设备忙碌或网页服务已停止。");
         cJSON_Delete(request);
         rt_mutex_take(&bridge->lock,RT_WAITING_FOREVER);
         bridge->applied=true;
         snprintf(bridge->result,sizeof(bridge->result),success?"{\"state\":\"done\"%s}":"{\"state\":\"failed\",\"message\":\"设置未保存\"}",extra);
         bridge->success=success; bridge->pending=success && bridge->waiting!=WAIT_NONE; bridge->published=0;
+        if (success && queue_reset)
+        {
+            bridge->reset_queued=true;
+            bridge->reset_queued_at=rt_tick_get();
+        }
         if (!bridge->pending && bridge->package_request) bridge->delivered=true;
         if (bridge->pending) strcpy(bridge->result,"{\"state\":\"pending\"}");
         memset(bridge->request,0,sizeof(bridge->request));
@@ -581,6 +609,6 @@ void portal_settings_process(bool stopping)
     }
     /* HTTP may already be idle; retain queued work through its UI completion. */
     rt_mutex_take(&bridge->lock,RT_WAITING_FOREVER);
-    if (!bridge->pending) sleep_guard_release(&settings_hold);
+    if (!bridge->pending && !bridge->reset_queued) sleep_guard_release(&settings_hold);
     rt_mutex_release(&bridge->lock);
 }

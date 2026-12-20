@@ -474,6 +474,39 @@ epd_ai_error_t ai_config_init(void)
     return error;
 }
 
+epd_ai_error_t ai_config_reload(void)
+{
+    epd_ai_error_t error = reserve_writer();
+    if (error != EPD_AI_OK) return error;
+    ai_config_t *next = ai_calloc(1, sizeof(*next));
+    if (!next) { release_writer(); return EPD_AI_NO_MEMORY; }
+    error = read_document(AI_CONFIG_PATH, true, next, 0);
+    if (error == EPD_AI_OK)
+    {
+        for (size_t i = 0; i < next->profile_count; ++i)
+            if (!next->profiles[i].public.identity_revision ||
+                next->profiles[i].public.identity_revision > next->generation) error = EPD_AI_INVALID;
+    }
+    ai_config_t *old = NULL;
+    if (error == EPD_AI_OK && lock_config())
+    {
+        old = published;
+        if (old && next->generation <= old->generation && old->generation < UINT32_MAX)
+            next->generation = old->generation + 1;
+        published = next;
+        if (old) ai_config_changed(old, next);
+        next = NULL;
+        unlock_config();
+    }
+    else if (error == EPD_AI_OK) error = EPD_AI_NO_MEMORY;
+    ai_free(old);
+    ai_free(next);
+    release_writer();
+    return error;
+}
+
+#define AI_EVAL_REV_BASE 0x40000000u
+
 static bool ends_with(const char *s, const char *suffix)
 {
     if (!s || !suffix) return false;
@@ -506,7 +539,7 @@ static void fill_eval_ai_profile(const epd_eval_ai_profile_t *src, const char *d
     strncpy(v->name, src->name, sizeof(v->name) - 1);
     v->enabled = true;
     v->is_default = (def_id && def_id[0] && strcmp(def_id, src->id) == 0);
-    v->identity_revision = 1u + epd_eval_revision();
+    v->identity_revision = AI_EVAL_REV_BASE + epd_eval_revision();
     if (strcmp(src->api_format, "anthropic") == 0 ||
         strcmp(src->api_format, "messages") == 0 ||
         ends_with(src->endpoint, "/messages"))
@@ -575,19 +608,21 @@ static void fill_eval_ai_profile(const epd_eval_ai_profile_t *src, const char *d
 static bool build_eval_ai_config(ai_config_t *out)
 {
     if (!epd_eval_is_active()) return false;
-    size_t cnt = epd_eval_ai_profile_count();
-    if (cnt == 0) return false;
     memset(out, 0, sizeof(*out));
     out->version = EPD_AI_VERSION;
-    out->generation = 0x40000000u + epd_eval_revision();
-    (void)epd_eval_ai_get_default_id(out->default_id, sizeof(out->default_id));
-    for (size_t i = 0; i < cnt && out->profile_count < EPD_AI_MAX_PROFILES; ++i)
+    out->generation = AI_EVAL_REV_BASE + epd_eval_revision();
+    size_t cnt = epd_eval_ai_profile_count();
+    if (cnt > 0)
     {
-        epd_eval_ai_profile_t ep;
-        if (!epd_eval_ai_get_profile(i, &ep)) continue;
-        fill_eval_ai_profile(&ep, out->default_id, &out->profiles[out->profile_count++]);
+        (void)epd_eval_ai_get_default_id(out->default_id, sizeof(out->default_id));
+        for (size_t i = 0; i < cnt && out->profile_count < EPD_AI_MAX_PROFILES; ++i)
+        {
+            epd_eval_ai_profile_t ep;
+            if (!epd_eval_ai_get_profile(i, &ep)) continue;
+            fill_eval_ai_profile(&ep, out->default_id, &out->profiles[out->profile_count++]);
+        }
     }
-    return out->profile_count > 0;
+    return true;
 }
 
 static epd_ai_error_t snapshot(ai_config_t **out, bool wait)
@@ -653,7 +688,8 @@ bool ai_config_current(const char *app, const ai_profile_t *profile)
     if (epd_eval_is_active())
     {
         epd_eval_ai_profile_t ep;
-        return epd_eval_ai_find_profile(profile->public.id, &ep);
+        return profile->public.identity_revision == (AI_EVAL_REV_BASE + epd_eval_revision()) &&
+               epd_eval_ai_find_profile(profile->public.id, &ep);
     }
     if (!lock_config()) return false;
     int index = published ? profile_index(published, profile->public.id) : -1;
@@ -673,21 +709,24 @@ epd_ai_error_t ai_config_list(const char *app, epd_ai_profile_t *out, size_t cap
         size_t cnt = epd_eval_ai_profile_count();
         char def_id[32] = {0};
         (void)epd_eval_ai_get_default_id(def_id, sizeof(def_id));
+        ai_profile_t *tmp = (capacity > 0 && cnt > 0) ? ai_alloc(sizeof(*tmp)) : NULL;
+        if (capacity > 0 && cnt > 0 && !tmp)
+            return EPD_AI_NO_MEMORY;
         for (size_t i = 0; i < cnt; ++i)
         {
             epd_eval_ai_profile_t ep;
             if (!epd_eval_ai_get_profile(i, &ep)) continue;
             if (*count < capacity)
             {
-                ai_profile_t *tmp = ai_alloc(sizeof(*tmp));
-                if (tmp)
-                {
-                    fill_eval_ai_profile(&ep, def_id, tmp);
-                    out[*count] = tmp->public;
-                    ai_free(tmp);
-                }
+                fill_eval_ai_profile(&ep, def_id, tmp);
+                out[*count] = tmp->public;
             }
             ++*count;
+        }
+        if (tmp)
+        {
+            memset(tmp, 0, sizeof(*tmp));
+            ai_free(tmp);
         }
         return capacity && *count > capacity ? EPD_AI_LIMIT : EPD_AI_OK;
     }

@@ -46,6 +46,7 @@ epd_ai_error_t ai_endpoint_parse(const char *url, ai_endpoint_t *endpoint);
 /* Configuration owns a serialized writer and publishes complete snapshots.
  * snapshot/get allocate copies; caller ai_free()s them (including secrets). */
 epd_ai_error_t ai_config_init(void);
+epd_ai_error_t ai_config_reload(void);
 epd_ai_error_t ai_config_snapshot(ai_config_t **out);
 epd_ai_error_t ai_config_acquire(const char *app, const char *id, ai_profile_t **out);
 bool ai_config_current(const char *app, const ai_profile_t *profile);

@@ -163,13 +163,10 @@ static rt_err_t commit_config(const char *api_host, const char *api_key, bool ke
     rt_err_t err = RT_EOK;
 
     host[0] = key[0] = '\0';
-    storage_lock();
-
     if (epd_eval_is_weather_managed())
-    {
-        err = WEATHER_CONFIG_ERR_MANAGED;
-        goto done;
-    }
+        return WEATHER_CONFIG_ERR_MANAGED;
+
+    storage_lock();
 
     if (save)
     {

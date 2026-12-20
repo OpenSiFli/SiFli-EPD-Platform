@@ -11,6 +11,10 @@
 #include "network.h"
 #include "battery.h"
 #include "system_time.h"
+#include "system_time_internal.h"
+#include "weather_config.h"
+#include "ai_internal.h"
+#include "speech_settings.h"
 #include "ui/platform/epd_system_internal.h"
 #include "ui/platform/epd_locale.h"
 #include "ui/platform/epd_power.h"
@@ -70,6 +74,7 @@ typedef struct
     uint32_t pending_from_ver;
     char pending_zip_path[128];
     bool pending_migrate;
+    bool migrate_in_progress;
 
     struct rt_mutex lock;
     struct rt_event ev;
@@ -120,6 +125,12 @@ static bool hex_to_bytes(const char *hex, uint8_t *out, size_t out_len)
         out[i] = (uint8_t)((hi << 4) | lo);
     }
     return true;
+}
+
+static bool is_valid_sha256_hex(const char *hex)
+{
+    uint8_t tmp[32];
+    return hex_to_bytes(hex, tmp, sizeof(tmp));
 }
 
 static bool ota_is_en(void)
@@ -179,23 +190,29 @@ static void set_state_locked(epd_ota_state_t st, epd_ota_error_t err)
 
 /* ---------- Config backup/restore for migrate_flash_config ---------- */
 
-static void copy_single_file(const char *src, const char *dst)
+static bool copy_single_file(const char *src, const char *dst)
 {
     int in_fd = open(src, O_RDONLY);
-    if (in_fd < 0) return;
+    if (in_fd < 0) return false;
     int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (out_fd < 0) { close(in_fd); return; }
+    if (out_fd < 0) { close(in_fd); return false; }
+    bool ok = false;
     uint8_t *tmp = epd_app_alloc(4096u, EPD_APP_PSRAM);
     if (tmp)
     {
         ssize_t r;
+        ok = true;
         while ((r = read(in_fd, tmp, 4096u)) > 0)
-            if (write(out_fd, tmp, (size_t)r) != r) break;
-        fsync(out_fd);
+        {
+            if (write(out_fd, tmp, (size_t)r) != r) { ok = false; break; }
+        }
+        if (r < 0) ok = false;
+        if (ok && fsync(out_fd) != 0) ok = false;
         epd_app_free(tmp);
     }
-    close(out_fd);
+    if (close(out_fd) != 0) ok = false;
     close(in_fd);
+    return ok;
 }
 
 static void backup_flash_configs_to_sd(void)
@@ -217,12 +234,12 @@ static void backup_flash_configs_to_sd(void)
         if (!base) continue;
         char dst[160];
         rt_snprintf(dst, sizeof(dst), "%s%s", OTA_BACKUP_DIR, base);
-        copy_single_file(k_files[i], dst);
+        (void)copy_single_file(k_files[i], dst);
     }
     storage_unlock();
 }
 
-static void restore_flash_configs_from_sd(void)
+static bool restore_flash_configs_from_sd(void)
 {
     static const struct { const char *name; const char *dst; } k_map[] = {
         { "ai-services.json",     "/flash/config/ai-services.json" },
@@ -231,7 +248,9 @@ static void restore_flash_configs_from_sd(void)
         { "time.bin",             "/flash/system/time.bin" },
         { "cloud_prefs.json",     "/flash/system/cloud_prefs.json" },
     };
-    if (!storage_card_io_available()) return;
+    if (!storage_card_io_available()) return false;
+    uint32_t restored_mask = 0;
+    bool all_ok = true;
     storage_lock();
     mkdir("/flash/config", 0755);
     mkdir("/flash/system", 0755);
@@ -242,11 +261,45 @@ static void restore_flash_configs_from_sd(void)
         struct stat st;
         if (stat(src, &st) == 0 && st.st_size > 0)
         {
-            copy_single_file(src, k_map[i].dst);
-            unlink(src);
+            if (copy_single_file(src, k_map[i].dst))
+            {
+                unlink(src);
+                restored_mask |= (1u << i);
+            }
+            else
+            {
+                all_ok = false;
+            }
         }
     }
     storage_unlock();
+
+    /* Re-sync / reload in-memory caches for any configs restored after async SD mount. */
+    if (restored_mask & (1u << 0)) (void)ai_config_reload();
+    if (restored_mask & (1u << 1)) (void)speech_config_load();
+    if (restored_mask & (1u << 2)) weather_config_reset_cache();
+    if (restored_mask & (1u << 3)) (void)system_time_reload();
+    if (restored_mask & (1u << 4)) epd_cloud_reload_prefs();
+    return all_ok;
+}
+
+static void try_pending_migrate_restore(void)
+{
+    rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+    if (!s_ota.pending_migrate || s_ota.migrate_in_progress)
+    {
+        rt_mutex_release(&s_ota.lock);
+        return;
+    }
+    s_ota.migrate_in_progress = true;
+    rt_mutex_release(&s_ota.lock);
+
+    bool done = restore_flash_configs_from_sd();
+
+    rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+    s_ota.migrate_in_progress = false;
+    if (done) s_ota.pending_migrate = false;
+    rt_mutex_release(&s_ota.lock);
 }
 
 /* ---------- Streaming Range Download + SHA-256 + Ed25519 Verify ---------- */
@@ -254,6 +307,10 @@ static void restore_flash_configs_from_sd(void)
 typedef struct
 {
     int fd;
+    const char *part_path;
+    const epd_http_stream_response_t *resp;
+    uint64_t existing;
+    bool status_checked;
     uint8_t *wbuf;
     size_t wlen;
     uint64_t written_total;
@@ -263,7 +320,10 @@ typedef struct
 static bool ota_dl_flush(ota_dl_ctx_t *ctx)
 {
     if (ctx->wlen == 0) return true;
+    if (ctx->fd < 0) { ctx->io_error = true; return false; }
+    storage_lock();
     ssize_t w = write(ctx->fd, ctx->wbuf, ctx->wlen);
+    storage_unlock();
     if (w != (ssize_t)ctx->wlen) { ctx->io_error = true; return false; }
     ctx->written_total += ctx->wlen;
     ctx->wlen = 0;
@@ -282,6 +342,35 @@ static epd_http_stream_action_t ota_dl_on_body(void *user, const unsigned char *
     ota_dl_ctx_t *ctx = (ota_dl_ctx_t *)user;
     if (valid_data) *valid_data = true;
     if (s_ota.cancel_requested || s_ota.pause_requested) return EPD_HTTP_STREAM_CANCEL;
+
+    int status = ctx->resp ? ctx->resp->status : 0;
+    if (!ctx->status_checked)
+    {
+        ctx->status_checked = true;
+        if (status != 200 && status != 206)
+            return EPD_HTTP_STREAM_ERROR;
+        if (status == 200 && ctx->existing > 0)
+        {
+            /* Server ignored Range or If-Range mismatched: restart cleanly from offset 0. */
+            storage_lock();
+            if (ctx->fd >= 0) { close(ctx->fd); ctx->fd = -1; }
+            ctx->fd = open(ctx->part_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            storage_unlock();
+            if (ctx->fd < 0) { ctx->io_error = true; return EPD_HTTP_STREAM_ERROR; }
+            ctx->existing = 0;
+            ctx->written_total = 0;
+            ctx->wlen = 0;
+            rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+            s_ota.downloaded_bytes = 0;
+            s_ota.revision++;
+            rt_mutex_release(&s_ota.lock);
+            epd_power_notify();
+        }
+    }
+    else if (status != 200 && status != 206)
+    {
+        return EPD_HTTP_STREAM_ERROR;
+    }
 
     size_t off = 0;
     while (off < size)
@@ -307,6 +396,11 @@ static epd_http_stream_action_t ota_dl_on_body(void *user, const unsigned char *
 static bool verify_downloaded_package(const char *path, const epd_ota_offer_t *offer,
                                       epd_ota_error_t *out_err)
 {
+    if (!offer || !is_valid_sha256_hex(offer->package_sha256))
+    {
+        if (out_err) *out_err = EPD_OTA_ERR_SHA256;
+        return false;
+    }
 #ifndef PKG_USING_MBEDTLS
     (void)path; (void)offer;
     if (out_err) *out_err = EPD_OTA_ERR_SHA256;
@@ -347,7 +441,7 @@ static bool verify_downloaded_package(const char *path, const epd_ota_offer_t *o
         hex[2 * i + 1] = lut[digest[i] & 0x0Fu];
     }
     hex[64] = '\0';
-    if (offer->package_sha256[0] && strcasecmp(hex, offer->package_sha256) != 0)
+    if (strcasecmp(hex, offer->package_sha256) != 0)
     {
         if (out_err) *out_err = EPD_OTA_ERR_SHA256;
         return false;
@@ -489,7 +583,8 @@ static void run_ota_check_worker(void)
             f = cJSON_GetObjectItemCaseSensitive(jota, "migrate_flash_config");
             offer.migrate_flash_config = cJSON_IsBool(f) && cJSON_IsTrue(f);
 
-            if (offer.release_id > 0 && offer.version_code > epd_cloud_fw_version_code())
+            if (offer.release_id > 0 && offer.version_code > epd_cloud_fw_version_code() &&
+                is_valid_sha256_hex(offer.package_sha256))
                 epd_ota_on_checkin_offer(&offer);
             else
             {
@@ -506,6 +601,12 @@ static void run_ota_check_worker(void)
             set_state_locked(EPD_OTA_UP_TO_DATE, EPD_OTA_ERR_NONE);
             rt_mutex_release(&s_ota.lock);
         }
+    }
+    else
+    {
+        rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+        set_state_locked(EPD_OTA_ERROR, EPD_OTA_ERR_NETWORK);
+        rt_mutex_release(&s_ota.lock);
     }
     if (root) epd_json_delete(root);
     epd_app_free(body);
@@ -604,7 +705,22 @@ static void run_ota_download_worker(void)
         return;
     }
 
-    ota_dl_ctx_t ctx = { .fd = fd, .wbuf = wbuf, .wlen = 0, .written_total = existing, .io_error = false };
+    epd_http_stream_response_t resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.struct_size = sizeof(resp);
+    resp.version = EPD_HTTP_STREAM_VERSION;
+
+    ota_dl_ctx_t ctx = {
+        .fd = fd,
+        .part_path = part_path,
+        .resp = &resp,
+        .existing = existing,
+        .status_checked = false,
+        .wbuf = wbuf,
+        .wlen = 0,
+        .written_total = existing,
+        .io_error = false,
+    };
     rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
     s_ota.downloaded_bytes = existing;
     s_ota.total_bytes = offer.package_size;
@@ -648,15 +764,19 @@ static void run_ota_download_worker(void)
     req.on_body = ota_dl_on_body;
     req.user = &ctx;
 
-    epd_http_stream_response_t resp;
-    memset(&resp, 0, sizeof(resp));
-    resp.struct_size = sizeof(resp);
-    resp.version = EPD_HTTP_STREAM_VERSION;
-
     bool ok = epd_http_stream_perform(&req, &resp);
-    bool flush_ok = ota_dl_flush(&ctx);
-    fsync(fd);
-    close(fd);
+    bool flush_ok = true;
+    if (ctx.fd >= 0)
+    {
+        if (!s_ota.cancel_requested && !ctx.io_error &&
+            (resp.status == 200 || resp.status == 206))
+            flush_ok = ota_dl_flush(&ctx);
+        storage_lock();
+        fsync(ctx.fd);
+        close(ctx.fd);
+        storage_unlock();
+        ctx.fd = -1;
+    }
     epd_app_free(wbuf);
 
     if (s_ota.cancel_requested)
@@ -678,6 +798,11 @@ static void run_ota_download_worker(void)
     }
     if (!ok || !flush_ok || ctx.io_error || (resp.status != 200 && resp.status != 206))
     {
+        if (resp.status == 416)
+        {
+            storage_lock(); unlink(part_path); storage_unlock();
+            ctx.written_total = 0;
+        }
         report_ota_status_cloud(offer.release_id, "failed", epd_cloud_fw_version_code(), "download_error");
         rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
         s_ota.downloaded_bytes = ctx.written_total;
@@ -761,13 +886,20 @@ static void run_ota_install_worker(void)
     storage_lock();
     mkdir("/flash/system", 0755);
     int fd = open(OTA_PENDING_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd >= 0 && pn > 0) { (void)write(fd, pjson, (size_t)pn); fsync(fd); close(fd); }
+    if (fd >= 0)
+    {
+        if (pn > 0) { (void)write(fd, pjson, (size_t)pn); fsync(fd); }
+        close(fd);
+    }
     storage_unlock();
 
     /* Hand off to one-step RAM DFU (resets CPU on success). */
     rt_err_t rc = epd_dfu_request(zip_path);
     if (rc != RT_EOK)
     {
+        storage_lock();
+        unlink(OTA_PENDING_PATH);
+        storage_unlock();
         rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
         set_state_locked(EPD_OTA_ERROR, EPD_OTA_ERR_DFU_REQUEST);
         rt_mutex_release(&s_ota.lock);
@@ -779,31 +911,67 @@ static void ota_worker_entry(void *arg)
     (void)arg;
     for (;;)
     {
+        rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+        bool poll_boot = s_ota.boot_pending_confirm || s_ota.pending_migrate;
+        rt_mutex_release(&s_ota.lock);
+
+        rt_int32_t wait_ticks = poll_boot ? rt_tick_from_millisecond(2000u) : RT_WAITING_FOREVER;
         rt_uint32_t recved = 0;
-        rt_event_recv(&s_ota.ev, EV_OTA_CHECK_NOW | EV_OTA_DOWNLOAD | EV_OTA_BOOT_CONFIRM | EV_OTA_INSTALL,
-                      RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
-                      RT_WAITING_FOREVER, &recved);
-        if (recved & EV_OTA_BOOT_CONFIRM)
+        rt_err_t ev_rc = rt_event_recv(&s_ota.ev,
+                                       EV_OTA_CHECK_NOW | EV_OTA_DOWNLOAD | EV_OTA_BOOT_CONFIRM | EV_OTA_INSTALL,
+                                       RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+                                       wait_ticks, &recved);
+        if (ev_rc != RT_EOK) recved = 0;
+
+        if (poll_boot || (recved & EV_OTA_BOOT_CONFIRM))
         {
-            uint32_t up_ms = (uint32_t)((uint64_t)rt_tick_get() * 1000u / RT_TICK_PER_SECOND);
-            if (up_ms < OTA_CONFIRM_MS) rt_thread_mdelay(OTA_CONFIRM_MS - up_ms);
-            if (sleep_guard_acquire_drain(&s_ota_hold))
+            try_pending_migrate_restore();
+            rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+            bool need_confirm = s_ota.boot_pending_confirm;
+            rt_mutex_release(&s_ota.lock);
+            if (need_confirm)
             {
-                epd_ota_confirm_boot_if_due();
-                sleep_guard_release(&s_ota_hold);
+                uint32_t up_ms = (uint32_t)((uint64_t)rt_tick_get() * 1000u / RT_TICK_PER_SECOND);
+                if (up_ms >= OTA_CONFIRM_MS && sleep_guard_acquire_drain(&s_ota_hold))
+                {
+                    epd_ota_confirm_boot_if_due();
+                    sleep_guard_release(&s_ota_hold);
+                }
             }
         }
-        if ((recved & EV_OTA_CHECK_NOW) && sleep_guard_acquire_drain(&s_ota_hold))
+        if (recved & EV_OTA_CHECK_NOW)
         {
-            run_ota_check_worker();
-            sleep_guard_release(&s_ota_hold);
+            if (sleep_guard_acquire_drain(&s_ota_hold))
+            {
+                run_ota_check_worker();
+                sleep_guard_release(&s_ota_hold);
+            }
+            else
+            {
+                rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+                if (s_ota.state == EPD_OTA_CHECKING)
+                    set_state_locked(EPD_OTA_ERROR, EPD_OTA_ERR_NETWORK);
+                rt_mutex_release(&s_ota.lock);
+            }
         }
         /* Active OTA download must cancel auto-sleep preparation so Wi-Fi is not
          * suspended mid-transfer; sleep_guard_acquire() keeps radio/UI awake. */
-        if ((recved & EV_OTA_DOWNLOAD) && sleep_guard_acquire(&s_ota_hold))
+        if (recved & EV_OTA_DOWNLOAD)
         {
-            run_ota_download_worker();
-            sleep_guard_release(&s_ota_hold);
+            if (sleep_guard_acquire(&s_ota_hold))
+            {
+                run_ota_download_worker();
+                sleep_guard_release(&s_ota_hold);
+            }
+            else
+            {
+                rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+                if (s_ota.state == EPD_OTA_DOWNLOADING ||
+                    s_ota.state == EPD_OTA_AVAILABLE ||
+                    s_ota.state == EPD_OTA_PAUSED)
+                    set_state_locked(EPD_OTA_ERROR, EPD_OTA_ERR_NETWORK);
+                rt_mutex_release(&s_ota.lock);
+            }
         }
         if (recved & EV_OTA_INSTALL)
         {
@@ -847,7 +1015,7 @@ void epd_ota_init(void)
                 if (cJSON_IsString(zp)) copy_str(s_ota.pending_zip_path, sizeof(s_ota.pending_zip_path), zp->valuestring);
                 s_ota.pending_migrate = cJSON_IsBool(mig) && cJSON_IsTrue(mig);
                 s_ota.boot_pending_confirm = true;
-                if (s_ota.pending_migrate) restore_flash_configs_from_sd();
+                if (s_ota.pending_migrate) try_pending_migrate_restore();
             }
             if (root) epd_json_delete(root);
         }
@@ -867,32 +1035,64 @@ void epd_ota_init(void)
 
 void epd_ota_confirm_boot_if_due(void)
 {
-    if (!s_ota_zeroed || !s_ota.boot_pending_confirm) return;
+    if (!s_ota_zeroed) return;
+    rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+    bool pending = s_ota.boot_pending_confirm;
+    bool need_mig = s_ota.pending_migrate;
+    rt_mutex_release(&s_ota.lock);
+    if (!pending) return;
+
+    if (need_mig)
+        try_pending_migrate_restore();
+
     uint32_t up_ms = (uint32_t)((uint64_t)rt_tick_get() * 1000u / RT_TICK_PER_SECOND);
     if (up_ms < OTA_CONFIRM_MS) return;
+
+    rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+    bool still_mig = s_ota.pending_migrate;
+    rt_mutex_release(&s_ota.lock);
+    if (still_mig && up_ms < 120000u) return;
     if (epd_cloud_is_configured() && !network_ready() && up_ms < 120000u) return;
 
+    uint32_t rel_id = 0, target_ver = 0, from_ver = 0;
+    char zip_path[128] = {0};
+    rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+    if (!s_ota.boot_pending_confirm)
+    {
+        rt_mutex_release(&s_ota.lock);
+        return;
+    }
     s_ota.boot_pending_confirm = false;
+    s_ota.pending_migrate = false;
+    rel_id = s_ota.pending_release_id;
+    target_ver = s_ota.pending_target_ver;
+    from_ver = s_ota.pending_from_ver;
+    copy_str(zip_path, sizeof(zip_path), s_ota.pending_zip_path);
+    rt_mutex_release(&s_ota.lock);
+
     uint32_t cur_ver = epd_cloud_fw_version_code();
-    bool ok = (s_ota.pending_target_ver == 0u || cur_ver >= s_ota.pending_target_ver);
-    report_ota_status_cloud(s_ota.pending_release_id, ok ? "installed" : "boot_failed",
-                            s_ota.pending_from_ver, ok ? "" : "version_not_advanced");
+    bool ok = (target_ver == 0u || cur_ver >= target_ver);
+    report_ota_status_cloud(rel_id, ok ? "installed" : "boot_failed",
+                            from_ver, ok ? "" : "version_not_advanced");
     storage_lock();
     unlink(OTA_PENDING_PATH);
-    if (ok && s_ota.pending_zip_path[0]) unlink(s_ota.pending_zip_path);
+    if (ok && zip_path[0]) unlink(zip_path);
     storage_unlock();
     dismiss_ota_notification();
     rt_kprintf("epd_ota: boot confirmed ok=%u cur=%lu target=%lu\n",
-               (unsigned)ok, (unsigned long)cur_ver, (unsigned long)s_ota.pending_target_ver);
+               (unsigned)ok, (unsigned long)cur_ver, (unsigned long)target_ver);
 }
 
 void epd_ota_on_checkin_offer(const epd_ota_offer_t *offer)
 {
     ensure_ota_zeroed();
     rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
-    if (!offer || offer->version_code <= epd_cloud_fw_version_code())
+    if (!offer || offer->release_id == 0 ||
+        offer->version_code <= epd_cloud_fw_version_code() ||
+        !is_valid_sha256_hex(offer->package_sha256))
     {
-        if (s_ota.state == EPD_OTA_AVAILABLE || s_ota.state == EPD_OTA_IDLE)
+        if (s_ota.state == EPD_OTA_AVAILABLE || s_ota.state == EPD_OTA_IDLE ||
+            s_ota.state == EPD_OTA_CHECKING)
         {
             s_ota.has_offer = false;
             set_state_locked(EPD_OTA_UP_TO_DATE, EPD_OTA_ERR_NONE);
@@ -901,15 +1101,20 @@ void epd_ota_on_checkin_offer(const epd_ota_offer_t *offer)
         return;
     }
 
+    if (s_ota.state == EPD_OTA_DOWNLOADING || s_ota.state == EPD_OTA_VERIFYING ||
+        s_ota.state == EPD_OTA_READY_TO_INSTALL || s_ota.state == EPD_OTA_REBOOTING)
+    {
+        rt_mutex_release(&s_ota.lock);
+        return;
+    }
+
     bool changed = (!s_ota.has_offer || s_ota.offer.version_code != offer->version_code);
+    if (changed && s_ota.state == EPD_OTA_PAUSED)
+        s_ota.downloaded_bytes = 0;
     s_ota.offer = *offer;
     s_ota.has_offer = true;
     s_ota.total_bytes = offer->package_size;
-    if (s_ota.state != EPD_OTA_DOWNLOADING && s_ota.state != EPD_OTA_VERIFYING &&
-        s_ota.state != EPD_OTA_READY_TO_INSTALL && s_ota.state != EPD_OTA_REBOOTING)
-    {
-        set_state_locked(EPD_OTA_AVAILABLE, EPD_OTA_ERR_NONE);
-    }
+    set_state_locked(EPD_OTA_AVAILABLE, EPD_OTA_ERR_NONE);
     rt_mutex_release(&s_ota.lock);
 
     if (changed)
@@ -938,8 +1143,10 @@ bool epd_ota_check_now(void)
         s_ota.worker = epd_thread_create_psram("epd_ota", ota_worker_entry, NULL, 10240u, 24u, 10u);
         if (s_ota.worker) rt_thread_startup(s_ota.worker);
     }
+    if (!s_ota.worker) return false;
     rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
-    if (s_ota.state == EPD_OTA_DOWNLOADING || s_ota.state == EPD_OTA_VERIFYING)
+    if (s_ota.state == EPD_OTA_DOWNLOADING || s_ota.state == EPD_OTA_VERIFYING ||
+        s_ota.state == EPD_OTA_REBOOTING)
     {
         rt_mutex_release(&s_ota.lock);
         return false;
@@ -959,8 +1166,10 @@ bool epd_ota_start_download(void)
         s_ota.worker = epd_thread_create_psram("epd_ota", ota_worker_entry, NULL, 10240u, 24u, 10u);
         if (s_ota.worker) rt_thread_startup(s_ota.worker);
     }
+    if (!s_ota.worker) return false;
     rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
-    if (!s_ota.has_offer || s_ota.state == EPD_OTA_DOWNLOADING || s_ota.state == EPD_OTA_VERIFYING)
+    if (!s_ota.has_offer || s_ota.state == EPD_OTA_DOWNLOADING ||
+        s_ota.state == EPD_OTA_VERIFYING || s_ota.state == EPD_OTA_REBOOTING)
     {
         rt_mutex_release(&s_ota.lock);
         return false;
@@ -1026,7 +1235,20 @@ bool epd_ota_install_now(void)
 
 void epd_ota_clear_cache(void)
 {
-    if (!storage_card_io_available()) return;
+    ensure_ota_zeroed();
+    rt_mutex_take(&s_ota.lock, RT_WAITING_FOREVER);
+    if (s_ota.state == EPD_OTA_DOWNLOADING ||
+        s_ota.state == EPD_OTA_VERIFYING ||
+        s_ota.state == EPD_OTA_REBOOTING)
+    {
+        rt_mutex_release(&s_ota.lock);
+        return;
+    }
+    if (!storage_card_io_available())
+    {
+        rt_mutex_release(&s_ota.lock);
+        return;
+    }
     storage_lock();
     DIR *d = opendir(OTA_SD_DIR);
     if (d)
@@ -1042,6 +1264,11 @@ void epd_ota_clear_cache(void)
         closedir(d);
     }
     storage_unlock();
+    s_ota.local_zip_path[0] = '\0';
+    s_ota.downloaded_bytes = 0;
+    if (s_ota.state == EPD_OTA_READY_TO_INSTALL || s_ota.state == EPD_OTA_PAUSED)
+        set_state_locked(s_ota.has_offer ? EPD_OTA_AVAILABLE : EPD_OTA_IDLE, EPD_OTA_ERR_NONE);
+    rt_mutex_release(&s_ota.lock);
 }
 
 void epd_ota_get_snapshot(epd_ota_snapshot_t *out)

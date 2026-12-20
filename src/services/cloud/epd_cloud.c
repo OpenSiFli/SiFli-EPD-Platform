@@ -39,10 +39,11 @@
 
 extern size_t epd_app_usage_snapshot(char (*out_ids)[32], uint32_t *out_counts, size_t cap, bool reset);
 
-#define CLOUD_SECRET_PATH   "/flash/system/cloud_id.bin"
-#define CLOUD_SECRET_SALT   "epd-cloud-secret-v1"
-#define CLOUD_PREFS_PATH    "/flash/system/cloud_prefs.json"
-#define CLOUD_OVERRIDE_PATH "/sdcard/.epd/cloud_override.json"
+#define CLOUD_SECRET_PATH    "/flash/system/cloud_id.bin"
+#define CLOUD_SECRET_SALT    "epd-cloud-secret-v1"
+#define CLOUD_SECRET_MIN_LEN 32u
+#define CLOUD_PREFS_PATH     "/flash/system/cloud_prefs.json"
+#define CLOUD_OVERRIDE_PATH  "/sdcard/.epd/cloud_override.json"
 
 #define EV_NET        (1u << 0)
 #define EV_CHECKIN    (1u << 1)
@@ -73,6 +74,7 @@ typedef struct
     char build_trust[16];
 
     int64_t time_offset_s;
+    bool time_offset_from_uptime;
     int64_t last_checkin_utc;
     uint32_t last_checkin_tick;
     uint32_t cooldown_s;
@@ -227,7 +229,8 @@ static void load_secret(void)
 {
     char sec[96];
     size_t len = 0;
-    if (epd_device_decrypt_file(CLOUD_SECRET_PATH, CLOUD_SECRET_SALT, sec, sizeof(sec) - 1u, &len) && len >= 32u)
+    if (epd_device_decrypt_file(CLOUD_SECRET_PATH, CLOUD_SECRET_SALT, sec, sizeof(sec) - 1u, &len) &&
+        len >= CLOUD_SECRET_MIN_LEN)
     {
         sec[len] = '\0';
         copy_str(s_cld.device_secret, sizeof(s_cld.device_secret), sec);
@@ -236,17 +239,19 @@ static void load_secret(void)
     memset(sec, 0, sizeof(sec));
 }
 
-static void save_secret(const char *secret)
+static bool save_secret(const char *secret)
 {
-    if (!secret || strlen(secret) < 16u) return;
+    if (!secret) return false;
+    size_t len = strlen(secret);
+    if (len < CLOUD_SECRET_MIN_LEN || len >= sizeof(s_cld.device_secret)) return false;
     storage_lock();
     mkdir("/flash/system", 0755);
     storage_unlock();
-    if (epd_device_encrypt_file(CLOUD_SECRET_PATH, CLOUD_SECRET_SALT, secret, strlen(secret)))
-    {
-        copy_str(s_cld.device_secret, sizeof(s_cld.device_secret), secret);
-        s_cld.registered = true;
-    }
+    if (!epd_device_encrypt_file(CLOUD_SECRET_PATH, CLOUD_SECRET_SALT, secret, len))
+        return false;
+    copy_str(s_cld.device_secret, sizeof(s_cld.device_secret), secret);
+    s_cld.registered = true;
+    return true;
 }
 
 #if defined(EPD_DEBUG_CONSOLE) || defined(EPD_TEST_DEBUG)
@@ -353,10 +358,20 @@ static epd_http_stream_action_t collect_on_body(void *user, const unsigned char 
 static int64_t effective_unix_time(void)
 {
     int64_t utc = system_time_get_utc();
-    if (utc > 1700000000LL) return utc + s_cld.time_offset_s;
-    if (s_cld.time_offset_s > 1700000000LL)
-        return s_cld.time_offset_s + (int64_t)((uint64_t)rt_tick_get() / RT_TICK_PER_SECOND);
-    return (int64_t)((uint64_t)rt_tick_get() / RT_TICK_PER_SECOND);
+    if (utc > 1700000000LL)
+    {
+        if (s_cld.time_offset_from_uptime)
+        {
+            s_cld.time_offset_s = 0;
+            s_cld.time_offset_from_uptime = false;
+            return utc;
+        }
+        return utc + s_cld.time_offset_s;
+    }
+    int64_t uptime_s = (int64_t)((uint64_t)rt_tick_get() / RT_TICK_PER_SECOND);
+    if (s_cld.time_offset_from_uptime)
+        return s_cld.time_offset_s + uptime_s;
+    return uptime_s;
 }
 
 static void sync_server_time(int64_t server_time)
@@ -366,15 +381,22 @@ static void sync_server_time(int64_t server_time)
     if (local_utc > 1700000000LL)
     {
         s_cld.time_offset_s = server_time - local_utc;
+        s_cld.time_offset_from_uptime = false;
     }
     else
     {
         /* Also help RTC sync if automatic time is on and RTC isn't set yet. */
         uint32_t tok = system_time_ntp_token();
         if (tok && system_time_apply_ntp(tok, server_time))
+        {
             s_cld.time_offset_s = 0;
+            s_cld.time_offset_from_uptime = false;
+        }
         else
+        {
             s_cld.time_offset_s = server_time - (int64_t)((uint64_t)rt_tick_get() / RT_TICK_PER_SECOND);
+            s_cld.time_offset_from_uptime = true;
+        }
     }
 }
 
@@ -501,10 +523,9 @@ bool epd_cloud_ensure_registered(void)
             const cJSON *tr  = cJSON_GetObjectItemCaseSensitive(root, "build_trust");
             if (cJSON_IsNumber(st)) sync_server_time((int64_t)st->valuedouble);
             if (cJSON_IsString(tr)) copy_str(s_cld.build_trust, sizeof(s_cld.build_trust), tr->valuestring);
-            if (cJSON_IsString(sec) && strlen(sec->valuestring) >= 16u)
+            if (cJSON_IsString(sec) && strlen(sec->valuestring) >= CLOUD_SECRET_MIN_LEN)
             {
-                save_secret(sec->valuestring);
-                reg_ok = true;
+                reg_ok = save_secret(sec->valuestring);
             }
         }
         if (root) epd_json_delete(root);
@@ -683,15 +704,21 @@ static void upload_pending_crashes(void)
     }
 }
 
-static void fetch_and_apply_eval_bundle(void)
+static bool fetch_and_apply_eval_bundle(int *out_status)
 {
     int status = 0;
     char *body = NULL;
     size_t len = 0;
-    if (!epd_cloud_signed_request("GET", "/api/v1/eval/bundle", NULL, 0, NULL, NULL,
-                                  &status, &body, &len))
-        return;
+    bool req_ok = epd_cloud_signed_request("GET", "/api/v1/eval/bundle", NULL, 0, NULL, NULL,
+                                           &status, &body, &len);
+    if (out_status) *out_status = status;
+    if (!req_ok)
+    {
+        if (body) epd_app_free(body);
+        return false;
+    }
 
+    bool ok = false;
     if (status == 200 && body)
     {
         cJSON *root = NULL;
@@ -709,19 +736,20 @@ static void fetch_and_apply_eval_bundle(void)
                     char *btxt = cJSON_PrintUnformatted(jbun);
                     if (btxt)
                     {
-                        (void)epd_eval_apply_bundle_json(btxt, strlen(btxt), ver);
+                        ok = epd_eval_apply_bundle_json(btxt, strlen(btxt), ver);
                         cJSON_free(btxt);
                     }
                 }
             }
-            else if (strcmp(st, "pending") == 0) epd_eval_set_status(EPD_EVAL_PENDING);
-            else if (strcmp(st, "rejected") == 0) epd_eval_set_status(EPD_EVAL_REJECTED);
-            else if (strcmp(st, "revoked") == 0) epd_eval_set_status(EPD_EVAL_REVOKED);
-            else epd_eval_set_status(EPD_EVAL_NONE);
+            else if (strcmp(st, "pending") == 0) { epd_eval_set_status(EPD_EVAL_PENDING); ok = true; }
+            else if (strcmp(st, "rejected") == 0) { epd_eval_set_status(EPD_EVAL_REJECTED); ok = true; }
+            else if (strcmp(st, "revoked") == 0) { epd_eval_set_status(EPD_EVAL_REVOKED); ok = true; }
+            else { epd_eval_set_status(EPD_EVAL_NONE); ok = true; }
         }
         if (root) epd_json_delete(root);
     }
     if (body) epd_app_free(body);
+    return ok;
 }
 
 static void parse_geo_json(const cJSON *jgeo, epd_cloud_geo_t *out)
@@ -781,8 +809,8 @@ static void execute_remote_commands(const cJSON *cmds)
         }
         else if (strcmp(ct, "refresh_eval_bundle") == 0)
         {
-            fetch_and_apply_eval_bundle();
-            ack_remote_command(cid, "acked", "eval_refreshed");
+            bool ok = fetch_and_apply_eval_bundle(NULL);
+            ack_remote_command(cid, ok ? "acked" : "failed", ok ? "eval_refreshed" : "eval_refresh_failed");
         }
         else if (strcmp(ct, "clear_ota_cache") == 0)
         {
@@ -990,7 +1018,7 @@ static bool perform_checkin(void)
                 {
                     if ((cur_ev.active && cur_ev.config_version != srv_ver) ||
                         (!cur_ev.active && allow_auto))
-                        fetch_and_apply_eval_bundle();
+                        (void)fetch_and_apply_eval_bundle(NULL);
                 }
                 else if (strcmp(st_str, "pending") == 0)
                 {
@@ -1064,17 +1092,24 @@ static void handle_eval_request_op(void)
 
     if (ok && status == 200 && resp)
     {
+        bool op_ok = false;
         cJSON *root = NULL;
         if (epd_json_parse(resp, len, &root) == EPD_JSON_OK && cJSON_IsObject(root))
         {
             const cJSON *st = cJSON_GetObjectItemCaseSensitive(root, "status");
             const char *ss = cJSON_IsString(st) ? st->valuestring : "pending";
-            if (strcmp(ss, "approved") == 0) fetch_and_apply_eval_bundle();
-            else if (strcmp(ss, "pending") == 0) epd_eval_set_status(EPD_EVAL_PENDING);
-            else if (strcmp(ss, "rejected") == 0) epd_eval_set_status(EPD_EVAL_REJECTED);
+            if (strcmp(ss, "approved") == 0)
+            {
+                int bst = 0;
+                op_ok = fetch_and_apply_eval_bundle(&bst);
+                if (!op_ok && bst != 0) s_cld.eval_op_http_status = bst;
+            }
+            else if (strcmp(ss, "pending") == 0) { epd_eval_set_status(EPD_EVAL_PENDING); op_ok = true; }
+            else if (strcmp(ss, "rejected") == 0) { epd_eval_set_status(EPD_EVAL_REJECTED); op_ok = true; }
+            else op_ok = true;
         }
         if (root) epd_json_delete(root);
-        s_cld.eval_op_state = EPD_CLOUD_OP_OK;
+        s_cld.eval_op_state = op_ok ? EPD_CLOUD_OP_OK : EPD_CLOUD_OP_ERROR;
     }
     else
     {
@@ -1087,8 +1122,10 @@ static void handle_eval_sync_op(void)
 {
     if (!s_cld.configured) { s_cld.eval_op_state = EPD_CLOUD_OP_UNCONFIGURED; return; }
     if (!network_ready())  { s_cld.eval_op_state = EPD_CLOUD_OP_OFFLINE; return; }
-    fetch_and_apply_eval_bundle();
-    s_cld.eval_op_state = EPD_CLOUD_OP_OK;
+    int status = 0;
+    bool ok = fetch_and_apply_eval_bundle(&status);
+    s_cld.eval_op_http_status = status;
+    s_cld.eval_op_state = ok ? EPD_CLOUD_OP_OK : EPD_CLOUD_OP_ERROR;
 }
 
 static void handle_eval_exit_op(void)
@@ -1120,7 +1157,15 @@ static void cloud_worker_entry(void *arg)
                       RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
                       RT_WAITING_FOREVER, &recved);
 
-        if (!sleep_guard_acquire_drain(&s_cld_hold)) continue;
+        if (!sleep_guard_acquire_drain(&s_cld_hold))
+        {
+            if (recved & (EV_EVAL_REQ | EV_EVAL_SYNC | EV_EVAL_EXIT))
+            {
+                s_cld.eval_op_http_status = 0;
+                s_cld.eval_op_state = EPD_CLOUD_OP_ERROR;
+            }
+            continue;
+        }
         s_cld.busy = true;
 
         if (recved & EV_EVAL_EXIT)
@@ -1223,6 +1268,12 @@ bool epd_cloud_set_telemetry_enabled(bool enabled)
     return save_prefs();
 }
 
+void epd_cloud_reload_prefs(void)
+{
+    ensure_cld_zeroed();
+    load_prefs();
+}
+
 uint32_t epd_cloud_fw_version_code(void)
 {
     return (uint32_t)EPD_FW_VERSION_CODE_VAL;
@@ -1276,6 +1327,7 @@ void epd_cloud_request_eval_async(void)
 {
     ensure_cld_zeroed();
     if (!s_cld.configured) { s_cld.eval_op_state = EPD_CLOUD_OP_UNCONFIGURED; return; }
+    if (!s_cld.worker) { s_cld.eval_op_http_status = 0; s_cld.eval_op_state = EPD_CLOUD_OP_ERROR; return; }
     s_cld.eval_op_state = EPD_CLOUD_OP_RUNNING;
     rt_event_send(&s_cld.ev, EV_EVAL_REQ);
 }
@@ -1284,6 +1336,7 @@ void epd_cloud_sync_eval_async(void)
 {
     ensure_cld_zeroed();
     if (!s_cld.configured) { s_cld.eval_op_state = EPD_CLOUD_OP_UNCONFIGURED; return; }
+    if (!s_cld.worker) { s_cld.eval_op_http_status = 0; s_cld.eval_op_state = EPD_CLOUD_OP_ERROR; return; }
     s_cld.eval_op_state = EPD_CLOUD_OP_RUNNING;
     rt_event_send(&s_cld.ev, EV_EVAL_SYNC);
 }
@@ -1291,7 +1344,7 @@ void epd_cloud_sync_eval_async(void)
 void epd_cloud_exit_eval_async(void)
 {
     ensure_cld_zeroed();
-    if (!s_cld.configured)
+    if (!s_cld.configured || !s_cld.worker)
     {
         epd_eval_clear();
         s_cld.eval_op_state = EPD_CLOUD_OP_OK;

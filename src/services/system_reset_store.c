@@ -50,10 +50,19 @@ rt_err_t reset_record_read(reset_record_t *record, bool *exists)
     {
         int old = exists_at(RESET_PATH ".old"), temporary = exists_at(RESET_PATH ".tmp");
         if (old < 0 || temporary < 0) goto done;
-        if (!old && !temporary) { *exists = false; result = RT_EOK; goto done; }
-        /* An uncommitted temporary alone is not authorization to clear data. */
-        if (!old || !storage_record_load(RESET_PATH ".old", RESET_MAGIC, RESET_VERSION,
-                                        record, sizeof(*record)) || !record_valid(record)) goto done;
+        if (!old)
+        {
+            /* An uncommitted temporary alone is not authorization to clear data;
+             * discard any orphaned .tmp left by a power loss before rename. */
+            if (temporary && unlink(RESET_PATH ".tmp") != 0 &&
+                errno != ENOENT && errno != -ENOENT)
+                goto done;
+            *exists = false;
+            result = RT_EOK;
+            goto done;
+        }
+        if (!storage_record_load(RESET_PATH ".old", RESET_MAGIC, RESET_VERSION,
+                                 record, sizeof(*record)) || !record_valid(record)) goto done;
         result = reset_record_write(record);
         goto done;
     }

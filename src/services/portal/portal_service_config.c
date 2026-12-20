@@ -519,7 +519,8 @@ static int handle_eval_submit(bool speech, const ai_cjson *root, char *output, s
             return error_response(true, EPD_SPEECH_INVALID, false, output, capacity);
         const ai_cjson *rate_item = field(root, "rate");
         double min = provider == SPEECH_TENCENT ? 0.6 : 0.5;
-        float rate = 1.0f;
+        /* 0.0f instructs epd_eval_speech_set_voice_rate() to preserve the saved/default rate. */
+        float rate = 0.0f;
         if (rate_item)
         {
             if (!ai_cjson_IsNumber(rate_item) || !isfinite(rate_item->valuedouble) ||
