@@ -172,13 +172,19 @@ static void test_ai_sse(void)
 typedef struct {
     char streamed[1024];
     unsigned text_events;
+    unsigned search_starts;
+    unsigned search_dones;
+    unsigned search_errors;
     bool cancel_on_second;
 } proto_sink_t;
 
 static bool on_proto_event(const epd_ai_event_t *ev, void *user)
 {
     proto_sink_t *s = user;
-    if (ev->kind == EPD_AI_EVENT_TEXT && ev->text && ev->text_size)
+    if (ev->kind == EPD_AI_EVENT_SEARCH_START) ++s->search_starts;
+    else if (ev->kind == EPD_AI_EVENT_SEARCH_DONE) ++s->search_dones;
+    else if (ev->kind == EPD_AI_EVENT_SEARCH_ERROR) ++s->search_errors;
+    else if (ev->kind == EPD_AI_EVENT_TEXT && ev->text && ev->text_size)
     {
         ++s->text_events;
         size_t cur = strlen(s->streamed);
@@ -304,6 +310,99 @@ static void test_ai_protocol_streaming(void)
     puts("PASS ai_protocol: chunked Chat SSE, truncation, callback cancel, duplicate keys, refusal, 0 leaks");
 }
 
+static void init_responses_fixture(ai_profile_t *prof, epd_ai_request_t *req, epd_ai_message_t *msg)
+{
+    init_chat_fixture(prof, req, msg, true);
+    prof->public.protocol = EPD_AI_RESPONSES;
+    prof->public.models[0].capabilities |= EPD_AI_CAP_NATIVE | EPD_AI_CAP_WEB_SEARCH;
+    req->web_search = 1;
+}
+
+static void test_ai_protocol_web_search(void)
+{
+    ai_profile_t prof;
+    epd_ai_request_t req;
+    epd_ai_message_t msg;
+    init_responses_fixture(&prof, &req, &msg);
+
+    /* Case 1: search completed -> open_page failed -> open_page completed -> answer.
+     * Secondary open_page failure must not emit SEARCH_ERROR or pollute error_code. */
+    epd_ai_result_t res = {.struct_size = sizeof(res), .version = EPD_AI_VERSION};
+    proto_sink_t sink = {0};
+    ai_protocol_t *proto = NULL;
+    CHECK(ai_protocol_open(&prof, &req, on_proto_event, &sink, &res, &proto) == EPD_AI_OK);
+    const char *sse_mixed =
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"ws_0\",\"type\":\"web_search_call\",\"status\":\"in_progress\"}}\n\n"
+        "data: {\"type\":\"response.web_search_call.searching\",\"output_index\":0,\"item_id\":\"ws_0\"}\n\n"
+        "data: {\"type\":\"response.web_search_call.completed\",\"output_index\":0,\"item_id\":\"ws_0\"}\n\n"
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_0\",\"type\":\"web_search_call\",\"status\":\"completed\"}}\n\n"
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"ws_1\",\"type\":\"web_search_call\",\"status\":\"in_progress\"}}\n\n"
+        "data: {\"type\":\"response.web_search_call.completed\",\"output_index\":1,\"item_id\":\"ws_1\"}\n\n"
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"ws_1\",\"type\":\"web_search_call\",\"status\":\"failed\"}}\n\n"
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"id\":\"ws_2\",\"type\":\"web_search_call\",\"status\":\"in_progress\"}}\n\n"
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"id\":\"ws_2\",\"type\":\"web_search_call\",\"status\":\"completed\"}}\n\n"
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":3,\"item\":{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n"
+        "data: {\"type\":\"response.content_part.added\",\"output_index\":3,\"item_id\":\"msg_0\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n"
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":3,\"item_id\":\"msg_0\",\"content_index\":0,\"delta\":\"ok\"}\n\n"
+        "data: {\"type\":\"response.output_text.done\",\"output_index\":3,\"item_id\":\"msg_0\",\"content_index\":0,\"text\":\"ok\"}\n\n"
+        "data: {\"type\":\"response.content_part.done\",\"output_index\":3,\"item_id\":\"msg_0\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"ok\"}}\n\n"
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":3,\"item\":{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n"
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":["
+        "{\"id\":\"ws_0\",\"type\":\"web_search_call\",\"status\":\"completed\"},"
+        "{\"id\":\"ws_1\",\"type\":\"web_search_call\",\"status\":\"failed\"},"
+        "{\"id\":\"ws_2\",\"type\":\"web_search_call\",\"status\":\"completed\"},"
+        "{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n";
+    CHECK(ai_protocol_feed(proto, sse_mixed, strlen(sse_mixed)) == EPD_AI_OK);
+    CHECK(ai_protocol_finish(proto) == EPD_AI_OK);
+    CHECK(res.complete && res.error_code[0] == '\0');
+    CHECK(sink.search_errors == 0 && sink.search_dones == 3);
+    ai_protocol_close(proto);
+    result_free(&res);
+    CHECK(ai_live_allocs == 0);
+
+    /* Case 2: First search fails, second succeeds -> error_code cleared & SEARCH_DONE emitted. */
+    res = (epd_ai_result_t){.struct_size = sizeof(res), .version = EPD_AI_VERSION};
+    memset(&sink, 0, sizeof(sink));
+    CHECK(ai_protocol_open(&prof, &req, on_proto_event, &sink, &res, &proto) == EPD_AI_OK);
+    const char *sse_retry =
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"ws_0\",\"type\":\"web_search_call\",\"status\":\"in_progress\"}}\n\n"
+        "data: {\"type\":\"response.web_search_call.completed\",\"output_index\":0,\"item_id\":\"ws_0\"}\n\n"
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_0\",\"type\":\"web_search_call\",\"status\":\"failed\"}}\n\n"
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"ws_1\",\"type\":\"web_search_call\",\"status\":\"in_progress\"}}\n\n"
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"ws_1\",\"type\":\"web_search_call\",\"status\":\"completed\"}}\n\n"
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":["
+        "{\"id\":\"ws_0\",\"type\":\"web_search_call\",\"status\":\"failed\"},"
+        "{\"id\":\"ws_1\",\"type\":\"web_search_call\",\"status\":\"completed\"}]}}\n\n";
+    CHECK(ai_protocol_feed(proto, sse_retry, strlen(sse_retry)) == EPD_AI_OK);
+    CHECK(ai_protocol_finish(proto) == EPD_AI_OK);
+    CHECK(res.complete && res.error_code[0] == '\0');
+    CHECK(sink.search_errors == 1 && sink.search_dones == 1);
+    ai_protocol_close(proto);
+    result_free(&res);
+    CHECK(ai_live_allocs == 0);
+
+    /* Case 3: Genuine total failure (web_search_call.completed followed by status=failed)
+     * must NOT prematurely emit SEARCH_DONE and MUST emit SEARCH_ERROR + error_code. */
+    res = (epd_ai_result_t){.struct_size = sizeof(res), .version = EPD_AI_VERSION};
+    memset(&sink, 0, sizeof(sink));
+    CHECK(ai_protocol_open(&prof, &req, on_proto_event, &sink, &res, &proto) == EPD_AI_OK);
+    const char *sse_fail =
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"ws_0\",\"type\":\"web_search_call\",\"status\":\"in_progress\"}}\n\n"
+        "data: {\"type\":\"response.web_search_call.completed\",\"output_index\":0,\"item_id\":\"ws_0\"}\n\n"
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_0\",\"type\":\"web_search_call\",\"status\":\"failed\"}}\n\n"
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":["
+        "{\"id\":\"ws_0\",\"type\":\"web_search_call\",\"status\":\"failed\"}]}}\n\n";
+    CHECK(ai_protocol_feed(proto, sse_fail, strlen(sse_fail)) == EPD_AI_OK);
+    CHECK(ai_protocol_finish(proto) == EPD_AI_OK);
+    CHECK(res.complete && !strcmp(res.error_code, "web_search_failed"));
+    CHECK(sink.search_dones == 0 && sink.search_errors == 1);
+    ai_protocol_close(proto);
+    result_free(&res);
+    CHECK(ai_live_allocs == 0);
+
+    puts("PASS ai_protocol web_search: secondary failure suppressed, retry clears error, total failure reported");
+}
+
 /* ---------------- 3. speech_json.c allocation-free protocol parser ---------------- */
 static void test_speech_json(void)
 {
@@ -351,6 +450,7 @@ int main(void)
 {
     test_ai_sse();
     test_ai_protocol_streaming();
+    test_ai_protocol_web_search();
     test_speech_json();
     CHECK(ai_live_allocs == 0 && ai_live_bytes == 0);
     puts("All AI & Speech zero-key protocol regressions passed.");

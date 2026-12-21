@@ -97,6 +97,7 @@ typedef struct {
     app_work_t work;
     epd_ai_cancel_t cancel;
     bool ready, queued, busy, dirty, save_ok, flushing, flush_pending, cancelled;
+    bool search_succeeded;
     bool storage_bound, readonly, draft_pending;
     storage_volume_t volume;
     uint32_t session, draft_revision, message_revision;
@@ -583,7 +584,7 @@ static void install_current_locked(const demo_index_t *index)
     demo_record_t *r = state->record;
     state->index = *index;
     state->view.auto_read = index->auto_read != 0;
-    state->view.searching = state->view.search_failed = false;
+    state->view.searching = state->view.search_failed = state->search_succeeded = false;
     state->view.tool_status[0] = 0;
     state->dirty = state->draft_pending = false; state->save_ok = true;
     strcpy(state->view.draft, r->draft); ++state->draft_revision;
@@ -1019,7 +1020,12 @@ static bool on_event(const epd_ai_event_t *event, void *user)
         event->kind == EPD_AI_EVENT_SEARCH_ERROR) {
         lock();
         state->view.searching = event->kind == EPD_AI_EVENT_SEARCH_START;
-        if (event->kind == EPD_AI_EVENT_SEARCH_ERROR) state->view.search_failed = true;
+        if (event->kind == EPD_AI_EVENT_SEARCH_DONE) {
+            state->search_succeeded = true;
+            state->view.search_failed = false;
+        } else if (event->kind == EPD_AI_EVENT_SEARCH_ERROR && !state->search_succeeded) {
+            state->view.search_failed = true;
+        }
         changed(); unlock(); return true;
     }
     if (event->kind == EPD_AI_EVENT_TOOL_START) {
@@ -1314,7 +1320,7 @@ static epd_ai_error_t generate(const char *text, bool retry, demo_failure_t *fai
     append_message(DEMO_ROLE_ASSISTANT, "", 0, false);
     r->status = DEMO_RUNNING; r->error = EPD_AI_OK;
     read_current_locked();
-    state->view.searching = state->view.search_failed = false;
+    state->view.searching = state->view.search_failed = state->search_succeeded = false;
     state->view.tool_status[0] = 0;
     bool web_search = state->view.web_search;
     char locale[16];
@@ -2273,7 +2279,7 @@ bool demo_set_web_search(bool enabled)
     if (!app_work_acquire(&state->work, state->service)) { unlock(); return false; }
     state->index.web_search = enabled ? 1u : 0u;
     state->view.web_search = enabled;
-    state->view.search_failed = false;
+    state->view.search_failed = state->search_succeeded = false;
     ++state->draft_revision; state->draft_pending = true;
     state->draft_deadline = rt_tick_get() + rt_tick_from_millisecond(DRAFT_DELAY_MS);
     dirty_locked();

@@ -30,6 +30,7 @@ typedef struct ai_notice {
 struct ai_protocol {
     epd_ai_protocol_t protocol;
     bool stream, seen, terminal, finished, message_started, stop_reason, refusal, turn_incomplete;
+    bool search_succeeded;
     epd_ai_error_t error, native_error;
     char profile[EPD_AI_ID_SIZE], model[EPD_AI_MODEL_SIZE];
     uint32_t revision, features;
@@ -333,8 +334,19 @@ static epd_ai_error_t citations(ai_protocol_t *s, ai_part_t *part, const json *i
     return EPD_AI_OK;
 }
 
+static epd_ai_error_t search_done(ai_protocol_t *s)
+{
+    s->search_succeeded = true;
+    s->result->error_code[0] = 0;
+    return notice(s, EPD_AI_EVENT_SEARCH_DONE, NULL, 0, 0);
+}
+
 static epd_ai_error_t search_error(ai_protocol_t *s, const char *code)
 {
+    /* A failed secondary sub-query or open_page after an earlier search already
+     * succeeded is not an overall search failure; clear searching without
+     * polluting error_code or raising a false search error. */
+    if (s->search_succeeded) return notice(s, EPD_AI_EVENT_SEARCH_DONE, NULL, 0, 0);
     if (!code || !*code) code = "web_search_failed";
     fixed_string(s->result->error_code, sizeof(s->result->error_code), code);
     return notice(s, EPD_AI_EVENT_SEARCH_ERROR, code, strlen(code), 0);
@@ -808,7 +820,7 @@ static epd_ai_error_t response_item(ai_protocol_t *s, unsigned index, json *item
         if (!p->opened && !complete) e = notice(s, EPD_AI_EVENT_SEARCH_START, NULL, 0, 0);
         if (complete && !p->done) e = eq(field(item, "status"), "failed") ?
             search_error(s, field(get(item, "error"), "code")) :
-            notice(s, EPD_AI_EVENT_SEARCH_DONE, NULL, 0, 0);
+            search_done(s);
         if (e) return e;
     } else return EPD_AI_UNSUPPORTED;
     if (retain) e = save(s, p, item);
@@ -899,8 +911,9 @@ static epd_ai_error_t response_event(ai_protocol_t *s, const json *root, const c
         json *item = p->native;
         bool valid = eq(field(item, "type"), "web_search_call");
         if (!valid) return EPD_AI_PROTOCOL;
-        return notice(s, eq(type, "response.web_search_call.completed") ?
-            EPD_AI_EVENT_SEARCH_DONE : EPD_AI_EVENT_SEARCH_START, NULL, 0, 0);
+        /* Defer SEARCH_DONE/SEARCH_ERROR to response.output_item.done, which carries item.status. */
+        if (eq(type, "response.web_search_call.completed")) return EPD_AI_OK;
+        return notice(s, EPD_AI_EVENT_SEARCH_START, NULL, 0, 0);
     }
     if (eq(type, "response.function_call_arguments.delta") || eq(type, "response.function_call_arguments.done")) {
         bool full = eq(type, "response.function_call_arguments.done");
@@ -997,7 +1010,7 @@ static epd_ai_error_t message_block(ai_protocol_t *s, ai_part_t *p, const json *
         if (!field(block, "tool_use_id")) return EPD_AI_PROTOCOL;
         if (!array(content) && !eq(field(content, "type"), "web_search_tool_result_error"))
             return EPD_AI_PROTOCOL;
-        if (complete) e = array(content) ? notice(s, EPD_AI_EVENT_SEARCH_DONE, NULL, 0, 0) :
+        if (complete) e = array(content) ? search_done(s) :
                                           search_error(s, field(content, "error_code"));
     } else if (eq(type, "thinking")) {
         if (!field(block, "thinking")) return EPD_AI_PROTOCOL;
