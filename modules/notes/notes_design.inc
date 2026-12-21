@@ -222,8 +222,10 @@ static bool design_compose_event(notes_compose_event_t code,uint32_t id,const ch
     page->block=id;page->action=code==COMPOSE_FOCUS?A_FOCUS:A_BLOCK;page->value=id;ui_request(0);return true;
 }
 static void design_keyboard_layout(void){
-    if(page->mode==SEARCH && page->editor_host){int kb=page->keyboard?lv_obj_get_height(page->keyboard):0;lv_obj_set_height(page->editor_host,LV_MAX(100,page->height-kb-360));return;}
-    if(!page->composer||!page->toolbar)return;int kb=page->keyboard?lv_obj_get_height(page->keyboard):0;
+    int kb=0;
+    if(page->keyboard){lv_obj_update_layout(page->keyboard);kb=lv_obj_get_height(page->keyboard);}
+    if(page->mode==SEARCH && page->editor_host){lv_obj_set_height(page->editor_host,LV_MAX(100,page->height-kb-360));return;}
+    if(!page->composer||!page->toolbar)return;
     int bottom=page->height-(kb?kb+16:16);
     if(page->progress){int height=page->status.recording||page->status.playing?92:64;lv_obj_set_y(lv_obj_get_parent(page->progress),bottom-height);bottom-=height+8;}
     lv_obj_set_y(page->toolbar,bottom-76);int height=LV_MAX(100,bottom-100-page->composer_top);lv_obj_set_height(page->editor_host,height);notes_composer_resize(page->composer,height);
