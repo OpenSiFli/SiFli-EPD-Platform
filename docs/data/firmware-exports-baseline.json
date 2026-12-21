@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "target": "sf32lb57-epd-gyd7n6_hcpu",
-  "build_id": "bbadee8d9a45a7f913905735c0cacde4c1f9097085289103f8bbc0813770e7d9",
-  "platform_commit": "3d79f7d7f92f6e9eb9d4fa5cf3b962181785b157",
+  "build_id": "b30642b6d13032fcfc602297507d62764cc632745e966210e66c4d434d133efe",
+  "platform_commit": "1fe7f27b368723ad61e951d275e37e7e7869f8db",
   "sdk_commit": "08a1178d01e1e79b8d6ca6ca655bca5f5d87d1d2",
-  "export_count": 1598,
+  "export_count": 1600,
   "exports": [
     "FLAC__stream_decoder_delete",
     "FLAC__stream_decoder_finish",
@@ -1603,6 +1603,8 @@
     "unlink",
     "usleep",
     "vsnprintf",
+    "wlan_service_low_latency_acquire",
+    "wlan_service_low_latency_release",
     "write"
   ]
 }

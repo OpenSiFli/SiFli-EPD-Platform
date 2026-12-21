@@ -8,15 +8,15 @@ description: "由文档构建流水线直接从仓库公开头文件、src/ 与 
 本页由 `docs/scripts/gen-api-index.mjs` 在构建阶段直接从平台公开头文件、`src/` 与 `components/` 的 `RTM_EXPORT` 声明及 `tools/check_app_imports.py` 自动生成，确保与固件真实导出契约零漂移。机器可读 JSON 版本同步发布于 `/api-index.json`。
 
 ::: info 与完整 `main.elf` 导出表的关系
-本页统计仅扫描本仓库跟踪源码（`src/` + `components/`），以便在无 `SiFli-SDK` 固件构建产物的 CI 环境中可确定性复现。完整链接后的固件 `main.elf`（以及独立 `epd-app-sdk` 内的 `firmware/exports.json` 与文档受控基线 `docs/data/firmware-exports-baseline.json`）除本页符号外，还包含 RT-Thread 内核与 SiFli-SDK 导出的底层符号（当前目标板 `RTMSymTab` 总计 **1,598** 项）。其中 `src/ui/platform/epd_app.c` 导出的 `lv_log_add` 在 `RELEASE_SLIM=1` 变体中因关闭 `CONFIG_LV_USE_LOG` 而不可用；最终构建与 Stage B 预检均以配套固件的 `exports.json` / `main.elf` 为准。
+本页统计仅扫描本仓库跟踪源码（`src/` + `components/`），以便在无 `SiFli-SDK` 固件构建产物的 CI 环境中可确定性复现。完整链接后的固件 `main.elf`（以及独立 `epd-app-sdk` 内的 `firmware/exports.json` 与文档受控基线 `docs/data/firmware-exports-baseline.json`）除本页符号外，还包含 RT-Thread 内核与 SiFli-SDK 导出的底层符号（当前目标板 `RTMSymTab` 总计 **1,600** 项）。其中 `src/ui/platform/epd_app.c` 导出的 `lv_log_add` 在 `RELEASE_SLIM=1` 变体中因关闭 `CONFIG_LV_USE_LOG` 而不可用；最终构建与 Stage B 预检均以配套固件的 `exports.json` / `main.elf` 为准。
 :::
 
 ## 统计概览
 
 | 指标 | 数量 | 说明 |
 | --- | ---: | --- |
-| 仓库 `RTM_EXPORT` 导出符号（`src/` + `components/`） | **1282** | `src/` 1236 项 + `components/` 46 项（其中 `epd_compute_pipe.h` 10 项，其余 36 项为仓内计算组件客户端导出；已排除未编译源与测试门控符号） |
-| 平台公开头文件可调用 API | **473** | 分布于 **49** 个已镜像的公开 `.h` 头文件（含 `epd_compute_pipe.h` 与外部数据符号） |
+| 仓库 `RTM_EXPORT` 导出符号（`src/` + `components/`） | **1284** | `src/` 1238 项 + `components/` 46 项（其中 `epd_compute_pipe.h` 10 项，其余 36 项为仓内计算组件客户端导出；已排除未编译源与测试门控符号） |
+| 平台公开头文件可调用 API | **475** | 分布于 **50** 个已镜像的公开 `.h` 头文件（含 `epd_compute_pipe.h` 与外部数据符号） |
 | 运行库增量自动导出（`app_runtime_exports.c`） | **452** | cJSON 4 + libc/POSIX/math 22 + LVGL v9 426（其余核心 LVGL/cJSON 符号由平台其他 `.c` 导出） |
 | 禁止导入的平台私有内存原语（`PRIVATE_MEMORY_IMPORTS`） | **32** | 平台内部记账结算与受信任上下文原语，构建期与 Stage B 预检强制拦截 |
 
@@ -327,6 +327,12 @@ description: "由文档构建流水线直接从仓库公开头文件、src/ 与 
 源码：`src/platform/epd_rt_context_port.h`
 
 `rt_object_global_scope_enter` · `rt_object_global_scope_leave` · `rt_thread_mem_context_get`
+
+#### `services/net/wlan_service.h`（2）
+
+源码：`src/services/net/wlan_service.h`
+
+`wlan_service_low_latency_acquire` · `wlan_service_low_latency_release`
 
 ## 运行库增量自动导出表（`app_runtime_exports.c`）
 
