@@ -22,10 +22,14 @@
 #include "network.h"
 #include "network_reset.h"
 #include "wlan_service.h"
+#include "platform/epd_device_id.h"
 #include "ui/ui_app.h"
 
 #include <string.h>
 #include <rthw.h>
+#ifdef PKG_USING_MBEDTLS
+#include "mbedtls/sha256.h"
+#endif
 
 #include "bts2_app_inc.h"
 #include "ble_connection_manager.h"
@@ -818,17 +822,68 @@ static int btpan_bt_event_handle(uint16_t type, uint16_t event_id, uint8_t *data
 }
 
 /*---------------------------------------------------------------------------*/
-/* 本机蓝牙 MAC 地址（NVDS 持久化，重启后生效）
+/* 本机蓝牙 MAC 地址（基于芯片唯一 eFuse UID 派生，每机唯一，首次开机即生效）
  *
- * 开机协议栈就绪后将下面这组自定义地址写入 NVDS；
- * 写入后需【重启设备】才会生效（协议栈启动时才重新读取）。
+ * 通过覆写 SDK 弱钩子 ble_request_public_address()，在 bt_stack_nvds_init()
+ * 和 lcpu_power_on() 之前写入 NVDS：
+ *  - 首次升级/清零 NVDS 后当次开机即生效，无需二次重启；
+ *  - 后续开机因地址一致直接跳过写入，零 Flash 磨损；
+ *  - 遵循 IEEE 802 本地管理单播规范（MSB 字节 bit1=1, bit0=0），
+ *    并避开 Classic BT 保留 IAC LAP 区间 (0x9E8B00..0x9E8B3F)。
+ *  - BLE HID 静态随机地址也会基于此唯一公开地址自动派生，避免多机同场冲突。
  *---------------------------------------------------------------------------*/
-/* 自定义本机蓝牙 MAC（直接修改数组即可；显示顺序：下标 0 为显示首字节，
-   即 02:4C:56:45:50:44） */
-static const uint8_t s_custom_bd_addr[6] = { 0x02, 0x42, 0x56, 0x45, 0x50, 0x44 };
+static bool btpan_derive_device_bd_addr(uint8_t out[6])
+{
+    epd_device_id_init();
+    if (strcmp(epd_device_id_uid_source(), "efuse") != 0)
+        return false;
 
-/* NVDS 地址写入接口（声明见 bf0_sibles_nvds.h；实现位于 service/common/bf0_bt_nvds.c） */
-extern uint8_t ble_nvds_update_address(bd_addr_t *addr, ble_common_update_type_t u_type, uint8_t is_flush);
+    uint8_t uid[EPD_CHIP_ID_BYTES];
+    if (!epd_device_id_raw(uid))
+        return false;
+
+    static const uint8_t domain[] = "epd-bt-bdaddr-v1";
+#ifdef PKG_USING_MBEDTLS
+    mbedtls_sha256_context ctx;
+    uint8_t digest[32];
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts_ret(&ctx, 0);
+    mbedtls_sha256_update_ret(&ctx, domain, sizeof(domain) - 1u);
+    mbedtls_sha256_update_ret(&ctx, uid, sizeof(uid));
+    mbedtls_sha256_finish_ret(&ctx, digest);
+    mbedtls_sha256_free(&ctx);
+    memcpy(out, digest, 6u);
+    memset(digest, 0, sizeof(digest));
+#else
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < sizeof(domain) - 1u; ++i)
+        h = (h ^ domain[i]) * 1099511628211ull;
+    for (size_t i = 0; i < sizeof(uid); ++i)
+        h = (h ^ uid[i]) * 1099511628211ull;
+    for (unsigned i = 0; i < 6u; ++i)
+        out[i] = (uint8_t)((h >> (i * 8u)) & 0xFFu);
+#endif
+
+    /* bd_addr_t is little-endian: out[5] is MSB (OUI octet 0).
+     * Set IEEE 802 locally-administered (bit 1 = 1) unicast (bit 0 = 0). */
+    out[5] = (uint8_t)((out[5] & 0xFEu) | 0x02u);
+
+    /* Avoid Bluetooth Classic reserved IAC LAP range (0x9E8B00..0x9E8B3F)
+     * as well as all-zero / all-ones LAPs. */
+    uint32_t lap = ((uint32_t)out[2] << 16) | ((uint32_t)out[1] << 8) | out[0];
+    if ((lap >= 0x9E8B00u && lap <= 0x9E8B3Fu) || lap == 0x000000u || lap == 0xFFFFFFu)
+        out[0] ^= 0x5Au;
+
+    return true;
+}
+
+ble_common_update_type_t ble_request_public_address(bd_addr_t *addr)
+{
+    if (!addr) return BLE_UPDATE_NO_UPDATE;
+    if (!btpan_derive_device_bd_addr(addr->addr))
+        return BLE_UPDATE_NO_UPDATE;
+    return BLE_UPDATE_ALWAYS;
+}
 
 void btpan_get_local_addr(char *buf, rt_size_t len)
 {
@@ -843,8 +898,8 @@ void btpan_get_local_addr(char *buf, rt_size_t len)
         return;
 
     rt_snprintf(buf, len, "%02X:%02X:%02X:%02X:%02X:%02X",
-                addr.addr[0], addr.addr[1], addr.addr[2],
-                addr.addr[3], addr.addr[4], addr.addr[5]);
+                addr.addr[5], addr.addr[4], addr.addr[3],
+                addr.addr[2], addr.addr[1], addr.addr[0]);
 }
 
 /*---------------------------------------------------------------------------*/
@@ -952,29 +1007,26 @@ static void btpan_apply_enabled(void)
         g_pan.bt_connected = RT_FALSE;
         g_pan.pan_connected = RT_FALSE;
         g_pan.stop_bluetooth = RT_FALSE;
+        if (!g_pan.enabled) btpan_devices_prune_unpaired();
     }
+    bool reopened = false;
     if (g_suspend.controller_closed && g_pan.stack_ready && btpan_bluetooth_allowed())
     {
         g_suspend.controller_closed = false;
+        reopened = true;
         bt_interface_open_bt();
     }
+    /* Apply scan mode AFTER clearing stop_bluetooth so a rapid OFF->ON never
+     * writes scan mode 0 and leaves the controller undiscoverable/unconnectable. */
+    if (g_pan.stack_ready && !reopened && !(g_suspend.controller_closed && btpan_bluetooth_allowed()))
+        btpan_scan_mode(btpan_desired_scan_mode());
     btpan_resume_pan();
     btpan_notify_state();
 }
 
 static void btpan_stack_ready(void)
 {
-    bd_addr_t addr;
-
     g_pan.stack_ready = RT_TRUE;
-
-    /* 写入自定义本机蓝牙 MAC（NVDS 持久化，重启后生效） */
-    if (!g_reset.status.paused && !g_suspend.held)
-    {
-        memcpy(addr.addr, s_custom_bd_addr, sizeof(s_custom_bd_addr));
-        if (ble_nvds_update_address(&addr, BLE_UPDATE_ALWAYS, 1) != 0)
-            LOG_E("set custom bd addr failed");
-    }
 
     if (g_pan.local_name[0] != '\0') g_devices.name_pending = true;
 
