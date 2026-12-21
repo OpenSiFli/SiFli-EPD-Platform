@@ -17,14 +17,14 @@ Both connection modes share the same Device Web Portal service and account store
 
 | Mode | How to Enable | Access URL | Notes |
 | --- | --- | --- | --- |
-| **LAN Wi-Fi** | Connect to a router under **Settings → Wireless & Connectivity → WLAN**; view the IP address or scan the QR code under **Wireless Transfer → Web Portal** | `http://<device-lan-ip>/` | Router-assigned IP (may change across reconnects); allows the device to access internet AI, speech, and weather services simultaneously. |
-| **Device Hotspot (SoftAP)** | Turn on the hotspot under **Wireless Transfer** and connect your computer to the SSID and password shown on screen | `http://192.168.169.1/` | Ideal when no router is available; provides local browser and CLI access only and does not route internet traffic. |
+| **LAN Wi-Fi** | Connect to a router under **Settings → Wireless & Connectivity → WLAN**; view the IP address or scan the QR code under **Web Portal** | `http://<device-lan-ip>/` | Router-assigned IP (may change across reconnects); allows the device to access internet AI, speech, and weather services simultaneously. |
+| **Device Hotspot (SoftAP)** | Turn on the hotspot under **Web Portal** and connect your computer to the SSID and password shown on screen | `http://192.168.169.1/` | Ideal when no router is available; provides local browser and CLI access only and does not route internet traffic. |
 
 ## 2. Create & Manage Portal Accounts
 
 Before using the Device Web Portal for the first time, complete one-time account initialization on the device:
 
-1. On the device, open **Wireless Transfer → Web Account Management**, tap **Enable Initial Account Setup**, and note the one-time setup code shown on screen (valid for 5 minutes).
+1. On the device, open **Web Portal → Web Account Management**, tap **Enable Initial Account Setup**, and note the one-time setup code shown on screen (valid for 5 minutes).
 2. Open the device URL in your browser, fill in the username, password, password confirmation, and one-time setup code, then submit:
    - Username: 3–32 ASCII letters, digits, `_`, `.`, or `-`;
    - Password: 8–64 UTF-8 bytes.

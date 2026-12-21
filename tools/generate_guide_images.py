@@ -768,7 +768,7 @@ def draw_hero_03_home_widgets(c: Canvas, lang: str) -> None:
 def draw_hero_04_wifi_portal(c: Canvas, lang: str) -> None:
     zh = lang == "zh"
 
-    # Left: Real Wireless Transfer screen (9:16 inner screen 216x384, outer 230x398)
+    # Left: Real Web Portal screen (9:16 inner screen 216x384, outer 230x398)
     lx, ly, lw, lh = 62, 111, 230, 398
     draw_real_screen(c, capture_file(lang, "portal"), lx, ly, lw, lh, radius=18, bezel=7)
     draw_callout(c, lx + lw + 3, ly + 74, 1)
@@ -1045,7 +1045,7 @@ CHAPTERS: list[dict] = [
             "title": "Wi-Fi 与手机网页管理",
             "items": [
                 ("连接同一 Wi-Fi", "在「设置 → 无线与连接 → WLAN」联网，或手动开启设备热点。"),
-                ("手机打开网页后台", "打开「无线传输」，连网后手机扫码或访问 http://<ip>/。"),
+                ("手机打开网页后台", "打开「网页管理」，连网后手机扫码或访问 http://<ip>/。"),
                 ("首次 8 位配对码", "在「网页账户管理」生成 8 位一次性码，手机端输入配对。"),
                 ("传书与粘贴服务密钥", "手机浏览器上传电子书和字体，并一站配置 AI、语音与天气。"),
             ],
@@ -1054,7 +1054,7 @@ CHAPTERS: list[dict] = [
             "title": "Wi-Fi & Web Portal",
             "items": [
                 ("Connect to Wi-Fi", "Join WLAN in Settings → Wireless & connections, or start hotspot."),
-                ("Open Web Portal", "Open Wireless transfer, then scan QR or visit http://<ip>/."),
+                ("Open Web Portal", "Open the Web Portal app, scan QR, or visit http://<ip>/."),
                 ("8-digit pairing code", "Generate an 8-digit code in Web accounts and enter it on phone."),
                 ("Upload files & paste API keys", "Upload books and fonts, or set up AI, Speech, and Weather."),
             ],

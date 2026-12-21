@@ -10,7 +10,7 @@
     "center_bluetooth": {"zh_cn": "蓝牙", "en_us": "Bluetooth"},
     "center_frontlight_temp": {"zh_cn": "前光色温", "en_us": "Light tone"},
     "center_full_refresh": {"zh_cn": "一键全刷", "en_us": "Full refresh"},
-    "center_portal": {"zh_cn": "无线传输", "en_us": "Portal"},
+    "center_portal": {"zh_cn": "网页管理", "en_us": "Portal"},
     "center_touch_guard": {"zh_cn": "触控防误触", "en_us": "Touch guard"},
     "center_touch_guard_hint": {"zh_cn": "防误触已开启，长按上侧键 1.5 秒解除", "en_us": "Touch guard on · Hold Upper side key 1.5s"},
     "center_clear_all": {"zh_cn": "全部清除", "en_us": "Clear all"},
