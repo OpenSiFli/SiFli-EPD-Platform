@@ -47,6 +47,9 @@ bool wlan_network_id_equal(const wlan_network_id_t *a, const wlan_network_id_t *
 #define OPEN_RETRY_LIMIT 2u
 #define SLEEP_HANDOFF_RETRY_LIMIT 3u
 #define OPEN_RETRY_STEP_MS 750u
+#define DHCP_RETRY_INTERVAL_MS 8000u
+#define DHCP_RETRY_LIMIT 2u
+#define DHCP_TIMEOUT_MS 25000u
 
 typedef enum { CMD_NONE, CMD_SCAN, CMD_CONNECT, CMD_DISCONNECT, CMD_FORGET, CMD_AUTO,
     CMD_POWERSAVE, CMD_IPV4, CMD_AP_START, CMD_AP_STOP, CMD_AP_DEAUTH, CMD_BAND } command_kind_t;
@@ -97,6 +100,74 @@ static bool open_retry_due(open_retry_t *retry, uint32_t epoch, bool allowed)
     if (open_retry_wait(retry, rt_tick_get()) != 0) return false;
     retry->pending = false;
     return true;
+}
+
+typedef struct
+{
+    rt_tick_t started;
+    rt_tick_t last_retry;
+    unsigned retries;
+    bool active;
+    bool background;
+} dhcp_watch_t;
+
+typedef enum
+{
+    DHCP_WATCH_NONE = 0,
+    DHCP_WATCH_RETRY,
+    DHCP_WATCH_TIMEOUT,
+} dhcp_watch_action_t;
+
+static void dhcp_watch_reset(dhcp_watch_t *watch)
+{
+    memset(watch, 0, sizeof(*watch));
+}
+
+static dhcp_watch_action_t dhcp_watch_step(dhcp_watch_t *watch, bool waiting_dhcp,
+                                           bool reset_session, bool background,
+                                           rt_tick_t now)
+{
+    if (!waiting_dhcp)
+    {
+        dhcp_watch_reset(watch);
+        return DHCP_WATCH_NONE;
+    }
+    if (!watch->active || reset_session)
+    {
+        watch->active = true;
+        watch->started = now;
+        watch->last_retry = now;
+        watch->retries = 0;
+        watch->background = background;
+        return DHCP_WATCH_NONE;
+    }
+    rt_tick_t elapsed = now - watch->started;
+    if (elapsed >= rt_tick_from_millisecond(DHCP_TIMEOUT_MS))
+        return DHCP_WATCH_TIMEOUT;
+    if (watch->retries < DHCP_RETRY_LIMIT &&
+        (now - watch->last_retry) >= rt_tick_from_millisecond(DHCP_RETRY_INTERVAL_MS))
+    {
+        ++watch->retries;
+        watch->last_retry = now;
+        return DHCP_WATCH_RETRY;
+    }
+    return DHCP_WATCH_NONE;
+}
+
+static rt_int32_t dhcp_watch_wait(const dhcp_watch_t *watch, rt_tick_t now)
+{
+    if (!watch->active) return RT_WAITING_FOREVER;
+    rt_tick_t timeout_ticks = rt_tick_from_millisecond(DHCP_TIMEOUT_MS);
+    rt_tick_t elapsed = now - watch->started;
+    rt_tick_t rem = elapsed < timeout_ticks ? timeout_ticks - elapsed : 0;
+    if (watch->retries < DHCP_RETRY_LIMIT)
+    {
+        rt_tick_t retry_ticks = rt_tick_from_millisecond(DHCP_RETRY_INTERVAL_MS);
+        rt_tick_t since_retry = now - watch->last_retry;
+        rt_tick_t rem_retry = since_retry < retry_ticks ? retry_ticks - since_retry : 0;
+        if (rem_retry < rem) rem = rem_retry;
+    }
+    return (rt_int32_t)rem;
 }
 
 static struct rt_mutex lock;
@@ -475,12 +546,20 @@ static bool sync_low_latency_powersave(unsigned *attempts)
         !rt_wlan_is_connected() || rt_wlan_ap_is_active())
         return false;
 
-    if (refs > 0)
+    bool dhcp_pending = !rt_wlan_is_ready();
+    if (refs > 0 || dhcp_pending)
     {
         if (low_latency_active || *attempts >= POWERSAVE_ATTEMPTS) return false;
         int cur = -1;
         rt_err_t get_res = radio_control(RT_WLAN_CMD_GET_POWERSAVE, &cur);
         if (get_res == RT_EOK && cur == 0)
+        {
+            *attempts = 0;
+            return false;
+        }
+        /* During DHCP before powersave has ever been enabled, radio is already
+         * active (level 0) and enable_connected_powersave waits for READY. */
+        if (refs == 0 && dhcp_pending && get_res == -RT_ENOSYS)
         {
             *attempts = 0;
             return false;
@@ -543,6 +622,8 @@ static void restore_sleep_powersave(void)
          rt_tick_get() - sleep_powersave_retry_at >= rt_tick_from_millisecond(5000));
     give();
     if (!restore || reset_held() || system_reset_blocks_apps() || !driver_ready()) return;
+    /* Keep STA awake until IPv4/DHCP completes; restoring PS=1 early drops DHCP packets on some APs. */
+    if (powersave > 0 && (!rt_wlan_is_connected() || !rt_wlan_is_ready())) return;
     rt_err_t result = rt_wlan_set_powersave(powersave);
     take();
     if (operation_epoch == epoch && !sleep_hold && sleep_powersave == powersave)
@@ -567,7 +648,7 @@ static void enable_connected_powersave(unsigned *attempts)
     if (low_latency_refs_get() > 0) return;
 #endif
     if (!eligible || reset_held() || system_reset_blocks_apps() || !driver_ready() ||
-        !rt_wlan_is_connected() || rt_wlan_ap_is_active()) return;
+        !rt_wlan_is_connected() || !rt_wlan_is_ready() || rt_wlan_ap_is_active()) return;
 
     int level;
     rt_err_t result = radio_control(RT_WLAN_CMD_GET_POWERSAVE, &level);
@@ -588,7 +669,8 @@ static void sdk_event(int event, struct rt_wlan_buff *buff, void *parameter)
     if (event == RT_WLAN_EVT_STA_CONNECTED_FAIL) connection_error = -RT_ERROR;
     if (event == RT_WLAN_EVT_STA_CONNECTED) connection_error = RT_EOK;
     /* The SDK can call this with its management/device lock held. */
-    bool sta_changed = event == RT_WLAN_EVT_STA_CONNECTED || event == RT_WLAN_EVT_STA_DISCONNECTED;
+    bool sta_changed = event == RT_WLAN_EVT_STA_CONNECTED || event == RT_WLAN_EVT_STA_DISCONNECTED ||
+        event == RT_WLAN_EVT_READY;
     wake(WAKE_CHANGE | (sta_changed ? WAKE_STA_CHANGE : 0));
     network_changed();
 }
@@ -1204,14 +1286,18 @@ static void wlan_worker(void *parameter)
     unsigned sleep_retries = 0;
     uint32_t sleep_retry_epoch = 0;
     open_retry_t open_retry = {0};
+    dhcp_watch_t dhcp_watch = {0};
+    bool last_connect_background = false;
     uint32_t received = 0;
     take(); update_power_permission(); give();
     for (;;)
     {
         bool ready = driver_ready();
         bool connected = ready && rt_wlan_is_connected();
+        bool ip_ready = connected && rt_wlan_is_ready();
         if (!connected || (received & WAKE_STA_CHANGE)) powersave_attempts = 0;
         if (!connected || (received & (WAKE_STA_CHANGE | WAKE_LOW_LATENCY))) low_latency_attempts = 0;
+        if (!connected) last_connect_background = false;
         if (!radio_seen)
         {
             struct wlan_control_caps caps = {0};
@@ -1226,6 +1312,9 @@ static void wlan_worker(void *parameter)
         give();
         if (load) loaded_now = load_config(retry);
         int saved_count = credentials_result == RT_EOK ? rt_wlan_cfg_get_num() : 0;
+        wlan_ipv4_state_t ip_before;
+        wlan_ipv4_get(&ip_before);
+        bool dhcp_mode_before = !ip_before.loaded || ip_before.config.dhcp;
         take();
         if (auto_reset_requested)
         {
@@ -1251,9 +1340,17 @@ static void wlan_worker(void *parameter)
         reset_pending = false;
         bool retry_open = open_retry_due(&open_retry, operation_epoch,
             enabled && !ready && !sleep_hold && !held && !reset);
+        bool waiting_dhcp = enabled && !sleep_hold && !held && !reset &&
+            !system_reset_blocks_apps() && connected && !ip_ready && dhcp_mode_before;
+        dhcp_watch_action_t dhcp_action = dhcp_watch_step(&dhcp_watch, waiting_dhcp, false,
+            last_connect_background, rt_tick_get());
+        bool dhcp_retry = dhcp_action == DHCP_WATCH_RETRY && command.kind == CMD_NONE &&
+            !reset && !sleep_hold && enabled && !held;
+        bool dhcp_timeout = dhcp_action == DHCP_WATCH_TIMEOUT && command.kind == CMD_NONE &&
+            !reset && !sleep_hold && enabled && !held;
         if (command.kind == CMD_NONE) command.epoch = operation_epoch;
         bool apply = policy_dirty || loaded_now || ready != ready_before || held != held_before ||
-            command.kind != CMD_NONE || reset || retry_open;
+            command.kind != CMD_NONE || reset || retry_open || dhcp_timeout;
         policy_dirty = false;
         working = apply;
         background_work = command.background;
@@ -1267,12 +1364,19 @@ static void wlan_worker(void *parameter)
         }
         if (on || sleeping) off_retries = 0;
         active_operation = command.kind != CMD_NONE ? operation_for(command.kind) :
+            dhcp_timeout ? WLAN_OP_DISCONNECT :
             apply ? sleeping ? WLAN_OP_SUSPEND : WLAN_OP_ENABLE : WLAN_OP_NONE;
         published.operation = active_operation;
         published.scanning = active_operation == WLAN_OP_SCAN;
         if (apply) { published.busy = true; ++published.revision; }
         give();
+        if (dhcp_retry)
+        {
+            LOG_W("STA DHCP still pending (%u/%u); restarting DHCP", dhcp_watch.retries, DHCP_RETRY_LIMIT);
+            (void)wlan_ipv4_restart_dhcp();
+        }
         if (apply) network_changed();
+        bool sta_joined_now = false;
         rt_err_t access_result = apply ? claim_radio() : RT_EOK;
         if (apply && access_result == RT_EOK) rt_wlan_config_autoreconnect(false);
         if (access_result != RT_EOK)
@@ -1324,6 +1428,31 @@ static void wlan_worker(void *parameter)
                     rt_kprintf("wlan: sleep handoff SDIO/power failed (%d)\n", result);
             }
         }
+        else if (dhcp_timeout)
+        {
+            result = RT_EOK;
+            if (rt_wlan_is_connected() && !rt_wlan_is_ready())
+            {
+                struct rt_wlan_info cur_info;
+                bool has_info = rt_wlan_get_info(&cur_info) == RT_EOK;
+                LOG_W("STA DHCP timed out after %u ms; disconnecting", DHCP_TIMEOUT_MS);
+                if (dhcp_watch.background)
+                {
+                    if (has_info)
+                    {
+                        wlan_network_t row = network_from_info(&cur_info);
+                        auto_connect_failed(&row.id);
+                    }
+                }
+                else
+                {
+                    take(); manual_disconnect = true; give();
+                }
+                result = rt_wlan_disconnect();
+                connection_error = -RT_ETIMEOUT;
+            }
+            dhcp_watch_reset(&dhcp_watch);
+        }
         else if (command.kind != CMD_NONE || (apply && on && radio_seen && !held && !open_retry.pending))
         {
             if (!on || !radio_seen || held || sleeping || system_reset_blocks_apps() ||
@@ -1345,6 +1474,11 @@ static void wlan_worker(void *parameter)
             if (command.kind == CMD_SCAN)
             {
                 if (result == RT_EOK && !cancelled) auto_after_scan(&command);
+            }
+            if (command.kind == CMD_CONNECT && !cancelled && rt_wlan_is_connected())
+            {
+                last_connect_background = command.background;
+                sta_joined_now = true;
             }
             if (command.kind == CMD_CONNECT && command.background)
             {
@@ -1429,6 +1563,16 @@ static void wlan_worker(void *parameter)
             sample_radio ? rt_tick_from_millisecond(5000) : RT_WAITING_FOREVER;
         rt_int32_t open_wait = open_retry_wait(&open_retry, rt_tick_get());
         if (open_wait != RT_WAITING_FOREVER && (wait == RT_WAITING_FOREVER || open_wait < wait)) wait = open_wait;
+        wlan_ipv4_state_t ip_after;
+        wlan_ipv4_get(&ip_after);
+        bool waiting_dhcp_after = sample_radio && !held && !system_reset_blocks_apps() &&
+            ready_before && rt_wlan_is_connected() && !rt_wlan_is_ready() &&
+            (!ip_after.loaded || ip_after.config.dhcp);
+        if (!waiting_dhcp_after) dhcp_watch_reset(&dhcp_watch);
+        else if (!dhcp_watch.active || sta_joined_now)
+            (void)dhcp_watch_step(&dhcp_watch, true, sta_joined_now, last_connect_background, rt_tick_get());
+        rt_int32_t dhcp_wait = dhcp_watch_wait(&dhcp_watch, rt_tick_get());
+        if (dhcp_wait != RT_WAITING_FOREVER && (wait == RT_WAITING_FOREVER || dhcp_wait < wait)) wait = dhcp_wait;
         (void)rt_event_recv(&wakeup, WAKE_CHANGE | WAKE_COMMAND | WAKE_STA_CHANGE | WAKE_LOW_LATENCY,
             RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, wait, &received);
         if (retry_off || retry_sleep)

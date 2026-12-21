@@ -32,6 +32,10 @@ if GetDepend(['AIC_WLAN_AIC8800D40N', 'AIC8800_USE_RT_WLAN']):
                   '-Wl,--wrap=rwnx_send_scanu_req',
                   '-Wl,--wrap=rwnx_send_sm_connect_req',
                   '-Wl,--wrap=aicwf_sdio_readb_cmd52']
+    if GetDepend(['RT_USING_LWIP', 'RT_LWIP_DHCP']):
+        link_flags += ['-Wl,--wrap=dhcp_start',
+                       '-Wl,--wrap=dhcp_stop',
+                       '-Wl,--wrap=netif_set_addr']
     if GetDepend('SOC_SF32LB57X') and not GetDepend('CONFIG_OOB'):
         private_defines += ['WLAN_RADIO_SDIO_GUARD']
         link_flags += ['-Wl,--wrap=' + symbol for symbol in

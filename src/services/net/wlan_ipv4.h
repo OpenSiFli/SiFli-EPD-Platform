@@ -53,5 +53,8 @@ rt_err_t wlan_ipv4_apply(void);
  * Before the first successful load/save, loaded=false and pending=true. */
 rt_err_t wlan_ipv4_get(wlan_ipv4_state_t *state);
 rt_err_t wlan_ipv4_reset(void);
+/* Queue a thread-safe DHCP restart on tcpip_thread when w0 is linked in DHCP
+ * mode without an IPv4 lease (or publish READY if a lease is already bound). */
+rt_err_t wlan_ipv4_restart_dhcp(void);
 
 #endif

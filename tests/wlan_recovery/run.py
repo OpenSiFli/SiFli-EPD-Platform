@@ -243,7 +243,7 @@ POWERSAVE = r'''
 #define LOG_W(...) ((void)0)
 static struct { bool powersave; } capabilities;
 static struct { bool active; } hotspot;
-static bool enabled, sleep_hold, held, reset, ready, connected, ap_active;
+static bool enabled, sleep_hold, held, reset, ready, connected, ip_ready, ap_active;
 static int sleep_powersave, sleep_powersave_error, level, set_error, get_error;
 static unsigned calls;
 static void take(void) {}
@@ -252,6 +252,7 @@ static bool reset_held(void) {return held;}
 static bool system_reset_blocks_apps(void) {return reset;}
 static bool driver_ready(void) {return ready;}
 static bool rt_wlan_is_connected(void) {return connected;}
+static bool rt_wlan_is_ready(void) {return ip_ready;}
 static bool rt_wlan_ap_is_active(void) {return ap_active;}
 static rt_err_t radio_control(int command, void *argument)
 {
@@ -279,7 +280,11 @@ int main(void)
     level = sleep_powersave = -1;
     enable_connected_powersave(&attempts);
     CHECK(!attempts && !calls); /* Wait for association. */
-    connected = ap_active = true;
+    connected = true;
+    enable_connected_powersave(&attempts);
+    CHECK(!attempts && !calls); /* Wait for DHCP/IP ready before enabling PS. */
+    ip_ready = true;
+    ap_active = true;
     enable_connected_powersave(&attempts);
     CHECK(!attempts && !calls);
     ap_active = false;
@@ -414,16 +419,172 @@ int main(void)
 }
 '''
 
+DHCP_WATCH = r'''
+#define RT_WAITING_FOREVER -1
+typedef uint32_t rt_tick_t;
+static rt_tick_t rt_tick_from_millisecond(unsigned ms) { return ms; }
+'''
+
+DHCP_WATCH_MAIN = r'''
+int main(void)
+{
+    dhcp_watch_t w = {0};
+    rt_tick_t t = UINT32_MAX - 5000u;
+    CHECK(dhcp_watch_wait(&w, t) == RT_WAITING_FOREVER);
+    CHECK(dhcp_watch_step(&w, true, false, false, t) == DHCP_WATCH_NONE);
+    CHECK(w.active && !w.background && dhcp_watch_wait(&w, t) == 8000);
+
+    t += 7999u;
+    CHECK(dhcp_watch_step(&w, true, false, false, t) == DHCP_WATCH_NONE);
+    CHECK(dhcp_watch_wait(&w, t) == 1);
+
+    t += 1u; /* t = +8000 (wrapped past UINT32_MAX) */
+    CHECK(dhcp_watch_step(&w, true, false, false, t) == DHCP_WATCH_RETRY);
+    CHECK(w.retries == 1 && dhcp_watch_wait(&w, t) == 8000);
+
+    t += 8000u; /* t = +16000 */
+    CHECK(dhcp_watch_step(&w, true, false, false, t) == DHCP_WATCH_RETRY);
+    CHECK(w.retries == 2 && dhcp_watch_wait(&w, t) == 9000);
+
+    t += 8000u; /* t = +24000: retry limit reached, wait 1000ms for hard timeout */
+    CHECK(dhcp_watch_step(&w, true, false, false, t) == DHCP_WATCH_NONE);
+    CHECK(w.retries == 2 && dhcp_watch_wait(&w, t) == 1000);
+
+    t += 1000u; /* t = +25000: hard timeout */
+    CHECK(dhcp_watch_step(&w, true, false, false, t) == DHCP_WATCH_TIMEOUT);
+    CHECK(dhcp_watch_wait(&w, t) == 0);
+
+    /* Explicit session reset (new AP join) restarts timers and records background mode */
+    CHECK(dhcp_watch_step(&w, true, true, true, t) == DHCP_WATCH_NONE);
+    CHECK(w.active && w.background && w.retries == 0 && dhcp_watch_wait(&w, t) == 8000);
+
+    /* Ready / disconnected clears watchdog */
+    CHECK(dhcp_watch_step(&w, false, false, false, t + 1000u) == DHCP_WATCH_NONE);
+    CHECK(!w.active && dhcp_watch_wait(&w, t + 1000u) == RT_WAITING_FOREVER);
+    puts("WLAN DHCP watchdog retry/timeout/rollover/reset regressions passed");
+    return 0;
+}
+'''
+
+DHCP_GUARD = r'''
+#define LWIP_TCPIP_CORE_LOCKING 1
+typedef int err_t;
+#define ERR_OK 0
+typedef struct { uint32_t addr; } ip4_addr_t;
+enum { DHCP_STATE_OFF = 0, DHCP_STATE_REQUESTING = 1, DHCP_STATE_INIT = 2,
+       DHCP_STATE_SELECTING = 6, DHCP_STATE_CHECKING = 8, DHCP_STATE_BOUND = 10 };
+struct dhcp { uint8_t state; uint8_t pcb_allocated; };
+struct netif { bool link_up; struct dhcp *dhcp; };
+struct rt_thread_obj { int id; };
+typedef struct rt_thread_obj *rt_thread_t;
+struct rt_mutex { rt_thread_t owner; unsigned hold; };
+typedef struct rt_mutex *sys_mutex_t;
+struct rt_workqueue { rt_thread_t work_thread; };
+
+static struct rt_thread_obj th_wlan_wq = {1}, th_tcpip = {2}, th_other = {3};
+static rt_thread_t cur_thread = &th_wlan_wq;
+static struct rt_mutex core_mtx = {0};
+static sys_mutex_t lock_tcpip_core = &core_mtx;
+static struct rt_workqueue mock_wq = {&th_wlan_wq};
+static unsigned lock_ops, unlock_ops, real_starts, real_stops, real_set_addrs;
+static bool seen_locked_on_real;
+
+static rt_thread_t rt_thread_self(void) { return cur_thread; }
+static struct rt_workqueue *rt_wlan_get_workqueue(void) { return &mock_wq; }
+static int sys_mutex_valid(sys_mutex_t *m) { return m && *m != NULL; }
+static void LOCK_TCPIP_CORE(void) {
+    CHECK(core_mtx.owner == NULL || core_mtx.owner == cur_thread);
+    core_mtx.owner = cur_thread;
+    ++core_mtx.hold;
+    ++lock_ops;
+}
+static void UNLOCK_TCPIP_CORE(void) {
+    CHECK(core_mtx.owner == cur_thread && core_mtx.hold > 0);
+    if (--core_mtx.hold == 0) core_mtx.owner = NULL;
+    ++unlock_ops;
+}
+static bool netif_is_link_up(struct netif *n) { return n && n->link_up; }
+static struct dhcp *netif_dhcp_data(struct netif *n) { return n ? n->dhcp : NULL; }
+
+static err_t __real_dhcp_start(struct netif *n) {
+    (void)n;
+    seen_locked_on_real = (core_mtx.owner == cur_thread && core_mtx.hold > 0);
+    ++real_starts;
+    return ERR_OK;
+}
+static void __real_dhcp_stop(struct netif *n) {
+    (void)n;
+    seen_locked_on_real = (core_mtx.owner == cur_thread && core_mtx.hold > 0);
+    ++real_stops;
+}
+static void __real_netif_set_addr(struct netif *n, const ip4_addr_t *a, const ip4_addr_t *m, const ip4_addr_t *g) {
+    (void)n; (void)a; (void)m; (void)g;
+    seen_locked_on_real = (core_mtx.owner == cur_thread && core_mtx.hold > 0);
+    ++real_set_addrs;
+}
+'''
+
+DHCP_GUARD_MAIN = r'''
+int main(void)
+{
+    struct dhcp dh = {.state = DHCP_STATE_SELECTING, .pcb_allocated = 1};
+    struct netif nif = {.link_up = true, .dhcp = &dh};
+    ip4_addr_t zero = {0};
+
+    /* 1. wlan_job calling dhcp_start while link_up already started SELECTING -> skip wipe, lock/unlock cleanly */
+    cur_thread = &th_wlan_wq;
+    CHECK(__wrap_dhcp_start(&nif) == ERR_OK);
+    CHECK(real_starts == 0 && lock_ops == 1 && unlock_ops == 1 && core_mtx.owner == NULL);
+
+    /* 2. wlan_job calling dhcp_start after link_up progressed to BOUND -> still skip wipe */
+    dh.state = DHCP_STATE_BOUND;
+    CHECK(__wrap_dhcp_start(&nif) == ERR_OK);
+    CHECK(real_starts == 0 && lock_ops == 2 && unlock_ops == 2 && core_mtx.owner == NULL);
+
+    /* 3. wlan_job calling dhcp_start after disconnect (DHCP_STATE_OFF) -> must run __real_dhcp_start under lock */
+    dh.state = DHCP_STATE_OFF; dh.pcb_allocated = 0;
+    CHECK(__wrap_dhcp_start(&nif) == ERR_OK);
+    CHECK(real_starts == 1 && seen_locked_on_real && lock_ops == 3 && unlock_ops == 3 && core_mtx.owner == NULL);
+
+    /* 4. tcpip_thread already holding core lock calling dhcp_start while SELECTING -> must run without relocking */
+    cur_thread = &th_tcpip;
+    core_mtx.owner = &th_tcpip; core_mtx.hold = 1;
+    dh.state = DHCP_STATE_SELECTING; dh.pcb_allocated = 1;
+    CHECK(__wrap_dhcp_start(&nif) == ERR_OK);
+    CHECK(real_starts == 2 && seen_locked_on_real && lock_ops == 3 && unlock_ops == 3 && core_mtx.hold == 1);
+    core_mtx.owner = NULL; core_mtx.hold = 0;
+
+    /* 5. wlan_job calling dhcp_stop & netif_set_addr -> both acquire and release core lock */
+    cur_thread = &th_wlan_wq;
+    __wrap_dhcp_stop(&nif);
+    CHECK(real_stops == 1 && seen_locked_on_real && lock_ops == 4 && unlock_ops == 4 && core_mtx.owner == NULL);
+    __wrap_netif_set_addr(&nif, &zero, &zero, &zero);
+    CHECK(real_set_addrs == 1 && seen_locked_on_real && lock_ops == 5 && unlock_ops == 5 && core_mtx.owner == NULL);
+
+    /* 6. Other thread (e.g., MSH dhcp) calling dhcp_start while SELECTING -> still runs under lock */
+    cur_thread = &th_other;
+    CHECK(__wrap_dhcp_start(&nif) == ERR_OK);
+    CHECK(real_starts == 3 && seen_locked_on_real && lock_ops == 6 && unlock_ops == 6 && core_mtx.owner == NULL);
+
+    puts("WLAN lwIP DHCP lock and duplicate-start guard regressions passed");
+    return 0;
+}
+'''
+
 
 def main():
     adapter = (ROOT / 'components/wlan/src/wlan_rt_adapter.c').read_text()
     radio = (ROOT / 'components/wlan/src/wlan_radio_power.c').read_text()
+    dhcp_guard = (ROOT / 'components/wlan/src/wlan_dhcp_guard.c').read_text(encoding='utf-8')
     mgnt = (ROOT / 'SiFli-SDK/rtos/rtthread/components/drivers/wlan/wlan_mgnt.c').read_text()
     service = (ROOT / 'src/services/net/wlan_service.c').read_text(encoding='utf-8')
     retry_limit = next(line for line in service.splitlines() if line.startswith('#define POWERSAVE_ATTEMPTS '))
     open_retry_constants = '\n'.join(line for line in service.splitlines() if line.startswith('#define OPEN_RETRY_'))
     open_retry_end = service.index('} open_retry_t;') + len('} open_retry_t;')
     open_retry_type = service[service.rindex('typedef struct', 0, open_retry_end):open_retry_end]
+    dhcp_watch_constants = '\n'.join(line for line in service.splitlines() if line.startswith('#define DHCP_'))
+    dhcp_watch_end = service.index('} dhcp_watch_action_t;') + len('} dhcp_watch_action_t;')
+    dhcp_watch_types = service[service.rindex('typedef struct', 0, service.index('} dhcp_watch_t;')):dhcp_watch_end]
     structures = adapter[adapter.index('struct adapter_scan_ssid\n'):adapter.index('extern int fhost_super_scan')]
     super_mock = r'''
 static int fhost_super_scan(struct fhost_cntrl_link *link,int vif,const struct adapter_scan_parameters *p) {
@@ -447,6 +608,14 @@ static int fhost_super_scan(struct fhost_cntrl_link *link,int vif,const struct a
             OPEN_RETRY_MAIN,
         'sleep_handoff': COMMON + SLEEP_HANDOFF + '\n'.join(function(service, signature) for signature in (
             'rt_err_t wlan_service_suspend(void)', 'rt_err_t wlan_service_suspend_result(void)')) + SLEEP_HANDOFF_MAIN,
+        'dhcp_watch': COMMON + DHCP_WATCH + dhcp_watch_constants + '\n' + dhcp_watch_types + '\n' +
+            '\n'.join(function(service, signature) for signature in (
+                'static void dhcp_watch_reset(', 'static dhcp_watch_action_t dhcp_watch_step(',
+                'static rt_int32_t dhcp_watch_wait(')) + DHCP_WATCH_MAIN,
+        'dhcp_guard': COMMON + DHCP_GUARD + '\n'.join(function(dhcp_guard, signature) for signature in (
+            'static bool tcpip_lock_held(', 'static bool is_wlan_workqueue_thread(',
+            'static bool dhcp_already_negotiating(', 'err_t __wrap_dhcp_start(',
+            'void __wrap_dhcp_stop(', 'void __wrap_netif_set_addr(')) + DHCP_GUARD_MAIN,
     }
     cc, env = compiler_environment(None)
     with tempfile.TemporaryDirectory(prefix='wlan_recovery_') as directory:

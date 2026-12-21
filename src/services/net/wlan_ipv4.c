@@ -27,10 +27,17 @@ rt_err_t wlan_ipv4_get(wlan_ipv4_state_t *state)
 #include "storage_file.h"
 #include <dfs_posix.h>
 #include <errno.h>
+#include <lwip/dhcp.h>
 #include <lwip/ip_addr.h>
+#include <lwip/netif.h>
 #include <lwip/tcpip.h>
+#include <lwip/timeouts.h>
+#include "lwip_netif_state.h"
 #include <netdev.h>
 #include <ipc/workqueue.h>
+#include <wlan_dev.h>
+#include <wlan_mgnt.h>
+#include <wlan_prot.h>
 #include <wlan_workqueue.h>
 
 #define IPV4_PATH STORAGE_FLASH_ROOT "/config/wlan-ipv4.bin"
@@ -48,7 +55,7 @@ static netdev_callback_fn previous_status_callback;
 static struct rt_work apply_work;
 static uint32_t config_revision;
 static bool apply_initialized, apply_queued;
-static bool dhcp_transition;
+static bool dhcp_transition, restart_queued;
 
 static uint32_t host_address(uint32_t address)
 {
@@ -392,6 +399,65 @@ rt_err_t wlan_ipv4_reset(void)
     return wlan_ipv4_save_and_apply(&config);
 }
 
+static void restart_dhcp_on_tcpip(void *parameter)
+{
+    (void)parameter;
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool allow_dhcp = !published.loaded || published.config.dhcp;
+    restart_queued = false;
+    rt_hw_interrupt_enable(level);
+    if (!allow_dhcp) return;
+
+    struct netdev *device = netdev_get_by_name("w0");
+    if (!device || !netdev_is_up(device) || !netdev_is_link_up(device)) return;
+    struct netif *netif = (struct netif *)device->user_data;
+    if (!netif || !netif_is_up(netif) || !netif_is_link_up(netif)) return;
+
+    if (!ip4_addr_isany_val(*netif_ip4_addr(netif)))
+    {
+        struct rt_wlan_device *wlan = (struct rt_wlan_device *)rt_device_find(RT_WLAN_DEVICE_STA_NAME);
+        if (wlan && rt_wlan_is_connected() && !rt_wlan_is_ready())
+        {
+            uint32_t ip = ip4_addr_get_u32(netif_ip4_addr(netif));
+            struct rt_wlan_buff buff = {.data = &ip, .len = sizeof(ip)};
+            (void)rt_wlan_prot_ready(wlan, &buff);
+        }
+        return;
+    }
+
+    if (!lwip_netif_state_timeout_is_init()) sys_timeouts_init();
+    dhcp_stop(netif);
+    (void)dhcp_start(netif);
+    netdev_low_level_set_dhcp_status(device, RT_TRUE);
+}
+
+rt_err_t wlan_ipv4_restart_dhcp(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (published.loaded && !published.config.dhcp)
+    {
+        rt_hw_interrupt_enable(level);
+        return RT_EOK;
+    }
+    if (restart_queued)
+    {
+        rt_hw_interrupt_enable(level);
+        return RT_EOK;
+    }
+    restart_queued = true;
+    rt_hw_interrupt_enable(level);
+
+    err_t error = tcpip_callback_with_block(restart_dhcp_on_tcpip, NULL, 0);
+    if (error != ERR_OK)
+    {
+        level = rt_hw_interrupt_disable();
+        restart_queued = false;
+        rt_hw_interrupt_enable(level);
+        return error == ERR_MEM ? -RT_ENOMEM : -RT_ERROR;
+    }
+    return RT_EOK;
+}
+
 #else
 static rt_err_t unsupported(void) { return record_error(-RT_ENOSYS); }
 rt_err_t wlan_ipv4_load(void) { return unsupported(); }
@@ -399,4 +465,5 @@ rt_err_t wlan_ipv4_save_and_apply(const wlan_ipv4_config_t *config)
 { return config ? unsupported() : -RT_EINVAL; }
 rt_err_t wlan_ipv4_apply(void) { return unsupported(); }
 rt_err_t wlan_ipv4_reset(void) { return unsupported(); }
+rt_err_t wlan_ipv4_restart_dhcp(void) { return unsupported(); }
 #endif
