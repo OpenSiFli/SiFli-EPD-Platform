@@ -16,6 +16,7 @@
 #include "system_time.h"
 #include "device_identity.h"
 #include "wallpaper.h"
+#include "storage.h"
 #include "usb_card_reader.h"
 #include "system_reset.h"
 #include "oobe_store.h"
@@ -274,7 +275,9 @@ static char *make_snapshot(void)
     text(&j,"active_network","当前网络", !route.ready ? "未连接" : route.source == NETWORK_WIFI ? "WLAN" : "Bluetooth PAN", "info");
     wireless(&j);
     usb_card_reader_status_t usb; usb_card_reader_status(&usb);
-    boolean(&j,"usb_reader","TF 卡读卡器",usb.enabled,!usb.supported || usb.busy);
+    boolean(&j,"usb_reader","TF 卡读卡器",usb.enabled,
+            !usb.supported || usb.busy ||
+            (!usb.enabled && (!usb.connected || !storage_available(STORAGE_SD) || app_installer_busy())));
     group(&j,"display","显示与亮度",false);
     frontlight_controls(&j,&light);
     generic(&j,"scale",UI_SETTING_UI_SCALE); generic(&j,"refresh",UI_SETTING_FULL_REFRESH);
@@ -476,7 +479,12 @@ static bool apply(const char *id, const cJSON *value, char *extra, size_t capaci
         return true;
     }
     if (!strcmp(id,"wlan_auto")) { bridge->waiting=WAIT_WLAN; return cJSON_IsBool(value) && wlan_service_set_autoconnect(cJSON_IsTrue(value))==RT_EOK; }
-    if (!strcmp(id,"usb_reader")) { bridge->waiting=WAIT_USB; return cJSON_IsBool(value) && usb_card_reader_set_enabled(cJSON_IsTrue(value)); }
+    if (!strcmp(id,"usb_reader"))
+    {
+        bridge->waiting=WAIT_USB;
+        bool en=cJSON_IsTrue(value);
+        return cJSON_IsBool(value) && (!en || !app_installer_busy()) && usb_card_reader_set_enabled(en);
+    }
     if (!strcmp(id,"time_auto")) return cJSON_IsBool(value) && system_time_request_automatic(cJSON_IsTrue(value));
     if (!strcmp(id,"hour24")) return cJSON_IsBool(value) && system_time_request_hour24(cJSON_IsTrue(value));
     if (!strcmp(id,"timezone")) return numeric && system_time_request_timezone(n);

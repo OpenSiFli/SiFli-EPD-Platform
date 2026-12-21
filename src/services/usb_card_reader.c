@@ -6,6 +6,7 @@
 
 #ifdef EPD_USB_CARD_READER
 #include "boards/board_service.h"
+#include "epd_memory.h"
 #include "epd_shared_service.h"
 #include "sleep_guard.h"
 #include "platform/epd_power.h"
@@ -52,8 +53,10 @@ static volatile bool configured;
 static volatile int init_error;
 static volatile bool disconnected;
 static volatile bool data_pending;
+static volatile bool popup_csw_sent;
+static rt_tick_t popup_seen_tick;
 static sleep_guard_owner_t reader_hold = {.id = "usb-card-reader"};
-static bool reader_changing;
+static volatile bool reader_changing;
 static sdcard_export_info_t media;
 
 void usb_card_reader_notify(void)
@@ -71,6 +74,7 @@ static void bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
 static void bulk_in(uint8_t busid, uint8_t ep, uint32_t nbytes)
 {
     mass_storage_bulk_in(busid, ep, nbytes);
+    if (usbd_msc_get_popup(busid)) popup_csw_sent = true;
     data_pending = true;
     usb_card_reader_notify();
 }
@@ -143,6 +147,8 @@ static void stop_reader(void)
         initialized = false;
         configured = false;
         data_pending = false;
+        popup_csw_sent = false;
+        popup_seen_tick = 0;
         rt_kprintf("usb_card: stopped\n");
         storage_lock();
         sdcard_export_info_t current;
@@ -172,7 +178,18 @@ static void start_reader(void)
     storage_lock();
     int result = sdcard_export_info(&media);
     storage_unlock();
-    if (result) return;
+    if (result)
+    {
+        sdcard_snapshot_t card;
+        sdcard_get_snapshot(&card);
+        if (result != -RT_EBUSY || (card.state == SDCARD_EXPORTED && card.export_requested))
+        {
+            init_error = result;
+            requested = false;
+            rt_kprintf("usb_card: export info failed (%d)\n", result);
+        }
+        return;
+    }
     /* The SDK caches capacity at interface initialization, as in its SD demo. */
     if (!media.ready || !media.block_count || !media.block_size ||
         CONFIG_USBDEV_MSC_MAX_BUFSIZE % media.block_size)
@@ -185,6 +202,8 @@ static void start_reader(void)
     disconnected = false;
     configured = false;
     data_pending = false;
+    popup_csw_sent = false;
+    popup_seen_tick = 0;
     usbd_desc_register(0, &descriptors);
     usbd_add_interface(0, usbd_msc_init_intf(0, &msc_interface, MSC_OUT, MSC_IN));
     usbd_add_endpoint(0, &reader_out);
@@ -215,11 +234,28 @@ static void reader_worker(void *arg)
     (void)arg;
     for (;;)
     {
+        if (reader_changing)
+        {
+            rt_sem_take(&wake, rt_tick_from_millisecond(10));
+            continue;
+        }
         sdcard_snapshot_t card;
         sdcard_get_snapshot(&card);
+        bool popup_done = false;
+        if (initialized && usbd_msc_get_popup(0))
+        {
+            if (popup_csw_sent) popup_done = true;
+            else if (!popup_seen_tick)
+            {
+                rt_tick_t now = rt_tick_get();
+                popup_seen_tick = now ? now : 1u;
+            }
+            else if ((rt_tick_t)(rt_tick_get() - popup_seen_tick) >= rt_tick_from_millisecond(200))
+                popup_done = true;
+        }
         if (disconnected || !cable_present() || !card.export_requested ||
             card.state == SDCARD_FAULT || card.state == SDCARD_ABSENT ||
-            (initialized && usbd_msc_get_popup(0)))
+            popup_done)
             requested = false;
 
         if (requested && !initialized && card.state == SDCARD_EXPORTED)
@@ -236,7 +272,7 @@ static void reader_worker(void *arg)
             disconnected = false;
         }
         release_if_returned();
-        /* Timeout checks VBUS only; data processing is signalled by USB IRQs. */
+        /* Timeout checks VBUS and safe-eject fallback; data processing is signalled by USB IRQs. */
         rt_sem_take(&wake, reader_hold.held ? rt_tick_from_millisecond(100) : RT_WAITING_FOREVER);
     }
 }
@@ -246,28 +282,65 @@ static bool set_enabled(bool enabled)
     if (!enabled)
     {
         requested = false;
-        usb_card_reader_notify();
         return true;
     }
-    if (system_reset_blocks_apps() || oobe_blocks_apps() || board_power_pending()) return false;
+    if (system_reset_blocks_apps() || oobe_blocks_apps() || board_power_pending())
+    {
+        rt_kprintf("usb_card: enable rejected: reset=%u oobe=%u power=%u\n",
+                   (unsigned)system_reset_blocks_apps(), (unsigned)oobe_blocks_apps(),
+                   (unsigned)board_power_pending());
+        return false;
+    }
     if (requested) return true;
-    if (!cable_present() || reader_hold.held) return false;
-    if (!sleep_guard_acquire(&reader_hold)) return false;
+    if (!cable_present() || reader_hold.held)
+    {
+        rt_kprintf("usb_card: enable rejected: cable=%u hold=%u\n",
+                   (unsigned)cable_present(), (unsigned)reader_hold.held);
+        return false;
+    }
+    if (!sleep_guard_acquire(&reader_hold))
+    {
+        rt_kprintf("usb_card: enable rejected: sleep_guard\n");
+        return false;
+    }
     if (!worker)
     {
         epd_shared_service_guard_t guard = {0};
-        if (!epd_shared_service_enter(&guard)) return false;
-        bool ready = false;
-        if (rt_sem_init(&wake, "usb_card", 0, RT_IPC_FLAG_FIFO) != RT_EOK)
-            goto worker_done;
-        worker = rt_thread_create("usb_card", reader_worker, NULL, 2048, 4, 10);
-        if (!worker) { rt_sem_detach(&wake); goto worker_done; }
-        if (sdcard_set_export(RT_TRUE) != RT_EOK)
-        { rt_thread_delete(worker); worker = NULL; rt_sem_detach(&wake); goto worker_done; }
-        init_error = 0;
-        requested = true;
-        if (rt_thread_startup(worker) != RT_EOK)
+        if (!epd_shared_service_enter(&guard))
         {
+            rt_kprintf("usb_card: enable rejected: shared_service\n");
+            sleep_guard_release(&reader_hold);
+            return false;
+        }
+        bool ready = false;
+        rt_err_t err = rt_sem_init(&wake, "usb_card", 0, RT_IPC_FLAG_FIFO);
+        if (err != RT_EOK)
+        {
+            rt_kprintf("usb_card: enable rejected: sem_init (%d)\n", (int)err);
+            goto worker_done;
+        }
+        /* Keep the 4 KiB worker stack in PSRAM so L1 SRAM pressure cannot
+         * fail startup and TF silent-resume has ample headroom. */
+        worker = epd_thread_create_psram("usb_card", reader_worker, NULL, 4096, 4, 10);
+        if (!worker)
+        {
+            rt_kprintf("usb_card: enable rejected: thread_create\n");
+            rt_sem_detach(&wake);
+            goto worker_done;
+        }
+        err = sdcard_set_export(RT_TRUE);
+        if (err != RT_EOK)
+        {
+            rt_kprintf("usb_card: enable rejected: sdcard_export (%d)\n", (int)err);
+            rt_thread_delete(worker); worker = NULL; rt_sem_detach(&wake); goto worker_done;
+        }
+        init_error = 0;
+        disconnected = false;
+        requested = true;
+        err = rt_thread_startup(worker);
+        if (err != RT_EOK)
+        {
+            rt_kprintf("usb_card: enable rejected: thread_startup (%d)\n", (int)err);
             requested = false;
             (void)sdcard_set_export(RT_FALSE);
             rt_thread_delete(worker); worker = NULL; rt_sem_detach(&wake); goto worker_done;
@@ -275,12 +348,23 @@ static bool set_enabled(bool enabled)
         ready = true;
 worker_done:
         epd_shared_service_leave(&guard);
+        if (!ready) sleep_guard_release(&reader_hold);
         return ready;
     }
-    if (sdcard_set_export(RT_TRUE) != RT_EOK) return false;
+    /* Set requested before sdcard_set_export(RT_TRUE) while reader_changing
+     * guards reader_worker; otherwise the priority-4 worker preempts on
+     * card_notify() and immediately cancels export via stop_reader(). */
     init_error = 0;
+    disconnected = false;
     requested = true;
-    usb_card_reader_notify();
+    rt_err_t err = sdcard_set_export(RT_TRUE);
+    if (err != RT_EOK)
+    {
+        requested = false;
+        rt_kprintf("usb_card: enable rejected: sdcard_export (%d)\n", (int)err);
+        sleep_guard_release(&reader_hold);
+        return false;
+    }
     return true;
 }
 
@@ -294,6 +378,7 @@ bool usb_card_reader_set_enabled(bool enabled)
     reader_changing = false;
     rt_hw_interrupt_enable(level);
     release_if_returned();
+    if (accepted) usb_card_reader_notify();
     epd_power_notify();
     return accepted;
 }

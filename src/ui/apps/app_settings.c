@@ -1259,9 +1259,10 @@ void settings_resume(void)
     {
         usb_card_reader_status_t usb;
         usb_card_reader_status(&usb);
+        bool installer_busy = app_installer_busy();
         const char *state = !usb.supported ? epd_get_str(settings_usb_unavailable) :
             usb.error ? epd_get_str(platform_setting_failed) :
-            usb.busy ? epd_get_str(settings_usb_preparing) :
+            (usb.busy || (!usb.enabled && installer_busy)) ? epd_get_str(settings_usb_preparing) :
             usb.ready ? epd_get_str(settings_usb_shared) :
             usb.enabled ? epd_get_str(settings_usb_waiting) :
             !usb.connected ? epd_get_str(settings_no_network) :
@@ -1269,7 +1270,8 @@ void settings_resume(void)
         ui_settings_list_row_t rows[] = {
             {.key=USB_CARD_READER, .kind=UI_SETTINGS_ROW_SWITCH,
              .title=epd_get_str(settings_usb_card_reader), .checked=usb.enabled,
-             .enabled=usb.supported && !usb.busy && (usb.enabled || (usb.connected && storage_available(STORAGE_SD)))},
+             .enabled=usb.supported && !usb.busy &&
+                      (usb.enabled || (!installer_busy && usb.connected && storage_available(STORAGE_SD)))},
             INFO(-1, epd_get_str(settings_status), state)
         };
         SHOW(rows); break;
@@ -1503,8 +1505,15 @@ bool settings_action(int *request)
     {
         usb_card_reader_status_t usb;
         usb_card_reader_status(&usb);
-        ok = !app_installer_busy() && !board_power_pending() &&
-             usb_card_reader_set_enabled(!usb.enabled);
+        bool installer = app_installer_busy();
+        bool power = board_power_pending();
+        ok = !installer && !power && usb_card_reader_set_enabled(!usb.enabled);
+#ifdef BSP_USING_RTTHREAD
+        if (!ok)
+            rt_kprintf("usb_card: ui toggle failed target=%u installer=%u power=%u conn=%u busy=%u sd=%u\n",
+                       (unsigned)(!usb.enabled), (unsigned)installer, (unsigned)power,
+                       (unsigned)usb.connected, (unsigned)usb.busy, (unsigned)storage_available(STORAGE_SD));
+#endif
         settings_resume();
         if (!ok) popup_open_i18n(LV_EXT_STR_ID(platform_setting_failed), NULL);
         return true;
