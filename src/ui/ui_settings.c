@@ -196,7 +196,7 @@ const char *ui_settings_value(ui_setting_id_t id)
 
 bool ui_settings_enabled(ui_setting_id_t id)
 {
-    if (id == UI_SETTING_BLUETOOTH) return btpan_get_state() != BTPAN_STATE_OFF;
+    if (id == UI_SETTING_BLUETOOTH) return btpan_is_enabled();
     const ui_setting_t *setting = ui_settings_item(id);
     return setting && setting->is_switch && selected[id] != 0;
 }

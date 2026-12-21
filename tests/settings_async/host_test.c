@@ -124,6 +124,7 @@ int host_read(int fd, void *out, size_t size)
   if (change_during_read) { change_during_read = false; ++path_revision; } return (int)size; }
 int host_close(int fd) { (void)fd; return 0; }
 int btpan_get_state(void) { return bt ? 1 : 0; }
+bool btpan_is_enabled(void) { return bt; }
 int btpan_enable(bool value) { bt = value; return 0; }
 int wlan_service_enable(bool value) { wifi = value; return 0; }
 bool reading_font_get(unsigned id, reading_font_info_t *out) { (void)id; strcpy(out->name, "font"); return true; }

@@ -453,7 +453,12 @@ static bool apply(const char *id, const cJSON *value, char *extra, size_t capaci
     if (!strcmp(id,"frontlight")) return numeric && n>=0 && n<=100 && frontlight_commit((uint8_t)n);
     if (!strcmp(id,"frontlight_mode")) return numeric && n>=0 && n<3 && frontlight_set_mode((frontlight_mode_t)n);
     if (!strcmp(id,"language")) return numeric && (n==0 || n==1) && epd_locale_request(n?"en_us":"zh_cn");
-    if (!strcmp(id,"name")) return string && device_identity_request_name(string)==RT_EOK;
+    if (!strcmp(id,"name"))
+    {
+        if (!string || device_identity_request_name(string)!=RT_EOK) return false;
+        (void)btpan_set_local_name(string);
+        return true;
+    }
     if (!strcmp(id,"lockscreen")) return string && epd_lock_select(string);
     if (!strcmp(id,"wallpaper")) { char path[PORTAL_PATH_MAX]; bridge->waiting=WAIT_WALLPAPER; return string && portal_path(string,path,sizeof(path)) && wallpaper_import(path)==RT_EOK; }
     if (!strcmp(id,"wallpaper_default")) { bridge->waiting=WAIT_WALLPAPER; return wallpaper_use_default()==RT_EOK; }

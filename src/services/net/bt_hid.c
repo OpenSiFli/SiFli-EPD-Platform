@@ -401,6 +401,7 @@ typedef struct
     bool ble_ready;
     bool services_registered;
     bool adv_initialized;
+    bool adv_created;
     bool acquired;
     bool adv_wanted;
     bool name_dirty;
@@ -426,12 +427,18 @@ typedef struct
     uint16_t boot_kbd_cccd;
     uint8_t kbd_report[8];
     uint8_t cons_report[2];
+    uint8_t read_u8;
+    uint16_t read_u16;
+    uint8_t read_kbd_report[8];
+    uint8_t read_cons_report[2];
     uint8_t peer_addr[BD_ADDR_LEN];
     uint8_t local_addr[BD_ADDR_LEN];
     char device_name[EPD_BT_HID_NAME_MAX_BYTES + 1];
 
     uint32_t revision;
     rt_tick_t suspend_started;
+    rt_tick_t kbd_tap_deadline;
+    rt_tick_t cons_tap_deadline;
 } bt_hid_state_t;
 
 /* Only the tiny advertising context (required by SDK macro) + state pointer live in static BSS. */
@@ -558,47 +565,71 @@ static uint8_t *bt_hid_hids_get_cbk(uint8_t conn_idx, uint8_t idx, uint16_t *len
 
     switch (idx)
     {
-    case HIDS_IDX_PROTO_MODE_VAL:
-        *len = 1;
-        return &s->protocol_mode;
     case HIDS_IDX_INFO_VAL:
         *len = sizeof(k_hid_info);
         return (uint8_t *)k_hid_info;
     case HIDS_IDX_REPORT_MAP_VAL:
         *len = sizeof(k_hid_report_map);
         return (uint8_t *)k_hid_report_map;
-    case HIDS_IDX_KBD_IN_VAL:
-    case HIDS_IDX_BOOT_KBD_IN_VAL:
-        *len = sizeof(s->kbd_report);
-        return s->kbd_report;
-    case HIDS_IDX_KBD_IN_CCCD:
-        *len = sizeof(s->kbd_cccd);
-        return (uint8_t *)&s->kbd_cccd;
     case HIDS_IDX_KBD_IN_REF:
         *len = sizeof(k_report_ref_kbd_in);
         return (uint8_t *)k_report_ref_kbd_in;
-    case HIDS_IDX_KBD_OUT_VAL:
-    case HIDS_IDX_BOOT_KBD_OUT_VAL:
-        *len = 1;
-        return &s->led_state;
     case HIDS_IDX_KBD_OUT_REF:
         *len = sizeof(k_report_ref_kbd_out);
         return (uint8_t *)k_report_ref_kbd_out;
-    case HIDS_IDX_CONS_IN_VAL:
-        *len = sizeof(s->cons_report);
-        return s->cons_report;
-    case HIDS_IDX_CONS_IN_CCCD:
-        *len = sizeof(s->cons_cccd);
-        return (uint8_t *)&s->cons_cccd;
     case HIDS_IDX_CONS_IN_REF:
         *len = sizeof(k_report_ref_consumer_in);
         return (uint8_t *)k_report_ref_consumer_in;
-    case HIDS_IDX_BOOT_KBD_IN_CCCD:
-        *len = sizeof(s->boot_kbd_cccd);
-        return (uint8_t *)&s->boot_kbd_cccd;
     default:
-        return NULL;
+        break;
     }
+
+    uint8_t *ret = NULL;
+    rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
+    switch (idx)
+    {
+    case HIDS_IDX_PROTO_MODE_VAL:
+        s->read_u8 = s->protocol_mode;
+        *len = 1;
+        ret = &s->read_u8;
+        break;
+    case HIDS_IDX_KBD_IN_VAL:
+    case HIDS_IDX_BOOT_KBD_IN_VAL:
+        memcpy(s->read_kbd_report, s->kbd_report, sizeof(s->read_kbd_report));
+        *len = sizeof(s->read_kbd_report);
+        ret = s->read_kbd_report;
+        break;
+    case HIDS_IDX_KBD_IN_CCCD:
+        s->read_u16 = s->kbd_cccd;
+        *len = sizeof(s->read_u16);
+        ret = (uint8_t *)&s->read_u16;
+        break;
+    case HIDS_IDX_KBD_OUT_VAL:
+    case HIDS_IDX_BOOT_KBD_OUT_VAL:
+        s->read_u8 = s->led_state;
+        *len = 1;
+        ret = &s->read_u8;
+        break;
+    case HIDS_IDX_CONS_IN_VAL:
+        memcpy(s->read_cons_report, s->cons_report, sizeof(s->read_cons_report));
+        *len = sizeof(s->read_cons_report);
+        ret = s->read_cons_report;
+        break;
+    case HIDS_IDX_CONS_IN_CCCD:
+        s->read_u16 = s->cons_cccd;
+        *len = sizeof(s->read_u16);
+        ret = (uint8_t *)&s->read_u16;
+        break;
+    case HIDS_IDX_BOOT_KBD_IN_CCCD:
+        s->read_u16 = s->boot_kbd_cccd;
+        *len = sizeof(s->read_u16);
+        ret = (uint8_t *)&s->read_u16;
+        break;
+    default:
+        break;
+    }
+    rt_mutex_release(&s->lock);
+    return ret;
 }
 
 static uint8_t bt_hid_hids_set_cbk(uint8_t conn_idx, sibles_set_cbk_t *para)
@@ -681,6 +712,7 @@ static uint8_t bt_hid_adv_event_cb(uint8_t event, void *context, void *data)
         if (evt && evt->status == HL_ERR_NO_ERROR)
         {
             start_ok = true;
+            s->adv_created = true;
             s->adv_state = BT_HID_ADV_STARTED;
             /* If caller stopped or sleep started while starting, stop immediately. */
             if (!s->adv_wanted || !s->acquired || s->suspending ||
@@ -695,6 +727,7 @@ static uint8_t bt_hid_adv_event_cb(uint8_t event, void *context, void *data)
             err_status = evt ? evt->status : 255u;
             s->adv_state = BT_HID_ADV_UNINIT;
             s->adv_initialized = false;
+            s->adv_created = false;
             s->adv_wanted = false;
         }
         ++s->revision;
@@ -715,6 +748,7 @@ static uint8_t bt_hid_adv_event_cb(uint8_t event, void *context, void *data)
     {
         s->adv_state = BT_HID_ADV_UNINIT;
         s->adv_initialized = false;
+        s->adv_created = false;
         ++s->revision;
         break;
     }
@@ -968,8 +1002,13 @@ static void bt_hid_adv_work_fn(struct rt_work *work, void *work_data)
         }
         else if (s->name_dirty && (s->adv_state == BT_HID_ADV_READY || s->adv_state == BT_HID_ADV_STARTED))
         {
-            if (bt_hid_configure_adv_sys(s, s->device_name, true))
-                s->name_dirty = false;
+            /* Only update in-place after the SDK has created a valid adv_idx. */
+            bool update_only = s->adv_created;
+            if (update_only || s->adv_state == BT_HID_ADV_READY)
+            {
+                if (bt_hid_configure_adv_sys(s, s->device_name, update_only))
+                    s->name_dirty = false;
+            }
         }
 
         if (s->adv_initialized && s->adv_state == BT_HID_ADV_READY)
@@ -1039,21 +1078,31 @@ static void bt_hid_kbd_release_fn(struct rt_work *work, void *work_data)
     bt_hid_state_t *s = (bt_hid_state_t *)work_data;
     if (!s) return;
 
+    rt_tick_t requeue_ticks = 0;
     rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
     if (s->kbd_tap_pending)
     {
-        s->kbd_tap_pending = false;
-        if (s->conn_idx != INVALID_CONN_IDX && s->encrypted)
+        rt_int32_t remaining = (rt_int32_t)(s->kbd_tap_deadline - rt_tick_get());
+        if (remaining > 0)
         {
-            static const uint8_t k_zero[8] = {0};
-            (void)bt_hid_send_kbd_report_locked(s, k_zero);
+            requeue_ticks = (rt_tick_t)remaining;
         }
         else
         {
-            memset(s->kbd_report, 0, sizeof(s->kbd_report));
+            s->kbd_tap_pending = false;
+            if (s->conn_idx != INVALID_CONN_IDX && s->encrypted)
+            {
+                static const uint8_t k_zero[8] = {0};
+                (void)bt_hid_send_kbd_report_locked(s, k_zero);
+            }
+            else
+            {
+                memset(s->kbd_report, 0, sizeof(s->kbd_report));
+            }
         }
     }
     rt_mutex_release(&s->lock);
+    if (requeue_ticks) rt_work_submit(&s->kbd_release_work, requeue_ticks);
 }
 
 static void bt_hid_cons_release_fn(struct rt_work *work, void *work_data)
@@ -1062,21 +1111,31 @@ static void bt_hid_cons_release_fn(struct rt_work *work, void *work_data)
     bt_hid_state_t *s = (bt_hid_state_t *)work_data;
     if (!s) return;
 
+    rt_tick_t requeue_ticks = 0;
     rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
     if (s->cons_tap_pending)
     {
-        s->cons_tap_pending = false;
-        if (s->conn_idx != INVALID_CONN_IDX && s->encrypted)
+        rt_int32_t remaining = (rt_int32_t)(s->cons_tap_deadline - rt_tick_get());
+        if (remaining > 0)
         {
-            static const uint8_t k_zero[2] = {0};
-            (void)bt_hid_send_cons_report_locked(s, k_zero);
+            requeue_ticks = (rt_tick_t)remaining;
         }
         else
         {
-            memset(s->cons_report, 0, sizeof(s->cons_report));
+            s->cons_tap_pending = false;
+            if (s->conn_idx != INVALID_CONN_IDX && s->encrypted)
+            {
+                static const uint8_t k_zero[2] = {0};
+                (void)bt_hid_send_cons_report_locked(s, k_zero);
+            }
+            else
+            {
+                memset(s->cons_report, 0, sizeof(s->cons_report));
+            }
         }
     }
     rt_mutex_release(&s->lock);
+    if (requeue_ticks) rt_work_submit(&s->cons_release_work, requeue_ticks);
 }
 
 static void bt_hid_cancel_taps_locked(bt_hid_state_t *s)
@@ -1588,8 +1647,10 @@ rt_err_t epd_bt_hid_send_key(uint8_t modifiers, uint8_t keycode, uint16_t hold_m
     rt_err_t res = bt_hid_send_kbd_report_locked(s, report);
     if (res == RT_EOK)
     {
+        rt_tick_t delay = rt_tick_from_millisecond(ms);
         s->kbd_tap_pending = true;
-        rt_work_submit(&s->kbd_release_work, rt_tick_from_millisecond(ms));
+        s->kbd_tap_deadline = rt_tick_get() + delay;
+        rt_work_submit(&s->kbd_release_work, delay);
     }
     rt_mutex_release(&s->lock);
     return res;
@@ -1627,8 +1688,10 @@ rt_err_t epd_bt_hid_send_consumer(uint16_t usage, uint16_t hold_ms)
     rt_err_t res = bt_hid_send_cons_report_locked(s, report);
     if (res == RT_EOK)
     {
+        rt_tick_t delay = rt_tick_from_millisecond(ms);
         s->cons_tap_pending = true;
-        rt_work_submit(&s->cons_release_work, rt_tick_from_millisecond(ms));
+        s->cons_tap_deadline = rt_tick_get() + delay;
+        rt_work_submit(&s->cons_release_work, delay);
     }
     rt_mutex_release(&s->lock);
     return res;
@@ -1690,8 +1753,12 @@ void bt_hid_platform_force_stop(void)
     if (!s) return;
 
     rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
-    s->resume_adv = false;
-    bt_hid_stop_radio_locked(s, true);
+    /* A rapid OFF->ON may already have re-enabled Bluetooth before this runs. */
+    if (!btpan_is_bluetooth_allowed())
+    {
+        s->resume_adv = false;
+        bt_hid_stop_radio_locked(s, true);
+    }
     rt_mutex_release(&s->lock);
 }
 
@@ -1705,7 +1772,8 @@ rt_err_t bt_hid_platform_suspend(void)
     {
         s->suspending = true;
         s->suspend_started = rt_tick_get();
-        s->resume_adv = s->acquired && s->adv_wanted && s->conn_idx == INVALID_CONN_IDX;
+        s->resume_adv = s->acquired && !s->manual_disconnect &&
+                        (s->adv_wanted || s->conn_idx != INVALID_CONN_IDX);
         bt_hid_stop_radio_locked(s, true);
     }
     rt_mutex_release(&s->lock);
@@ -1746,16 +1814,47 @@ void bt_hid_platform_resume(void)
     if (!s) return;
 
     rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
-    bool should_adv = s->suspending && s->resume_adv && s->acquired &&
-                      btpan_is_bluetooth_allowed();
+    bool want_adv = s->suspending && s->resume_adv && s->acquired;
+    bool allowed = btpan_is_bluetooth_allowed();
+    bool should_adv = want_adv && allowed;
     s->suspending = false;
-    s->resume_adv = false;
     if (should_adv)
     {
+        s->resume_adv = false;
         s->adv_wanted = true;
         s->manual_disconnect = false;
     }
+    else if (!want_adv || !btpan_is_enabled())
+    {
+        s->resume_adv = false;
+    }
+    /* Otherwise btpan_resume() is still restoring asynchronously; keep
+     * resume_adv latched so bt_hid_platform_on_bt_resumed() kicks adv_work. */
     ++s->revision;
+    rt_mutex_release(&s->lock);
+
+    if (should_adv) rt_work_submit(&s->adv_work, 0);
+}
+
+void bt_hid_platform_on_bt_resumed(void)
+{
+    bt_hid_state_t *s = g_bt_hid;
+    if (!s) return;
+
+    rt_mutex_take(&s->lock, RT_WAITING_FOREVER);
+    bool should_adv = !s->suspending && s->resume_adv && s->acquired &&
+                      btpan_is_bluetooth_allowed();
+    if (should_adv)
+    {
+        s->resume_adv = false;
+        s->adv_wanted = true;
+        s->manual_disconnect = false;
+        ++s->revision;
+    }
+    else if (!s->suspending && !btpan_is_enabled())
+    {
+        s->resume_adv = false;
+    }
     rt_mutex_release(&s->lock);
 
     if (should_adv) rt_work_submit(&s->adv_work, 0);
@@ -1894,6 +1993,7 @@ void bt_hid_platform_force_stop(void) {}
 rt_err_t bt_hid_platform_suspend(void) { return RT_EOK; }
 rt_err_t bt_hid_platform_suspend_result(void) { return RT_EOK; }
 void bt_hid_platform_resume(void) {}
+void bt_hid_platform_on_bt_resumed(void) {}
 
 #endif /* !EPD_BT_HID_HOST_TEST */
 

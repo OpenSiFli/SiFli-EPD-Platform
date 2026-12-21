@@ -63,7 +63,7 @@ static volatile bool sleep_requested;
 static bool manual_sleep;
 static bool input_changed;
 static bool time_suspending, time_parked;
-static bool battery_suspending, bt_hid_suspending, bt_suspending;
+static bool battery_suspending, bt_hid_suspending, bt_hid_drained, bt_suspending;
 #if defined(RT_USING_WIFI) && defined(RT_WLAN_DEVICE_STA_NAME)
 static bool wlan_suspending;
 #endif
@@ -232,6 +232,7 @@ static bool peripheral_resume(power_peripheral_t peripheral)
         bt_suspending = false;
         if (bt_hid_suspending) bt_hid_platform_resume();
         bt_hid_suspending = false;
+        bt_hid_drained = false;
         return true;
     case PERIPHERAL_WLAN:
 #if defined(RT_USING_WIFI) && defined(RT_WLAN_DEVICE_STA_NAME)
@@ -282,10 +283,15 @@ static rt_err_t peripherals_prepare(power_peripheral_t *waiting, bool shutdown)
         result = bt_hid_platform_suspend();
         if (result != RT_EOK) return result;
         bt_hid_suspending = true;
+        bt_hid_drained = false;
     }
-    *waiting = PERIPHERAL_BLUETOOTH;
-    result = bt_hid_platform_suspend_result();
-    if (result != RT_EOK) return result;
+    if (!bt_hid_drained)
+    {
+        *waiting = PERIPHERAL_BLUETOOTH;
+        result = bt_hid_platform_suspend_result();
+        if (result != RT_EOK) return result;
+        bt_hid_drained = true;
+    }
     if (!bt_suspending)
     {
         *waiting = PERIPHERAL_BLUETOOTH;
@@ -856,8 +862,9 @@ void epd_power_process(void)
         if (result == -RT_EBUSY)
         {
             /* A radio may defer the handoff while its current owner is busy.
-             * Release the prepare hold and rearm the normal inactivity timer. */
-            if ((peripheral == PERIPHERAL_BLUETOOTH && !bt_suspending)
+             * Release the prepare hold and rearm the normal inactivity timer.
+             * Do not treat BLE HID's own suspend drain as a deferral. */
+            if ((peripheral == PERIPHERAL_BLUETOOTH && !bt_suspending && bt_hid_drained)
 #if defined(RT_USING_WIFI) && defined(RT_WLAN_DEVICE_STA_NAME)
                 || (peripheral == PERIPHERAL_WLAN && !wlan_suspending)
 #endif

@@ -359,15 +359,24 @@ void bt_audio_handle_event(uint16_t type, uint16_t event,
     {
         if (event == BT_NOTIFY_A2DP_START_IND || event == BT_NOTIFY_A2DP_START_CFM)
             media_active = true;
-        else if (event == BT_NOTIFY_A2DP_SUSPEND_IND || event == BT_NOTIFY_A2DP_SUSPEND_CFM)
+        else if (event == BT_NOTIFY_A2DP_SUSPEND_IND || event == BT_NOTIFY_A2DP_SUSPEND_CFM ||
+                 event == BT_NOTIFY_A2DP_PROFILE_DISCONNECTED)
             media_active = false;
-#ifndef CFG_AV_SRC
-        else if (event == BT_NOTIFY_A2DP_PROFILE_DISCONNECTED) media_active = false;
-#endif
     }
     else if (type == BT_NOTIFY_COMMON)
     {
-        if (event == BT_NOTIFY_COMMON_SCO_CONNECTED && data &&
+        if (event == BT_NOTIFY_COMMON_ACL_DISCONNECTED && data &&
+            size >= sizeof(bt_notify_device_base_info_t))
+        {
+#ifdef CFG_AV_SRC
+            const bt_notify_device_base_info_t *info = (const void *)data;
+            if (!headset.connected || !memcmp(audio_peer, info->mac.addr, 6))
+                media_active = false;
+#else
+            media_active = false;
+#endif
+        }
+        else if (event == BT_NOTIFY_COMMON_SCO_CONNECTED && data &&
             size >= sizeof(bt_notify_device_sco_info_t) &&
             ((const bt_notify_device_sco_info_t *)data)->sco_res == BTS2_SUCC)
         {

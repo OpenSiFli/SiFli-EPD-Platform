@@ -34,8 +34,11 @@ rt_err_t bt_hid_platform_suspend(void);
 /** RT_EOK once BLE HID advertising and links are fully stopped; -RT_EBUSY while draining. */
 rt_err_t bt_hid_platform_suspend_result(void);
 
-/** Called by epd_power.c AFTER btpan_resume() completes. */
+/** Called by epd_power.c AFTER btpan_resume() starts restoring Bluetooth. */
 void bt_hid_platform_resume(void);
+
+/** Called by bt_pan.c (outside g_pan_lock) once async btpan_resume() finishes restoring Bluetooth. */
+void bt_hid_platform_on_bt_resumed(void);
 
 #ifdef __cplusplus
 }

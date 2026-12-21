@@ -135,6 +135,8 @@ rt_err_t btpan_request_connect(void);
 
 /** 当前状态 */
 btpan_state_t btpan_get_state(void);
+/** 用户蓝牙总开关是否开启（不受休眠挂起态影响，与 btpan_snapshot().enabled 一致） */
+bool btpan_is_enabled(void);
 /** 蓝牙协议栈是否就绪 */
 bool btpan_is_ready(void);
 /** 手机是否已连接（链路建立） */

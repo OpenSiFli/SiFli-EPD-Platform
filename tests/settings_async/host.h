@@ -86,6 +86,7 @@ int host_read(int, void *, size_t);
 int host_close(int);
 int host_fstat(int, struct host_stat *);
 int btpan_get_state(void);
+bool btpan_is_enabled(void);
 #define BTPAN_STATE_OFF 0
 int btpan_enable(bool);
 int wlan_service_enable(bool);

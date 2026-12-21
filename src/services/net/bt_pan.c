@@ -103,17 +103,20 @@ typedef struct {
 static struct {
     bool held, resume_pending, resume_posted, initializing, controller_closed;
     bool scan_pending, scan_write_pending, scan_confirmed, scan_failed, scan_started;
-    bool started_work, restoring, progress;
+    bool started_work, restoring, progress, bt_restored_pending;
     uint8_t expected_scan;
     btpan_drain_request_t acl_requests[BT_CM_DEVICE_MAX_CONN];
     btpan_drain_request_t pan_requests[PAN_MAX_NUM];
     rt_tick_t started;
+    rt_tick_t resume_started;
     rt_err_t result;
     uint8_t ble_activities[32];
     bool ble_scanning, ble_initiating;
 } g_suspend;
 
 #define BTPAN_SUSPEND_TIMEOUT_MS 30000
+#define BTPAN_RESUME_DRAIN_TIMEOUT_MS 5000
+#define BTPAN_MAX_UNPAIRED_DEVICES 48u
 
 static struct {
     btpan_snapshot_t snapshot;
@@ -151,6 +154,7 @@ static void btpan_devices_event(uint16_t type, uint16_t event, uint8_t *data, ui
 static void btpan_devices_query(uint16_t type, uint16_t event, uint8_t *data);
 static btpan_device_t *btpan_device(const uint8_t address[6], bool add);
 static void btpan_devices_finish(rt_err_t error);
+static void btpan_devices_prune_unpaired(void);
 static void btpan_stop_scan(void);
 static void btpan_suspend_step(void);
 static void btpan_scan_mode(uint8_t mode);
@@ -519,8 +523,10 @@ static int btpan_bt_event_locked(uint16_t type, uint16_t event_id, uint8_t *data
     if (type == BT_NOTIFY_COMMON && event_id == BT_NOTIFY_COMMON_SCAN_ENB_CFM_IND &&
         !g_suspend.held)
     {
+        uint8_t desired = btpan_desired_scan_mode();
         if (!g_reset.status.paused && data && data_len &&
-            (data[0] & ~btpan_desired_scan_mode()))
+            ((data[0] & ~desired) ||
+             (data[0] == 0 && desired != 0 && !btpan_has_any_connection())))
             btpan_schedule_apply();
         else if (g_pan.apply_pending)
             btpan_post(PAN_MSG_APPLY_ENABLED);
@@ -908,15 +914,14 @@ static void btpan_scan_mode(uint8_t mode)
 static void btpan_apply_enabled(void)
 {
     if (g_suspend.held) return;
-    if (g_pan.stack_ready && !(g_suspend.controller_closed && btpan_bluetooth_allowed()))
-        btpan_scan_mode(btpan_desired_scan_mode());
 
     if (g_reset.status.paused || !g_pan.enabled || g_pan.stop_bluetooth)
     {
         btpan_stop_timer();
         btpan_reset_mailbox();
         btpan_stop_scan();
-        if (g_devices.snapshot.busy) btpan_devices_finish(-RT_ERROR);
+        if (g_devices.snapshot.busy)
+            btpan_devices_finish(g_devices.snapshot.operation == BTPAN_OP_SCAN ? RT_EOK : -RT_ERROR);
         if (g_pan.stack_ready)
         {
             bt_cm_device_manager_t *cm = bt_cm_get_env();
@@ -925,11 +930,15 @@ static void btpan_apply_enabled(void)
                 rt_base_t level = rt_hw_interrupt_disable();
                 bt_cm_dev_acl_info_t peer = cm->bt_devices[i];
                 rt_hw_interrupt_enable(level);
-                if (peer.is_use && peer.info.link_type == BT_LINK_EARPHONE)
+                if (!peer.is_use || peer.state == BT_CM_ACL_STATE_DISCONNECTED) continue;
+                if (peer.info.link_type == BT_LINK_EARPHONE)
+                    g_pan.earphone_draining = RT_TRUE;
+                if (peer.state == BT_CM_ACL_STATE_CONNECTING)
+                    gap_cancel_connect_req(&peer.info.bd_addr);
+                else if (peer.info.link_type == BT_LINK_EARPHONE)
                 {
                     uint8_t mac[6];
                     bt_addr_convert(&peer.info.bd_addr, mac);
-                    g_pan.earphone_draining = RT_TRUE;
                     bt_interface_disconnect_req(mac);
                 }
             }
@@ -1020,7 +1029,7 @@ static void btpan_process_message(rt_uint32_t value)
 static int32_t btpan_worker_wait(void)
 {
     bool polling = g_suspend.held ?
-        (g_suspend.result == -RT_EBUSY) :
+        (g_suspend.result == -RT_EBUSY || g_suspend.resume_pending) :
         (g_reset.status.paused || g_devices.snapshot.busy || g_pan.earphone_draining);
     return polling ? (int32_t)rt_tick_from_millisecond(NETWORK_RESET_POLL_MS) : RT_WAITING_FOREVER;
 }
@@ -1039,7 +1048,10 @@ static void btpan_worker_entry(void *parameter)
 
         rt_mutex_take(&g_pan_lock, RT_WAITING_FOREVER);
         btpan_process_message(value);
+        bool bt_restored = g_suspend.bt_restored_pending;
+        g_suspend.bt_restored_pending = false;
         rt_mutex_release(&g_pan_lock);
+        if (bt_restored) bt_hid_platform_on_bt_resumed();
     }
 }
 
@@ -1165,6 +1177,11 @@ rt_err_t btpan_enable(bool enable)
             g_pan.manual_disconnect = RT_FALSE;
             g_pan.pan_failed = RT_FALSE;
             g_pan.restore_pending = RT_TRUE;
+            if (!g_devices.snapshot.busy && g_devices.snapshot.error != RT_EOK)
+            {
+                g_devices.snapshot.error = RT_EOK;
+                ++g_devices.snapshot.revision;
+            }
         }
         if (!enable)
         {
@@ -1226,6 +1243,14 @@ btpan_state_t btpan_get_state(void)
     btpan_state_t state = btpan_current_state();
     rt_hw_interrupt_enable(level);
     return state;
+}
+
+bool btpan_is_enabled(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool enabled = g_pan.initialized && g_pan.enabled && !g_reset.status.paused;
+    rt_hw_interrupt_enable(level);
+    return enabled;
 }
 
 bool btpan_is_ready(void)
@@ -1399,6 +1424,39 @@ static void btpan_devices_refresh(void)
     btpan_notify_any_link();
 }
 
+static void btpan_devices_prune_unpaired(void)
+{
+    bool changed = false;
+    for (unsigned i = 0; i < g_devices.snapshot.count;)
+    {
+        btpan_device_t *device = &g_devices.snapshot.devices[i];
+        if (!device->paired && !device->connected)
+        {
+            rt_free(device->name);
+            --g_devices.snapshot.count;
+            memmove(device, device + 1, (g_devices.snapshot.count - i) * sizeof(*device));
+            changed = true;
+        }
+        else { device->available = false; ++i; }
+    }
+    if (g_devices.snapshot.count == 0 && g_devices.snapshot.devices)
+    {
+        rt_free(g_devices.snapshot.devices);
+        g_devices.snapshot.devices = NULL;
+    }
+    else if (changed && g_devices.snapshot.devices)
+    {
+        btpan_device_t *shrunk = rt_realloc(g_devices.snapshot.devices,
+            (size_t)g_devices.snapshot.count * sizeof(*shrunk));
+        if (shrunk) g_devices.snapshot.devices = shrunk;
+    }
+    if (changed)
+    {
+        g_devices.snapshot.truncated = false;
+        ++g_devices.snapshot.revision;
+    }
+}
+
 static void btpan_devices_finish(rt_err_t error)
 {
     g_devices.snapshot.busy = false;
@@ -1438,7 +1496,7 @@ static void btpan_scan_finished(void)
 static void btpan_devices_step(void)
 {
     if (g_suspend.held) return;
-    if (g_devices.name_pending && g_pan.stack_ready)
+    if (g_devices.name_pending && g_pan.stack_ready && btpan_bluetooth_allowed())
     {
         bt_interface_set_local_name((int)strlen(g_pan.local_name), g_pan.local_name);
         g_devices.name_pending = false;
@@ -1451,7 +1509,8 @@ static void btpan_devices_step(void)
     if (g_reset.status.paused || !g_pan.enabled)
     {
         btpan_stop_scan();
-        if (g_devices.snapshot.busy) btpan_devices_finish(-RT_ERROR);
+        if (g_devices.snapshot.busy)
+            btpan_devices_finish(g_devices.snapshot.operation == BTPAN_OP_SCAN ? RT_EOK : -RT_ERROR);
         return;
     }
     if (g_devices.cancel_scan) btpan_stop_scan();
@@ -1471,7 +1530,11 @@ static void btpan_devices_step(void)
                 btpan_stop_timer();
             }
             btpan_sync_target();
-            bt_interface_disconnect_req(g_devices.target);
+            bt_cm_dev_acl_info_t peer;
+            if (btpan_cm_peer(g_devices.target, &peer) && peer.state == BT_CM_ACL_STATE_CONNECTING)
+                gap_cancel_connect_req(&peer.info.bd_addr);
+            else
+                bt_interface_disconnect_req(g_devices.target);
         }
         btpan_devices_finish(-RT_ETIMEOUT);
     }
@@ -1556,7 +1619,11 @@ static void btpan_devices_step(void)
         btpan_sync_target();
         if (active)
         {
-            if (bt_interface_disconnect_req(g_devices.target) != 0)
+            int disc_res = (btpan_cm_peer(g_devices.target, &peer) &&
+                            peer.state == BT_CM_ACL_STATE_CONNECTING) ?
+                           gap_cancel_connect_req(&peer.info.bd_addr) :
+                           bt_interface_disconnect_req(g_devices.target);
+            if (disc_res != 0)
                 btpan_devices_finish(-RT_ERROR);
             break;
         }
@@ -1580,7 +1647,21 @@ static void btpan_devices_event(uint16_t type, uint16_t event, uint8_t *data, ui
         if (!g_devices.snapshot.scanning || g_devices.cancel_scan || g_devices.scan_stopping ||
             !data || size < sizeof(bt_notify_remote_device_info_t)) return;
         bt_notify_remote_device_info_t *info = (bt_notify_remote_device_info_t *)data;
-        btpan_device_t *device = btpan_device(info->mac.addr, true);
+        btpan_device_t *device = btpan_device(info->mac.addr, false);
+        if (!device)
+        {
+            unsigned unpaired = 0;
+            for (unsigned i = 0; i < g_devices.snapshot.count; ++i)
+                if (!g_devices.snapshot.devices[i].paired && !g_devices.snapshot.devices[i].connected)
+                    ++unpaired;
+            if (unpaired >= BTPAN_MAX_UNPAIRED_DEVICES)
+            {
+                g_devices.snapshot.truncated = true;
+                ++g_devices.snapshot.revision;
+                return;
+            }
+            device = btpan_device(info->mac.addr, true);
+        }
         if (device)
         {
             size_t length = info->name_size;
@@ -2022,6 +2103,8 @@ static void btpan_suspend_restore(rt_err_t result)
         g_pan.restore_pending = RT_FALSE;
         g_pan.apply_pending = RT_FALSE;
     }
+    g_suspend.bt_restored_pending = true;
+    btpan_notify_state();
 }
 
 static void btpan_suspend_step(void)
@@ -2035,7 +2118,8 @@ static void btpan_suspend_step(void)
         btpan_suspend_restore(RT_EOK);
         return;
     }
-    if (g_suspend.result != -RT_EBUSY && g_suspend.result != RT_EOK && !g_suspend.progress) return;
+    if (g_suspend.result != -RT_EBUSY && g_suspend.result != RT_EOK &&
+        !g_suspend.progress && !g_suspend.resume_pending) return;
     g_suspend.progress = false;
     if (!g_pan.stack_ready) return;
     if (!g_suspend.restoring)
@@ -2049,12 +2133,18 @@ static void btpan_suspend_step(void)
         g_suspend.started_work = true;
         /* Inquiry/ACL cleanup is independent of an outstanding scan write. */
         btpan_stop_scan();
-        if (g_devices.snapshot.busy) btpan_devices_finish(-RT_ERROR);
+        if (g_devices.snapshot.busy)
+            btpan_devices_finish(g_devices.snapshot.operation == BTPAN_OP_SCAN ? RT_EOK : -RT_ERROR);
         bool links = btpan_suspend_links(true);
         if (links || g_devices.snapshot.scanning || g_devices.scan_barrier_pending)
         {
             g_suspend.scan_confirmed = false;
             g_suspend.scan_started = false;
+            if (g_suspend.resume_pending && g_suspend.result != -RT_EBUSY && g_suspend.result != RT_EOK &&
+                rt_tick_get() - g_suspend.resume_started >= rt_tick_from_millisecond(BTPAN_RESUME_DRAIN_TIMEOUT_MS))
+            {
+                btpan_suspend_restore(-RT_ERROR);
+            }
             return;
         }
     }
@@ -2203,6 +2293,7 @@ rt_err_t btpan_resume(void)
     {
         /* Terminal holds have no polling timer. Preserve intent on IPC failure
          * and retry the wakeup on every call; the coordinator retries errors. */
+        if (!g_suspend.resume_pending) g_suspend.resume_started = rt_tick_get();
         g_suspend.resume_pending = true;
         g_suspend.progress = true;
         result = btpan_post(PAN_MSG_SUSPEND);
@@ -2242,6 +2333,18 @@ static rt_bool_t network_reset_disconnect(void)
 {
     rt_bool_t active = RT_FALSE;
 #ifdef BSP_BT_CONNECTION_MANAGER
+    bt_cm_device_manager_t *cm = bt_cm_get_env();
+    for (unsigned i = 0; cm && i < BT_CM_DEVICE_MAX_CONN; ++i)
+    {
+        rt_base_t level = rt_hw_interrupt_disable();
+        bt_cm_dev_acl_info_t peer = cm->bt_devices[i];
+        rt_hw_interrupt_enable(level);
+        if (peer.is_use && peer.state == BT_CM_ACL_STATE_CONNECTING)
+        {
+            active = RT_TRUE;
+            gap_cancel_connect_req(&peer.info.bd_addr);
+        }
+    }
     if (bt_cm_get_conn_num())
     {
         active = RT_TRUE;
@@ -2338,10 +2441,11 @@ static void network_reset_step(void)
     if (!g_reset.status.paused) return;
     network_reset_check_timeout();
     if (!g_pan.stack_ready) return;
-    if (g_reset.scan_pending)
+    if (g_reset.scan_pending && !bt_interface_get_scan_mode_fsm())
     {
         g_reset.scan_pending = RT_FALSE;
-        bt_interface_set_scan_mode(FALSE, FALSE);
+        if (bt_interface_get_current_scan_mode() != 0)
+            bt_interface_set_scan_mode(FALSE, FALSE);
     }
     if (g_reset.status.state == NETWORK_RESET_WAIT_STACK)
     {
@@ -2516,8 +2620,15 @@ static int network_reset_ble_event(uint16_t event, uint8_t *data, uint16_t lengt
     btpan_ble_activity_event(event, data, length);
     if (g_suspend.held && g_pan.initialized)
     {
-        if (!g_suspend.resume_pending && btpan_ble_activity_active()) g_suspend.result = -RT_ERROR;
-        else g_suspend.progress = true;
+        bool ble_started = (event == BLE_GAP_START_ADV_CNF ||
+                            event == BLE_GAP_START_PERIODIC_ADV_SYNC_CNF ||
+                            event == BLE_GAP_SCAN_START_CNF ||
+                            event == BLE_GAP_CREATE_CONNECTION_CNF ||
+                            event == BLE_GAP_CONNECTED_IND);
+        if (!g_suspend.resume_pending && ble_started && btpan_ble_activity_active())
+            g_suspend.result = -RT_ERROR;
+        else
+            g_suspend.progress = true;
         btpan_post(PAN_MSG_SUSPEND);
     }
     if (g_reset.status.paused)

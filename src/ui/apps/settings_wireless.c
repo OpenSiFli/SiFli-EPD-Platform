@@ -331,7 +331,7 @@ static void render_rows(wireless_page_t *view)
     else if (!view->detail)
     {
         ROW(W_SWITCH, UI_SETTINGS_ROW_SWITCH, is_wifi() ? "WLAN" : epd_get_str(wireless_bluetooth), NULL,
-            is_wifi() ? view->wifi.available : !busy && view->bluetooth.supported);
+            is_wifi() ? view->wifi.available : view->bluetooth.supported && (!busy || view->bluetooth.scanning || view->bluetooth.operation == BTPAN_OP_SCAN));
         rows[n-1].checked = enabled;
         rows[n-1].icon = is_wifi() ? &ui_icon_wifi_entry : &ui_icon_bt_entry;
         rows[n-1].icon_size = rows[n-1].control_size = epd_ui_px(60);
@@ -896,7 +896,11 @@ void settings_wireless_pause(void)
 {
     wireless_page_t *view = wireless_page();
     if (!view) return;
-    if (!is_wifi()) btpan_set_discoverable(false);
+    if (!is_wifi())
+    {
+        btpan_set_discoverable(false);
+        btpan_cancel_scan();
+    }
 }
 
 void settings_wireless_stop(void)
@@ -906,7 +910,7 @@ void settings_wireless_stop(void)
     if (!is_wifi())
     {
         btpan_set_discoverable(false);
-        if (view->bluetooth.scanning) btpan_cancel_scan();
+        btpan_cancel_scan();
     }
     if (view->list) ui_settings_list_destroy(view->list);
     if (view->editor) lv_textarea_set_text(view->input, "");
