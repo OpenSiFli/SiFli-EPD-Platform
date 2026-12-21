@@ -7,8 +7,14 @@
 #include "storage.h"
 #include "system_reset_guard.h"
 #include "board_service.h"
+#include "network.h"
+#include "wlan_service.h"
 #include "services/cloud/epd_eval.h"
 #include <string.h>
+
+#define DBG_TAG "ai.set"
+#define DBG_LVL DBG_INFO
+#include <rtdbg.h>
 
 typedef struct {
     ai_settings_job_t job;
@@ -197,7 +203,9 @@ static epd_ai_error_t run_test(settings_state_t *s, const ai_settings_job_t *job
                 model = &next->profiles[index].public.models[i];
     if (!model || !next->profiles[index].public.enabled)
     { ai_free(next); return model ? EPD_AI_UNAUTHORIZED : EPD_AI_NOT_FOUND; }
-    uint32_t tokens = model->max_output_tokens < 32 ? model->max_output_tokens : 32;
+    /* Reasoning/thinking models count reasoning tokens against max_output_tokens;
+     * 32 tokens frequently truncates trivial probes with HTTP 200 / length. */
+    uint32_t tokens = model->max_output_tokens < 256 ? model->max_output_tokens : 256;
     bool stream = (model->capabilities & EPD_AI_CAP_STREAM) != 0;
     bool granted = false;
     for (size_t i = 0; i < next->grant_count; ++i)
@@ -216,6 +224,23 @@ static epd_ai_error_t run_test(settings_state_t *s, const ai_settings_job_t *job
     ai_free(next);
     if (error != EPD_AI_OK || ai_cancelled(&s->cancel))
         return error != EPD_AI_OK ? error : EPD_AI_CANCELLED;
+    /* If Wi-Fi just associated and DHCP is still finishing, wait briefly for
+     * the IP route rather than failing immediately with no-network. */
+    if (!network_ready() && !ai_cancelled(&s->cancel))
+    {
+        wlan_snapshot_t ws = {0};
+        bool dhcp_pending = wlan_service_snapshot(&ws) == RT_EOK && ws.connected && !ws.ready;
+        wlan_service_snapshot_free(&ws);
+        if (dhcp_pending)
+        {
+            rt_tick_t wait_start = rt_tick_get();
+            rt_tick_t wait_limit = rt_tick_from_millisecond(4000u);
+            while (!network_ready() && !ai_cancelled(&s->cancel) &&
+                   (rt_tick_t)(rt_tick_get() - wait_start) < wait_limit)
+                rt_thread_mdelay(100);
+        }
+    }
+    if (ai_cancelled(&s->cancel)) return EPD_AI_CANCELLED;
     epd_ai_message_t message = {0};
     message.kind = EPD_AI_USER; message.text = "Reply OK."; message.text_size = 9;
     epd_ai_request_t request = {0};
@@ -225,7 +250,43 @@ static epd_ai_error_t run_test(settings_state_t *s, const ai_settings_job_t *job
     request.max_output_tokens = tokens; request.stream = stream;
     epd_ai_result_t result = {0};
     result.struct_size = sizeof(result); result.version = EPD_AI_VERSION;
-    error = epd_ai_perform(s->service, &request, &s->cancel, NULL, NULL, &result);
+    for (unsigned attempt = 0; attempt < 2; ++attempt)
+    {
+        if (attempt > 0)
+        {
+            epd_ai_result_clear(&result);
+            result.struct_size = sizeof(result);
+            result.version = EPD_AI_VERSION;
+            rt_thread_mdelay(300);
+            if (ai_cancelled(&s->cancel)) { error = EPD_AI_CANCELLED; break; }
+        }
+        error = epd_ai_perform(s->service, &request, &s->cancel, NULL, NULL, &result);
+        if (error == EPD_AI_OK || result.http_status != 0 || ai_cancelled(&s->cancel))
+            break;
+        bool transient = error == EPD_AI_DNS || error == EPD_AI_CONNECT ||
+            (error == EPD_AI_NO_NETWORK && !strcmp(result.stage, "network-changed") && network_ready());
+        if (!transient) break;
+        LOG_W("test retry profile=%s model=%s err=%s(%d) stage=%s detail=%d",
+              job->profile_id, job->model_id, epd_ai_error_name(error), (int)error,
+              result.stage[0] ? result.stage : "-", result.detail);
+    }
+    if (error != EPD_AI_OK || (!result.complete && result.finish != EPD_AI_FINISH_LENGTH))
+    {
+        LOG_W("test profile=%s model=%s err=%s(%d) http=%d finish=%d complete=%u stage=%s detail=%d code=%s verify=0x%lx text=%u out=%lu reason=%lu",
+              job->profile_id, job->model_id, epd_ai_error_name(error), (int)error,
+              result.http_status, (int)result.finish, (unsigned)result.complete,
+              result.stage[0] ? result.stage : "-", result.detail,
+              result.error_code[0] ? result.error_code : "-",
+              (unsigned long)result.tls_verify_flags, (unsigned)result.text_size,
+              (unsigned long)result.usage.output, (unsigned long)result.usage.reasoning);
+    }
+    else
+    {
+        LOG_I("test ok profile=%s model=%s http=%d finish=%d complete=%u text=%u out=%lu reason=%lu",
+              job->profile_id, job->model_id, result.http_status, (int)result.finish,
+              (unsigned)result.complete, (unsigned)result.text_size,
+              (unsigned long)result.usage.output, (unsigned long)result.usage.reasoning);
+    }
     completion->http_status = result.http_status; completion->finish = result.finish;
     completion->usage = result.usage; completion->complete = result.complete;
     memcpy(completion->error_code, result.error_code, sizeof(completion->error_code));

@@ -365,14 +365,17 @@ static void process(ai_view_t *view)
             ai_settings_operation_t operation = view->job.operation;
             view->ticket = 0; view->redraw = true;
             if (error == EPD_AI_OK) error = view->result.error;
-            if (operation == AI_SETTINGS_TEST && error == EPD_AI_OK && !view->result.complete) error = EPD_AI_INCOMPLETE;
+            if (operation == AI_SETTINGS_TEST && error == EPD_AI_OK && !view->result.complete &&
+                view->result.finish != EPD_AI_FINISH_LENGTH)
+                error = EPD_AI_INCOMPLETE;
             refresh_service(view);
             if (error != EPD_AI_OK) {
                 if (operation == AI_SETTINGS_IMPORT_PREPARE || operation == AI_SETTINGS_IMPORT) discard_import(view);
                 if (operation == AI_SETTINGS_SAVE_PROFILE || operation == AI_SETTINGS_DEFAULT) reload_edit(view);
                 view->error = error;
                 const char *detail = NULL;
-                if (view->result.http_status) {
+                if (view->result.http_status &&
+                    (view->result.http_status < 200 || view->result.http_status >= 300)) {
                     snprintf(view->http_detail, sizeof(view->http_detail), "HTTP %d", view->result.http_status);
                     detail = view->http_detail;
                 }

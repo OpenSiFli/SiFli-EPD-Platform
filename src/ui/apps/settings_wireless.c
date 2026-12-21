@@ -387,6 +387,7 @@ static void render_rows(wireless_page_t *view)
     else if (is_wifi())
     {
         const wlan_network_t *item = selected_wifi(view);
+        if (item && item->connected) INFO(epd_get_str(wireless_state), wifi_state(item));
         ACTION(item && item->connected ? W_DISCONNECT : W_CONNECT,
             item && item->connected ? epd_get_str(wireless_disconnect) : epd_get_str(wireless_connect), enabled && !busy && !view->read_error && item);
         if (item && item->saved) ACTION(W_FORGET, epd_get_str(wireless_forget), enabled && !busy && !view->read_error);

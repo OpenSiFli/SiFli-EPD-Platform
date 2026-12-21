@@ -9,7 +9,9 @@
 #include "storage.h"
 #include "board_service.h"
 #include "system_reset_guard.h"
+#include "system_time_internal.h"
 #include "network.h"
+#include "network_time.h"
 #include <rthw.h>
 #include <string.h>
 #include <stdio.h>
@@ -351,6 +353,11 @@ epd_ai_error_t epd_ai_perform(epd_service_t *owner, const epd_ai_request_t *requ
     if (request_cancelled(call))
     { error = EPD_AI_CANCELLED; goto done; }
     if (!network_available()) { error = EPD_AI_NO_NETWORK; goto done; }
+    if (!system_time_is_trusted() && network_ready())
+    {
+        (void)network_time_wait_trusted(3000u, request_cancelled, call);
+        if (request_cancelled(call)) { error = EPD_AI_CANCELLED; goto done; }
+    }
     error = ai_endpoint_parse(call->profile->endpoint, &call->endpoint);
     if (error != EPD_AI_OK) goto done;
     const epd_ai_request_t *original = request;
