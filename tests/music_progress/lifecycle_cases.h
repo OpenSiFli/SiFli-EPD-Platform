@@ -100,7 +100,7 @@ static void startup_ui_yields(void)
 static void protected_lifecycle(void)
 {
     lifecycle_reset();
-    for (music_state_t state = MUSIC_OPENING; state <= MUSIC_ERROR; ++state) {
+    for (music_state_t state = MUSIC_OPENING; state < MUSIC_ERROR; ++state) {
         command(MUSIC_CMD_STOP, 0, 0, NULL);
         working.state = state; working.playing = state == MUSIC_PLAYING;
         settle(worker); CHECK(!retire_ready && !ui_process(worker, false) && !stops);
@@ -116,11 +116,14 @@ static void protected_lifecycle(void)
         settle(worker); CHECK(!retire_ready && !ui_process(worker, false) && !stops);
     }
     command(MUSIC_CMD_STOP, 0, 0, NULL); fail_open = true;
+    current_page = (void *)2; music_ui_active(true);
     command(MUSIC_CMD_PLAY, 0, 0, NULL);
     CHECK(!session_active && working.state == MUSIC_ERROR);
-    play_intent = false; settle(worker); /* Error state alone still prevents retirement. */
-    CHECK(!retire_ready && !ui_process(worker, false) && !stops);
-    puts("PASS priority: playing/paused/suspended/opening/seeking/draining/error and pending play intent retained");
+    settle(worker); /* Error state stays alive while UI is open, then retires cleanly in background. */
+    CHECK(retire_ready && !ui_process(worker, false) && !stops);
+    music_ui_active(false); current_page = NULL;
+    CHECK(!ui_process(worker, false) && stops == 1);
+    puts("PASS priority: playing/paused/suspended/opening/seeking/draining retained; error retires cleanly after UI exit");
 }
 
 static void pending_work_and_save(void)
@@ -370,8 +373,11 @@ static void unused_pending_work(void)
     settle(worker); CHECK(!retire_ready && !ui_process(worker, false) && !stops);
     cover_busy = false; has_pending_media = true;
     settle(worker); CHECK(!retire_ready && !ui_process(worker, false) && !stops);
-    has_pending_media = false; working.state = MUSIC_ERROR;
+    has_pending_media = false; working.state = MUSIC_OPENING;
     settle(worker); CHECK(!retire_ready && !ui_process(worker, false) && !stops);
+    working.state = MUSIC_ERROR; current_page = (void *)2;
+    settle(worker); CHECK(retire_ready && !ui_process(worker, false) && !stops);
+    current_page = NULL;
     working.state = MUSIC_IDLE; session_active = true;
     for (music_state_t state = MUSIC_PAUSED; state <= MUSIC_SUSPENDED; ++state) {
         working.state = state; settle(worker);

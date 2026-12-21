@@ -220,7 +220,9 @@ static void check_shared_keyboard(void)
     assert(lv_obj_check_type(actual_keys, &lv_keyboard_class));
     assert(epd_keyboard_get_textarea(page->keyboard) == page->input);
     assert(lv_obj_get_height(page->keyboard) == epd_keyboard_preferred_height(reference));
-    assert(lv_obj_get_y(page->keyboard) + lv_obj_get_height(page->keyboard) == lv_obj_get_height(page->screen));
+    lv_area_t content;
+    epd_ui_content_area(page->screen, &content);
+    assert(lv_obj_get_y(page->keyboard) + lv_obj_get_height(page->keyboard) == content.y2 + 1);
     assert(lv_obj_get_style_bg_opa(page->keyboard, 0) == LV_OPA_TRANSP);
     assert(lv_color_eq(lv_obj_get_style_bg_color(page->keyboard, 0), lv_obj_get_style_bg_color(reference, 0)));
     assert(lv_obj_get_style_pad_top(actual_keys, 0) == lv_obj_get_style_pad_top(reference_keys, 0));
@@ -410,7 +412,7 @@ static void check_audio(const char *directory){
     do_action(A_MARKS,0);rebuild();capture(directory,"21-audio-markers");assert(has_label(page->body,"页面布局"));do_action(A_BACK,0);rebuild();assert(page->mode==AUDIO_PLAYER);
     do_action(A_EDIT,id);rebuild();lv_textarea_set_text(page->input,"新的录音名");do_action(A_SAVE,0);rebuild();assert(page->mode==AUDIO_PLAYER&&!strcmp(note_find(&sample,id)->text,"新的录音名"));
     do_action(A_BACK,0);rebuild();assert(page->mode==READ);do_action(A_BACK,0);rebuild();assert(page->mode==LIST);
-    do_action(A_IMPORT,0);assert(page->mode==LIST&&picked_callback&&!strcmp(picker_extensions,".mp3;.wav;.md;.markdown;.txt"));
+    do_action(A_IMPORT,0);assert(page->mode==LIST&&picked_callback&&!strcmp(picker_extensions,".mp3;.wav;.md;.markdown;.txt;.zip"));
     assert(picked_callback("/sdcard/example.mp3",picked_context)&&command_kind==N_IMPORT&&page->pending_document==1);page->pending_document=0;
     note_clear(&sample);sample=saved;notes_document(&page->note);page->status=(notes_status_t){.ready=true};page->mode=READ;page->pending=false;rebuild();
 }

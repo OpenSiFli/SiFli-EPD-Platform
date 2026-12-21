@@ -187,6 +187,8 @@ typedef void lv_obj_t;
 typedef void lv_timer_t;
 typedef void ui_settings_list_t;
 typedef struct {int dummy;} app_content_handler_t;
+typedef struct {int dummy;} app_job_result_t;
+typedef int app_job_message_t;
 typedef void (*files_picker_callback_t)(void);
 #include "file_view_actual.inc"
 static struct {void *feature;void *screen;int id;bool foreground;} context,*current=&context;
@@ -206,6 +208,7 @@ static void storage_format_size(uint64_t size,char *out,size_t capacity){snprint
 static void epd_app_ui_listen(void *screen,uint32_t events,void (*cb)(uint32_t,void *),void *ctx){(void)screen;(void)events;(void)cb;(void)ctx;}
 static void files_retranslate(void);
 static void files_render(void);
+static void files_process(void){}
 static void picker_detach(files_view_t *view){view->pick_owner=NULL;}
 static void lv_obj_invalidate(void *obj){(void)obj;}
 static void lv_timer_delete(void *timer){(void)timer;}

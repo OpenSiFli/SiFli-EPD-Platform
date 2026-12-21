@@ -53,6 +53,10 @@ static bool run_request(const weather_request_t *request)
     return true;
 }
 static bool weather_sync_locale_locked(void) { return false; }
+static weather_search_state_t search_state;
+static bool search_job_queued;
+static epd_service_t *search_job_service;
+void weather_check_shared_config(void) {}
 #include "weather.inc"
 
 static void weather_queued_save(void)

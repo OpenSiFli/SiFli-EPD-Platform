@@ -381,7 +381,13 @@ static void failed_chain_and_replacement(void)
     fail_open = false;
     command(MUSIC_CMD_FAVORITE, 0, 1, "/sd/favorite.flac");
     working.list = MUSIC_LIST_FAVORITES;
-    command(MUSIC_CMD_OPEN, 0, 0, "/sd/favorite.flac");
+    {
+        music_command_t c = {0};
+        c.kind = MUSIC_CMD_OPEN;
+        c.list = MUSIC_LIST_FAVORITES;
+        snprintf(c.path, sizeof(c.path), "%s", "/sd/favorite.flac");
+        execute(&c);
+    }
     CHECK(store.queue.count == 1 && !strcmp(store.queue.entries[0].path, "/sd/favorite.flac"));
     CHECK(!store.snapshot_dirty && !dirty);
     command(MUSIC_CMD_OPEN, 0, 0, "/sd/playlist.m3u8");
