@@ -16,10 +16,25 @@
 #include <rtdbg.h>
 
 #define NTP_PORT 123
-#define NTP_TIMEOUT_MS 5000
-#define SYNC_RETRY_MS 30000
+#define NTP_TIMEOUT_MS 2500
+#define SYNC_RETRY_BASE_MS 3000
+#define SYNC_RETRY_MAX_MS 30000
 #define SYNC_ATTEMPTS 3u
 #define NTP_EPOCH_DELTA 2208988800ULL
+
+static const char *const ntp_hosts[] = {
+    NETUTILS_NTP_HOSTNAME,
+    "ntp.tencent.com",
+    "cn.pool.ntp.org",
+    "time.cloudflare.com",
+};
+
+static uint32_t retry_interval_ms(unsigned attempts)
+{
+    if (attempts <= 1u) return SYNC_RETRY_BASE_MS;
+    if (attempts == 2u) return 10000u;
+    return SYNC_RETRY_MAX_MS;
+}
 
 static struct rt_event wakeup;
 static rt_thread_t worker;
@@ -109,8 +124,8 @@ static bool transaction_current(uint32_t generation, uint32_t token, uint32_t ex
 }
 
 /* A private SNTP transaction avoids the SDK client's shared packet/netif state. */
-static rt_err_t request_time(uint32_t generation, uint32_t token, uint32_t expected,
-                             const ip4_addr_t *local_address, int64_t *utc)
+static rt_err_t request_time_host(const char *hostname, uint32_t generation, uint32_t token,
+                                  uint32_t expected, const ip4_addr_t *local_address, int64_t *utc)
 {
     ip_addr_t server_ip;
     struct sockaddr_in address;
@@ -123,7 +138,7 @@ static rt_err_t request_time(uint32_t generation, uint32_t token, uint32_t expec
     if (!transaction_current(generation, token, expected)) goto done;
     /* lwIP retains this call's stack-backed completion state until DNS returns.
      * Keep time_hold throughout; a stop deadline reports failure, not cleanup. */
-    detail = netconn_gethostbyname(NETUTILS_NTP_HOSTNAME, &server_ip);
+    detail = netconn_gethostbyname(hostname, &server_ip);
     if (detail != ERR_OK) goto done;
     if (!transaction_current(generation, token, expected)) goto done;
 
@@ -214,8 +229,27 @@ static rt_err_t request_time(uint32_t generation, uint32_t token, uint32_t expec
 done:
     if (fd >= 0) closesocket(fd);
     if (result != RT_EOK && transaction_current(generation, token, expected))
-        LOG_W("NTP failed: stage=%s result=%d detail=%d", stage, result, detail);
+        LOG_W("NTP failed: host=%s stage=%s result=%d detail=%d", hostname, stage, result, detail);
     return result;
+}
+
+static rt_err_t request_time(uint32_t generation, uint32_t token, uint32_t expected,
+                             const ip4_addr_t *local_address, int64_t *utc)
+{
+    rt_err_t last = -RT_ERROR;
+    for (size_t i = 0; i < sizeof(ntp_hosts) / sizeof(ntp_hosts[0]); ++i)
+    {
+        const char *host = ntp_hosts[i];
+        if (!host || !host[0]) continue;
+        bool dup = false;
+        for (size_t j = 0; j < i; ++j)
+            if (ntp_hosts[j] && !strcmp(ntp_hosts[j], host)) { dup = true; break; }
+        if (dup) continue;
+        if (!transaction_current(generation, token, expected)) return -RT_ERROR;
+        last = request_time_host(host, generation, token, expected, local_address, utc);
+        if (last == RT_EOK) return RT_EOK;
+    }
+    return last;
 }
 
 static void time_worker(void *parameter)
@@ -251,7 +285,7 @@ static void time_worker(void *parameter)
         network_snapshot(&route);
         ip4_addr_t local_address = {route.address};
         if (active && (!attempts || (rt_tick_t)(rt_tick_get() - last_attempt) >=
-                                   rt_tick_from_millisecond(SYNC_RETRY_MS)) && route.ready &&
+                                   rt_tick_from_millisecond(retry_interval_ms(attempts))) && route.ready &&
             transaction_current(generation, token, current_session))
         {
             int64_t utc;
@@ -270,7 +304,7 @@ static void time_worker(void *parameter)
         if (token && connected && !synced && attempts < SYNC_ATTEMPTS)
         {
             rt_tick_t elapsed = rt_tick_get() - last_attempt;
-            rt_tick_t interval = rt_tick_from_millisecond(SYNC_RETRY_MS);
+            rt_tick_t interval = rt_tick_from_millisecond(retry_interval_ms(attempts));
             wait = elapsed < interval ? interval - elapsed : 0;
         }
         wait = finish_work(current_session, wait);
@@ -332,6 +366,22 @@ void network_time_settings_changed(void)
     rt_enter_critical();
     if (!suspended) wake_locked();
     rt_exit_critical();
+}
+
+bool network_time_wait_trusted(uint32_t timeout_ms, bool (*cancelled)(void *), void *user)
+{
+    if (system_time_is_trusted()) return true;
+    if (!timeout_ms || !network_ready() || !system_time_ntp_token()) return false;
+    network_time_settings_changed();
+    rt_tick_t started = rt_tick_get();
+    rt_tick_t limit = rt_tick_from_millisecond(timeout_ms);
+    while ((rt_tick_t)(rt_tick_get() - started) < limit)
+    {
+        if (system_time_is_trusted()) return true;
+        if ((cancelled && cancelled(user)) || !network_ready()) return false;
+        rt_thread_mdelay(50);
+    }
+    return system_time_is_trusted();
 }
 
 rt_err_t network_time_suspend(void)

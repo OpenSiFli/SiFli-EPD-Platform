@@ -8,6 +8,9 @@
 rt_err_t network_time_init(void);
 /* Wake the worker after an automatic-mode change or settings reload. */
 void network_time_settings_changed(void);
+/* Wait briefly for an initial NTP sync when the RTC is still on the unsynced
+ * cold-boot fallback clock. Returns immediately if already trusted or offline. */
+bool network_time_wait_trusted(uint32_t timeout_ms, bool (*cancelled)(void *), void *user);
 
 /* Thread context. RT_EOK accepts the asynchronous stop; poll suspend_result()
  * before suspending the network. Active work holds the "network_time" sleep

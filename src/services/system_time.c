@@ -19,7 +19,7 @@
 #define TIME_FALLBACK_LOCAL INT64_C(1735718400) /* 2025-01-01 08:00:00 local */
 
 static struct rt_mutex time_lock;
-static bool lock_ready, initialized;
+static bool lock_ready, initialized, time_trusted;
 static system_time_settings_t settings = TIME_DEFAULTS;
 static uint32_t ntp_generation = 1;
 
@@ -134,8 +134,13 @@ rt_err_t system_time_init(void)
     {
         initialized_now = reload_record() != SYSTEM_TIME_RELOAD_IO_ERROR;
         if (!take_lock()) { preference_store_end_sync(PREFERENCE_TIME, PREFERENCE_SYNC_UNCHANGED); return -RT_ERROR; }
-        if (!system_time_utc_valid(read_utc()))
+        if (system_time_utc_valid(read_utc()))
+            time_trusted = true;
+        else
+        {
+            time_trusted = false;
             write_utc(TIME_FALLBACK_LOCAL - settings.timezone_minutes * INT64_C(60));
+        }
         rt_mutex_release(&time_lock);
     }
     bool ok = ready || initialized_now;
@@ -343,6 +348,7 @@ bool system_time_set_local(const struct tm *calendar)
     int64_t local;
     if (!calendar_seconds(calendar, &local) || system_time_init() != RT_EOK || !take_lock()) return false;
     bool ok = !settings.automatic && write_utc(local - settings.timezone_minutes * INT64_C(60));
+    if (ok) time_trusted = true;
     rt_mutex_release(&time_lock);
     if (ok)
     {
@@ -372,6 +378,7 @@ bool system_time_apply_ntp(uint32_t token, int64_t utc)
 {
     if (!token || !take_lock()) return false;
     bool ok = initialized && settings.automatic && token == ntp_generation && write_utc(utc);
+    if (ok) time_trusted = true;
     rt_mutex_release(&time_lock);
     if (ok)
     {
@@ -379,6 +386,14 @@ bool system_time_apply_ntp(uint32_t token, int64_t utc)
         ui_app_status_changed();
     }
     return ok;
+}
+
+bool system_time_is_trusted(void)
+{
+    if (!take_lock()) return false;
+    bool trusted = initialized && time_trusted;
+    rt_mutex_release(&time_lock);
+    return trusted;
 }
 
 RTM_EXPORT(system_time_get_utc);

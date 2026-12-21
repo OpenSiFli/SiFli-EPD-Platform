@@ -45,5 +45,7 @@ bool system_time_set_local(const struct tm *calendar);
 uint32_t system_time_ntp_token(void);
 bool system_time_ntp_current(uint32_t token);
 bool system_time_apply_ntp(uint32_t token, int64_t utc);
+/* True once hardware RTC booted with a valid time, was set manually, or synced via NTP. */
+bool system_time_is_trusted(void);
 
 #endif

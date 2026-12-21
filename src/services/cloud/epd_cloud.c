@@ -16,6 +16,7 @@
 #include "storage.h"
 #include "sleep_guard.h"
 #include "network.h"
+#include "network_time.h"
 #include "wlan_service.h"
 #include "bt_pan.h"
 #include "battery.h"
@@ -378,14 +379,14 @@ static void sync_server_time(int64_t server_time)
 {
     if (server_time <= 1700000000LL || server_time >= 4100000000LL) return;
     int64_t local_utc = system_time_get_utc();
-    if (local_utc > 1700000000LL)
+    if (system_time_is_trusted() && local_utc > 1700000000LL)
     {
         s_cld.time_offset_s = server_time - local_utc;
         s_cld.time_offset_from_uptime = false;
     }
     else
     {
-        /* Also help RTC sync if automatic time is on and RTC isn't set yet. */
+        /* Also help RTC sync if automatic time is on and RTC isn't trusted yet. */
         uint32_t tok = system_time_ntp_token();
         if (tok && system_time_apply_ntp(tok, server_time))
         {
@@ -882,6 +883,8 @@ static void parse_ota_offer_from_json(const cJSON *jota)
 static bool perform_checkin(void)
 {
     if (!s_cld.configured || !network_ready()) return false;
+    if (!system_time_is_trusted())
+        (void)network_time_wait_trusted(3000u, NULL, NULL);
     if (!epd_cloud_ensure_registered()) { s_cld.checkin_done_seq++; return false; }
 
     system_info_t si;
