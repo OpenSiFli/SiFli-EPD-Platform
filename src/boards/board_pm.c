@@ -665,6 +665,43 @@ bool board_pm_tf_maybe_power_down(bool immediate) { (void)immediate; return fals
 uint32_t board_pm_tf_poweroff_remaining_ms(void) { return UINT32_MAX; }
 #endif
 
+#if defined(BSP_USING_SDMMC1) || defined(BSP_USING_SDMMC2)
+static void board_sdio_pre_div_for_hclk_up(SD_TypeDef *sd, uint32_t min_div)
+{
+    uint32_t clkcr = sd->CLKCR;
+    if (clkcr & SD_CLKCR_STOP_CLK) return;
+    uint32_t cur_div = ((clkcr & SD_CLKCR_DIV) >> SD_CLKCR_DIV_Pos) + 1u;
+    if (cur_div >= min_div) return;
+    if (sd->SR & (SD_SR_CMD_BUSY | SD_SR_DATA_BUSY)) return;
+    uint32_t reg_div = min_div - 1u;
+    if (reg_div > 0x1FFFu) reg_div = 0x1FFFu;
+    sd->CLKCR = clkcr | SD_CLKCR_STOP_CLK;
+    HAL_Delay_us(2);
+    sd->CLKCR = (clkcr & ~(SD_CLKCR_DIV | SD_CLKCR_STOP_CLK)) | (reg_div << SD_CLKCR_DIV_Pos);
+    HAL_Delay_us(2);
+}
+#endif
+
+void board_pm_sdio_prepare_hclk_up(uint32_t target_hclk_hz)
+{
+    uint32_t cur_hclk = HAL_RCC_GetHCLKFreq(CORE_ID_HCPU);
+    if (target_hclk_hz <= cur_hclk) return;
+    /* Keep SDCLK <= 48 MHz across the HCLK step-up window before SDK's
+     * rt_sdio_freq_chg() updates CLKCR. For 240 MHz, min_div = 5 (48 MHz). */
+    uint32_t min_div = (target_hclk_hz + 48000000u - 1u) / 48000000u;
+    if (min_div < 2u) min_div = 2u;
+    rt_base_t level = rt_hw_interrupt_disable();
+#ifdef BSP_USING_SDMMC1
+    if (hwp_hpsys_rcc->ENR2 & HPSYS_RCC_ENR2_SDMMC1)
+        board_sdio_pre_div_for_hclk_up(hwp_sdmmc1, min_div);
+#endif
+#ifdef BSP_USING_SDMMC2
+    if (hwp_hpsys_rcc->ENR2 & HPSYS_RCC_ENR2_SDMMC2)
+        board_sdio_pre_div_for_hclk_up(hwp_sdmmc2, min_div);
+#endif
+    rt_hw_interrupt_enable(level);
+}
+
 /* low_power_init uses this weak SDK policy before board_pm_init runs.
  * Keep boot safe even when initialization fails. The SDK still owns WFE/WFI,
  * device suspend/resume, RAM retention and tick compensation. */
@@ -1328,6 +1365,7 @@ bool board_pm_panel_clock_owned(void) { return false; }
 uint32_t board_pm_non_aon_snapshot(void) { return 0; }
 void board_pm_tf_clock_ensure_running(void) {}
 void board_pm_tf_guard_clk_div(void) {}
+void board_pm_sdio_prepare_hclk_up(uint32_t target_hclk_hz) { (void)target_hclk_hz; }
 void board_pm_tf_clock_reset(void) {}
 bool board_pm_tf_is_silent_powered_off(void) { return false; }
 bool board_pm_tf_maybe_power_down(bool immediate) { (void)immediate; return false; }

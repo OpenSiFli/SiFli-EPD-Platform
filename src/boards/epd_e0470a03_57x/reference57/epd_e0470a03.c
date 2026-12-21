@@ -39,6 +39,11 @@
 #endif
 #include "platform/epd_pcm_output.h"
 #include "services/sleep_guard.h"
+#if defined(RT_USING_WIFI) && defined(AIC8800_USE_RT_WLAN)
+#include <wlan_control.h>
+#else
+static inline bool wlan_radio_bus_active(void) { return false; }
+#endif
 #define EPD_SCAN_DVFS 1
 #endif
 #endif
@@ -142,7 +147,8 @@ static bool dvfs_work_active(void)
 
 static bool dvfs_try_enter(uint8_t mode, uint32_t expected_hz)
 {
-    if (!dvfs_enabled || epd_audio_is_active() || dvfs_work_active()) return false;
+    if (!dvfs_enabled || epd_audio_is_active() || dvfs_work_active() || wlan_radio_bus_active())
+        return false;
     dvfs_lock_buses();
     bool ok = false;
     uint8_t cur = rt_pm_run_mode_get();
@@ -181,6 +187,7 @@ static void dvfs_restore_high(void)
         return;
     }
     dvfs_lock_buses();
+    board_pm_sdio_prepare_hclk_up(240000000u);
     rt_pm_run_enter(PM_RUN_MODE_HIGH_SPEED);
     board_pm_tf_guard_clk_div();
     dvfs_unlock_buses();
@@ -613,7 +620,7 @@ static void finish_power_off(rt_tick_t vcom_disabled_at, bool keep_standby)
 #ifdef EPD_SCAN_DVFS
     bool was_discharge_dvfs = discharge_dvfs_active;
     discharge_dvfs_active = false;
-    if (was_discharge_dvfs && (epd_audio_is_active() || dvfs_work_active()))
+    if (was_discharge_dvfs && (epd_audio_is_active() || dvfs_work_active() || wlan_radio_bus_active()))
         dvfs_restore_high();
 #endif
     BSP_EPD_BusIdle();

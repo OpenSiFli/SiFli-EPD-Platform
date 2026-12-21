@@ -57,14 +57,16 @@ int __wrap_aicwf_rtos_task_create(rtos_task_fct func, const char *name, int task
     return result;
 }
 
-#if defined(WLAN_RADIO_SDIO_GUARD) && defined(RT_USING_FINSH)
-#include <finsh.h>
 #include "sdio_port.h"
 #include "sdio_def.h"
 #include "sys_api.h"
 
-#ifdef CONFIG_SDIO_BUS_PWRCTRL
 extern struct aic_sdio_dev sdio_dev;
+
+#if defined(WLAN_RADIO_SDIO_GUARD) && defined(RT_USING_FINSH)
+#include <finsh.h>
+
+#ifdef CONFIG_SDIO_BUS_PWRCTRL
 static volatile uint32_t cmd52_reads;
 
 static void wlan_sdio(void)
@@ -138,8 +140,19 @@ bool __wrap_aicwf_sdio_readb_cmd52(uint32_t address, uint8_t *data)
 #endif
     bool result = __real_aicwf_sdio_readb_cmd52(address, data);
     /* The native RX loop retries immediately when the chip goes offline.
-     * Preserve the error while allowing its manager and UI to make progress. */
+     * On D40-N, aicwf_sdio_rx_task retries misc_int_status_reg without a
+     * retry cap while sdio_irq_thread holds host->bus_lock. Once the chip
+     * is marked offline, report zero pending interrupts so the IRQ thread
+     * exits cleanly and releases host->bus_lock for close/recovery. */
     if (!result && rt_interrupt_get_nest() == 0 && rt_thread_self() != RT_NULL)
+    {
+        if (!wifi_chip_status_get() && data != RT_NULL &&
+            address == sdio_dev.sdio_reg.misc_int_status_reg)
+        {
+            *data = 0;
+            return true;
+        }
         rt_thread_mdelay(20);
+    }
     return result;
 }

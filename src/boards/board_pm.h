@@ -46,6 +46,9 @@ void board_pm_tf_clock_ensure_running(void);
 /* Guard SDMMC2 against asymmetric odd div=3 (6.94 ns) under 144 MHz scan DVFS
  * without lowering 240 MHz High-Speed 48 MHz operation. */
 void board_pm_tf_guard_clk_div(void);
+/* Pre-scale active SDMMC1/SDMMC2 clock dividers before raising HCLK so
+ * SD1_CLK/SD2_CLK never overshoot 48 MHz between RCC switch and PM hooks. */
+void board_pm_sdio_prepare_hclk_up(uint32_t target_hclk_hz);
 /* Clear parked-clock and silent-poweroff state when the TF slot is powered down. */
 void board_pm_tf_clock_reset(void);
 /* True when the TF slot is silently powered off (Stage 2) with FatFs mounted. */

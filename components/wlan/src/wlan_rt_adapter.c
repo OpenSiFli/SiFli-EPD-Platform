@@ -5,6 +5,11 @@
 #include <string.h>
 #include "wifi_api.h"
 #include "wifi_port.h"
+#ifdef CONFIG_SDIO_BUS_PWRCTRL
+#include "rtos_port.h"
+#include "sdio_def.h"
+extern struct aic_sdio_dev sdio_dev;
+#endif
 #include "netif_api.h"
 #include "netif_port.h"
 #include <lwip/netif.h>
@@ -828,6 +833,46 @@ void wlan_adapter_try_recovery(void)
 
 extern void __real_aic_wifi_deinit(int mode);
 
+#ifdef CONFIG_SDIO_BUS_PWRCTRL
+/* Stop the 50 ms SDIO idle-sleep timer and neutralize pwrctl state BEFORE
+ * aic_wifi_close() clears wifi_chip_status and sleeps 10 ms in
+ * aicwf_sdio_host_predeinit(). Without this, sdio_pwrctl_task frequently wakes
+ * mid-teardown and fails CMD52 reg:2 ("[AIC][SDIO]reg:2 write failed!"). */
+static void quiesce_sdio_pwrctl(bool reset_state)
+{
+    if (reset_state)
+    {
+        sdio_dev.pwrctl.init_status = 0;
+        sdio_dev.pwrctl.bus_status = 0;
+        return;
+    }
+    if (!sdio_dev.pwrctl.init_status)
+        return;
+    rtos_mutex wake_lock = sdio_dev.pwrctl.bus_wakeup_sema;
+    if (wake_lock && aicwf_rtos_mutex_lock(wake_lock, 1000) == 0)
+    {
+        /* Mark init_status=0 so timer_modify() becomes a no-op, and set
+         * bus_status=2 (neither BUS_SLEEP=0 nor BUS_ACTIVE=1) so neither
+         * bus_sleep_allow() nor bus_wakeup() issues CMD52 during close. */
+        sdio_dev.pwrctl.init_status = 0;
+        sdio_dev.pwrctl.bus_status = 2;
+        rtos_mutex timer_lock = sdio_dev.pwrctl.pwrctl_lock;
+        if (timer_lock && aicwf_rtos_mutex_lock(timer_lock, 1000) == 0)
+        {
+            if (sdio_dev.pwrctl.pwrctl_timer)
+                aicwf_rtos_timer_stop(sdio_dev.pwrctl.pwrctl_timer);
+            aicwf_rtos_mutex_unlock(timer_lock);
+        }
+        aicwf_rtos_mutex_unlock(wake_lock);
+    }
+    else
+    {
+        sdio_dev.pwrctl.init_status = 0;
+        sdio_dev.pwrctl.bus_status = 2;
+    }
+}
+#endif
+
 void __wrap_aic_wifi_deinit(int mode)
 {
     /* Automatic recovery runs in the SDK manager, independently of RT-WLAN.
@@ -846,7 +891,13 @@ void __wrap_aic_wifi_deinit(int mode)
      * cross-thread TCP/IP traffic. */
     if (drain_tx)
         rt_mutex_take(&tx_lock, RT_WAITING_FOREVER);
+#ifdef CONFIG_SDIO_BUS_PWRCTRL
+    quiesce_sdio_pwrctl(false);
+#endif
     __real_aic_wifi_deinit(mode);
+#ifdef CONFIG_SDIO_BUS_PWRCTRL
+    quiesce_sdio_pwrctl(true);
+#endif
     /* Forced teardown bypasses wlan_disconnect_sta(), leaving the host's
      * connection flag set. A later start_sta otherwise fails before scanning.
      * Clear it only after all native tasks are gone, under the TX drain lock. */

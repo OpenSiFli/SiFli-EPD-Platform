@@ -333,16 +333,25 @@ void __wrap_mmcsd_send_request(struct rt_mmcsd_host *host, struct rt_mmcsd_req *
         DMA_HandleTypeDef *dma = radio_transfer.dma;
         bool failed = radio_command_failed(req->cmd) || radio_command_failed(req->stop) ||
                       req->data->err != RT_EOK;
-        if (failed && radio_transfer.dma_pending && dma && dma->State == HAL_DMA_STATE_BUSY &&
-            (uintptr_t)dma->Instance == radio_transfer.channel &&
-            dma->ChannelIndex == radio_transfer.index)
+        if (failed && radio_transfer.dma_pending && dma)
         {
-            /* CMD53 errors skip the SDK's DMA completion wait. Stop the
-             * original channel before the caller releases its data buffer. */
-            HAL_StatusTypeDef stopped = HAL_DMA_Abort(dma);
-            if (stopped == HAL_OK)
+            if (dma->State == HAL_DMA_STATE_READY)
+            {
+                /* Recent SDK drv_sdio aborts and frees the dynamic DMA channel
+                 * before returning from a failed CMD53 or DMA poll timeout. */
                 radio_transfer.dma_pending = false;
-            rt_kprintf("wlan: failed CMD53 DMA abort=%d\n", stopped);
+            }
+            else if (dma->State == HAL_DMA_STATE_BUSY &&
+                     (uintptr_t)dma->Instance == radio_transfer.channel &&
+                     dma->ChannelIndex == radio_transfer.index)
+            {
+                /* Fallback when the SDK skipped DMA abort on a CMD53 error.
+                 * Stop the original channel before the caller frees its buffer. */
+                HAL_StatusTypeDef stopped = HAL_DMA_Abort(dma);
+                if (stopped == HAL_OK)
+                    radio_transfer.dma_pending = false;
+                rt_kprintf("wlan: failed CMD53 DMA abort=%d\n", stopped);
+            }
         }
         dma_uncertain = radio_transfer.dma_pending;
         memset(&radio_transfer, 0, sizeof(radio_transfer));
@@ -415,7 +424,9 @@ HAL_StatusTypeDef __wrap_HAL_DMA_PollForTransfer(DMA_HandleTypeDef *hdma,
     {
         bool guarded = radio_transfer.owner == rt_thread_self() && radio_transfer.dma == hdma;
         bool stopped = complete == HAL_DMA_FULL_TRANSFER && hdma->State == HAL_DMA_STATE_READY &&
-            ((result == HAL_OK && hdma->LeftCounts == 0) || hdma->ErrorCode == HAL_DMA_ERROR_TE);
+            ((result == HAL_OK && hdma->LeftCounts == 0) ||
+             hdma->ErrorCode == HAL_DMA_ERROR_TE ||
+             hdma->ErrorCode == HAL_DMA_ERROR_TIMEOUT);
         if (guarded && stopped)
             radio_transfer.dma_pending = false;
         radio_bus_end(result != HAL_OK || complete != HAL_DMA_FULL_TRANSFER ||
@@ -517,11 +528,14 @@ static rt_err_t radio_bus_seal(bool failed_open)
     return result;
 }
 
-static rt_err_t radio_power_down_locked(SD_TypeDef *controller)
+static rt_err_t radio_power_down_locked(struct rt_mmcsd_host *host, SD_TypeDef *controller)
 {
 #if defined(AIC8800_RTOS_WIRELESS_PWR_GPIO) && AIC8800_RTOS_WIRELESS_PWR_GPIO >= 0 && \
     !defined(AIC8800_RTOS_WIRELESS_PWR_VIA_IOEXP)
     extern void aicwf_sdio_pdn_wifi(void);
+    /* Mark the slot powered off so drv_sdio's PM frequency_change callback
+     * never un-stops SD1_CLK while U13 is off. */
+    if (host) host->io_cfg.power_mode = MMCSD_POWER_OFF;
     /* Stop the bus before removing radio power, even with a negotiated clock. */
     SET_BIT(controller->CLKCR, SD_CLKCR_STOP_CLK);
     if (!(controller->CLKCR & SD_CLKCR_STOP_CLK)) return -RT_EIO;
@@ -534,6 +548,8 @@ static rt_err_t radio_power_down_locked(SD_TypeDef *controller)
 #endif
     return RT_EOK;
 #else
+    (void)host;
+    (void)controller;
     return -RT_ENOSYS;
 #endif
 }
@@ -545,7 +561,7 @@ static rt_err_t radio_bus_power_down(void)
     SD_TypeDef *controller = radio_controller(&irqn);
     if (!host || !controller || !radio_bus.sealed) return -RT_EBUSY;
     if (rt_mutex_take(&host->bus_lock, 0) != RT_EOK) return -RT_EBUSY;
-    rt_err_t result = radio_power_down_locked(controller);
+    rt_err_t result = radio_power_down_locked(host, controller);
     rt_mutex_release(&host->bus_lock);
     return result;
 }
@@ -655,12 +671,18 @@ static rt_err_t radio_first_open(struct radio_snapshot *state)
             rt_mutex_release(&host->bus_lock);
             return -RT_EBUSY;
         }
+        /* Let U13 VDD_WIFI settle, then attach SDIO1 pull-ups (with SD1_CLK
+         * stopped) BEFORE releasing PDN so CMD/DAT0..3 never float during ROM boot. */
+        rt_thread_mdelay(2);
+        SET_BIT(SDIO1->CLKCR, SD_CLKCR_STOP_CLK);
+        bsp_wifi_connect_bus();
         aicwf_platform_pwr_wifi_pin_init();
         aicwf_sdio_reset_wifi();
-        bsp_wifi_connect_bus();
         enumerating = true;
+        host->io_cfg.power_mode = MMCSD_POWER_ON;
+        host->io_cfg.clock = host->freq_min;
+        host->io_cfg.bus_width = MMCSD_BUS_WIDTH_1;
         mmcsd_set_bus_mode(host, MMCSD_BUSMODE_OPENDRAIN);
-        mmcsd_set_bus_width(host, MMCSD_BUS_WIDTH_1);
         mmcsd_set_clock(host, host->freq_min);
         result = mmcsd_go_idle(host);
         if (result == RT_EOK) result = sdio_io_send_op_cond(host, 0, &ocr);
@@ -675,7 +697,7 @@ static rt_err_t radio_first_open(struct radio_snapshot *state)
     }
     else
     {
-        rt_err_t off = radio_power_down_locked(SDIO1);
+        rt_err_t off = radio_power_down_locked(host, SDIO1);
         if (off != RT_EOK) result = off;
     }
     rt_mutex_release(&host->bus_lock);
@@ -705,7 +727,7 @@ static rt_err_t radio_first_open(struct radio_snapshot *state)
 cold_off:
     /* No driver task or IRQ handler has been started yet. */
     mmcsd_host_lock(host);
-    rt_err_t off = radio_power_down_locked(SDIO1);
+    rt_err_t off = radio_power_down_locked(host, SDIO1);
     mmcsd_host_unlock(host);
     return off == RT_EOK ? result : off;
 }
@@ -884,6 +906,19 @@ bool wlan_radio_power_off_confirmed(void)
 #endif
 }
 
+bool wlan_radio_bus_active(void)
+{
+#if WLAN_RADIO_DEEP_SLEEP_SUPPORTED && defined(EPD_BOARD_SF32LB57_EPD)
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool active = !board_supply_off || radio_busy || radio_enabled ||
+                  enumerating || radio_bus.in_flight != 0 || radio_bus.closing;
+    rt_hw_interrupt_enable(level);
+    return active;
+#else
+    return radio_busy || radio_enabled;
+#endif
+}
+
 rt_err_t wlan_radio_prepare_deep(void)
 {
     struct radio_snapshot state;
@@ -967,13 +1002,16 @@ static rt_err_t radio_bus_reselect(void)
 #ifdef EPD_BOARD_SF32LB57_EPD
     repowered = board_supply_off;
     if (!radio_enable_supply()) { result = -RT_EBUSY; goto out; }
-#endif
-    aicwf_sdio_reset_wifi();
-#ifdef EPD_BOARD_SF32LB57_EPD
+    if (repowered) rt_thread_mdelay(2);
+    SET_BIT(controller->CLKCR, SD_CLKCR_STOP_CLK);
     bsp_wifi_connect_bus();
 #endif
+    aicwf_sdio_reset_wifi();
+    host->io_cfg.power_mode = MMCSD_POWER_ON;
+    host->io_cfg.clock = 400000;
+    host->io_cfg.bus_width = MMCSD_BUS_WIDTH_1;
+    mmcsd_set_bus_mode(host, MMCSD_BUSMODE_OPENDRAIN);
     mmcsd_set_clock(host, 400000);
-    mmcsd_set_bus_width(host, MMCSD_BUS_WIDTH_1);
     result = mmcsd_go_idle(host);
     if (result) goto out;
     result = sdio_io_send_op_cond(host, 0, &ocr);
@@ -1013,7 +1051,7 @@ out:
         !radio_bus.in_flight && !radio_transfer.owner &&
         !(controller->SR & (SD_SR_CMD_BUSY | SD_SR_DATA_BUSY)))
     {
-        rt_err_t rollback = radio_power_down_locked(controller);
+        rt_err_t rollback = radio_power_down_locked(host, controller);
         if (rollback != RT_EOK)
             rt_kprintf("wlan: supply rollback failed: %d\n", rollback);
     }

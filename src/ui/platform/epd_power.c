@@ -127,6 +127,9 @@ static void ui_run_active(bool active)
 #if defined(SF32LB57X) && defined(SOC_BF0_HCPU) && defined(BSP_USING_NOR_FLASH2)
         rt_flash_lock(FLASH2_BASE_ADDR);
 #endif
+#if defined(SF32LB57X) && defined(SOC_BF0_HCPU)
+        board_pm_sdio_prepare_hclk_up(240000000u);
+#endif
         pm_scenario_start(PM_SCENARIO_UI);
 #if defined(SF32LB57X) && defined(SOC_BF0_HCPU) && defined(BSP_USING_NOR_FLASH2)
         rt_flash_unlock(FLASH2_BASE_ADDR);

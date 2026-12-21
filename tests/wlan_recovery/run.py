@@ -150,6 +150,7 @@ struct rt_mmcsd_req {struct rt_mmcsd_cmd *cmd,*stop;struct rt_mmcsd_data *data;}
 #define HAL_DMA_STATE_READY 0
 #define HAL_DMA_ERROR_NONE 0
 #define HAL_DMA_ERROR_TE 1
+#define HAL_DMA_ERROR_TIMEOUT 0x20U
 #define HAL_DMA_STATE_BUSY 1
 #define SD_IO_RW_EXTENDED 53
 #define RADIO_TRACK 1
@@ -162,7 +163,7 @@ static struct {struct rt_mmcsd_host *host;unsigned in_flight;int cycle_error;boo
 static struct {void *owner;SD_TypeDef *controller;DMA_HandleTypeDef *dma;uintptr_t channel;unsigned index;bool dma_pending;} radio_transfer;
 static DMA_HandleTypeDef dma;
 static SD_TypeDef controller;
-static int channel,aborts,abort_result,request_error,cmd_error,start_dma=1,poll_result;
+static int channel,aborts,abort_result,request_error,cmd_error,start_dma=1,sdk_pre_aborted,poll_result;
 static unsigned radio_bus_begin(struct rt_mmcsd_host *h,unsigned s) {(void)h;(void)s;++radio_bus.in_flight;return RADIO_TRACK;}
 static SD_TypeDef *radio_controller(IRQn_Type *irq) {*irq=1;return &controller;}
 static void *rt_thread_self(void) {return &controller;}
@@ -175,7 +176,7 @@ static int HAL_DMA_Abort(DMA_HandleTypeDef *d) {++aborts;if(!abort_result)d->Sta
 static int __real_HAL_DMA_PollForTransfer(DMA_HandleTypeDef *d,int c,unsigned t) {(void)d;(void)c;(void)t;return poll_result;}
 static void __real_mmcsd_send_request(struct rt_mmcsd_host *h,struct rt_mmcsd_req *r) {
     CHECK(h->bus_lock==1);r->data->err=request_error;r->cmd->err=cmd_error;
-    if(start_dma){dma.State=HAL_DMA_STATE_BUSY;dma.Instance=&channel;dma.ChannelIndex=4;
+    if(start_dma){dma.State=sdk_pre_aborted?HAL_DMA_STATE_READY:HAL_DMA_STATE_BUSY;dma.Instance=&channel;dma.ChannelIndex=4;
       radio_transfer.dma=&dma;radio_transfer.channel=(uintptr_t)&channel;radio_transfer.index=4;radio_transfer.dma_pending=true;}
 }
 '''
@@ -184,6 +185,9 @@ int main(void) {
     struct rt_mmcsd_host h={0};struct rt_mmcsd_cmd c={0,53,0};struct rt_mmcsd_data d={0};struct rt_mmcsd_req r={&c,NULL,&d};
     request_error=1;__wrap_mmcsd_send_request(&h,&r);
     CHECK(aborts==1&&!radio_bus.dma_uncertain&&radio_bus.cycle_error==-RT_EIO&&h.bus_lock==0&&radio_bus.in_flight==0);
+    /* Recent SDK drv_sdio aborts & frees DMA (State=READY) before returning. */
+    radio_bus_operation(false);sdk_pre_aborted=1;__wrap_mmcsd_send_request(&h,&r);sdk_pre_aborted=0;
+    CHECK(aborts==1&&!radio_bus.dma_uncertain&&radio_bus.cycle_error==-RT_EIO&&h.bus_lock==0&&radio_bus.in_flight==0);
     radio_bus_operation(false);CHECK(radio_bus.cycle_error==0&&!radio_bus.dma_uncertain&&radio_bus.closing);
     abort_result=1;__wrap_mmcsd_send_request(&h,&r);CHECK(radio_bus.dma_uncertain);
     radio_bus_operation(false);CHECK(radio_bus.dma_uncertain);radio_bus_operation(true);CHECK(radio_bus.dma_uncertain);
@@ -191,9 +195,12 @@ int main(void) {
     dma.SrcAddress=(uintptr_t)&controller.FIFO;dma.State=HAL_DMA_STATE_READY;
     radio_transfer.owner=rt_thread_self();radio_transfer.dma=&dma;radio_transfer.dma_pending=true;
     CHECK(__wrap_HAL_DMA_PollForTransfer(&dma,HAL_DMA_FULL_TRANSFER,100)==0&&!radio_transfer.dma_pending&&!radio_bus.dma_uncertain);
-    /* A completed hardware transfer error stops DMA; a software timeout does not. */
+    /* Hardware TE and SDK-stopped TIMEOUT both leave DMA READY & disabled. */
     poll_result=HAL_ERROR;dma.ErrorCode=HAL_DMA_ERROR_TE;radio_transfer.dma_pending=true;
     CHECK(__wrap_HAL_DMA_PollForTransfer(&dma,HAL_DMA_FULL_TRANSFER,100)==HAL_ERROR&&!radio_transfer.dma_pending&&!radio_bus.dma_uncertain);
+    poll_result=HAL_ERROR;dma.ErrorCode=HAL_DMA_ERROR_TIMEOUT;radio_transfer.dma_pending=true;
+    CHECK(__wrap_HAL_DMA_PollForTransfer(&dma,HAL_DMA_FULL_TRANSFER,100)==HAL_ERROR&&!radio_transfer.dma_pending&&!radio_bus.dma_uncertain);
+    /* Unrecognized error codes still keep DMA uncertain until aborted. */
     dma.ErrorCode=2;radio_transfer.dma_pending=true;
     CHECK(__wrap_HAL_DMA_PollForTransfer(&dma,HAL_DMA_FULL_TRANSFER,100)==HAL_ERROR&&radio_transfer.dma_pending&&!radio_bus.dma_uncertain);
     radio_transfer.owner=NULL;CHECK(__wrap_HAL_DMA_PollForTransfer(&dma,HAL_DMA_FULL_TRANSFER,100)==HAL_ERROR&&radio_bus.dma_uncertain);

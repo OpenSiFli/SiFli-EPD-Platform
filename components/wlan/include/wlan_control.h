@@ -33,6 +33,8 @@ extern "C" {
 rt_err_t wlan_adapter_set_sta_band(wlan_band_t band);
 /* Safe DEEP handoff with no service worker available to close the radio. */
 bool wlan_radio_power_off_confirmed(void);
+/* True while the Wi-Fi SDIO bus is powered, transitioning, or has in-flight I/O. */
+bool wlan_radio_bus_active(void);
 #define WLAN_CTRL_P2P_FIRST    0x5750
 #define WLAN_CTRL_P2P_LAST     0x575f
 
