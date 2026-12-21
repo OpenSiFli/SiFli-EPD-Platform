@@ -126,6 +126,8 @@ audio_client_t audio_open2(audio_type_t type, uint32_t rw, audio_parameter_t *pa
 int audio_write(audio_client_t handle, uint8_t *data, uint32_t data_len);
 int audio_ioctl(audio_client_t handle, int cmd, void *parameter);
 int audio_close(audio_client_t handle);
+bool audio_server_is_tx_active(void);
+void audio_server_set_speaker_tx_draining(void);
 
 /* Test harness controls */
 void host_audio_reset(void);
@@ -197,6 +199,8 @@ void epd_activity_work_close(epd_activity_work_t *work) { tracked_free(work); }
 
 audio_device_e get_server_current_device(void) { return s_device; }
 bool audio_device_is_a2dp_sink(void) { return s_device == AUDIO_DEVICE_A2DP_SINK; }
+bool audio_server_is_tx_active(void) { return false; }
+void audio_server_set_speaker_tx_draining(void) {}
 
 audio_client_t audio_open(audio_type_t type, uint32_t rw, audio_parameter_t *param,
                           audio_server_callback_func cb, void *user_data)

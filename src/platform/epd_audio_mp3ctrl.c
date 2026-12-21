@@ -16,6 +16,7 @@
 #endif
 #include "audio_mp3ctrl.h"
 #include "epd_audio_activity.h"
+#include "epd_audio_mp3_guard.h"
 #include "epd_memory.h"
 #include "epd_pcm_output.h"
 #include "sifli_resample.h"
@@ -719,6 +720,15 @@ static int mp3_audio_server_callback(audio_server_callback_cmt_t cmd, void *user
 
 static audio_client_t mp3ctrl_client_open(mp3ctrl_handle ctrl, audio_parameter_t *pa)
 {
+    if (!ctrl || !pa || !epd_mp3_samplerate_valid(pa->write_samplerate) ||
+        !epd_mp3_channels_valid(pa->write_channnel_num) || pa->write_cache_size == 0u)
+    {
+        LOG_E("mp3 invalid audio params sr=%u ch=%u cache=%u",
+              (unsigned)(pa ? pa->write_samplerate : 0u),
+              (unsigned)(pa ? pa->write_channnel_num : 0u),
+              (unsigned)(pa ? pa->write_cache_size : 0u));
+        return NULL;
+    }
     ctrl->last_write_tick = 0u;
     audio_client_t client = audio_open2(ctrl->type, AUDIO_TX, pa, mp3_audio_server_callback, (void *)ctrl, ctrl->use_device);
     if (client)
@@ -930,7 +940,7 @@ static void replace(mp3ctrl_handle ctrl)
     }
     if (ctrl->is_wave == 0 && get_frame_info(ctrl, &frameinfo) == 0)
     {
-        ctrl->total_time_in_seconds = (ctrl->mp3_data_len - ctrl->tag_len) * 8 / frameinfo.bitrate;
+        ctrl->total_time_in_seconds = epd_mp3_duration_seconds(ctrl->mp3_data_len, ctrl->tag_len, frameinfo.bitrate);
         ctrl->bitrate = frameinfo.bitrate;
         LOG_I("repalce time=%d channel=%d samprate=%d samps=%d",
               ctrl->total_time_in_seconds, frameinfo.nChans, frameinfo.samprate, frameinfo.outputSamps);
@@ -1247,7 +1257,7 @@ static rt_err_t mp3ctrl_memory_pause(mp3ctrl_handle ctrl)
 static void mp3ctrl_thread_entry_file(void *parameter)
 {
 #if PKG_USING_LIBHELIX
-    MP3FrameInfo mp3FrameInfo;
+    MP3FrameInfo mp3FrameInfo = {0};
     uint32_t frame_err = 0;
     uint8_t  is_paused = 0;
     uint8_t  is_closing = 0;
@@ -1436,13 +1446,24 @@ static void mp3ctrl_thread_entry_file(void *parameter)
                     if (err == 0 && info_got == 0)
                     {
                         MP3GetLastFrameInfo(hMP3Decoder, &mp3FrameInfo);
-                        info_got = 1;
+                        if (epd_mp3_frame_params_valid(mp3FrameInfo.layer, mp3FrameInfo.samprate,
+                                                       mp3FrameInfo.nChans, mp3FrameInfo.outputSamps))
+                        {
+                            if (ctrl->frameinfo.samplerate == 0)
+                            {
+                                ctrl->frameinfo.samplerate = mp3FrameInfo.samprate;
+                                ctrl->frameinfo.channels = mp3FrameInfo.nChans;
+                                ctrl->frameinfo.one_channel_sampels = mp3FrameInfo.outputSamps / mp3FrameInfo.nChans;
+                            }
+                            info_got = 1;
+                        }
                     }
                     nFrames++;
                     ctrl->frame_index++;
-                    if (info_got)
+                    if (info_got && ctrl->frameinfo.samplerate > 0 && ctrl->frameinfo.one_channel_sampels > 0)
                     {
-                        uint32_t seconds = ctrl->frame_index * ctrl->frameinfo.one_channel_sampels / ctrl->frameinfo.samplerate;
+                        uint32_t seconds = (uint32_t)(((uint64_t)ctrl->frame_index * ctrl->frameinfo.one_channel_sampels) /
+                                                      ctrl->frameinfo.samplerate);
                         if (seconds >= (uint32_t)p_cmd->cmd_paramter1)
                         {
                             break;
@@ -1501,6 +1522,13 @@ static void mp3ctrl_thread_entry_file(void *parameter)
             {
                 LOG_D("mp3 try write again");
                 MP3GetLastFrameInfo(hMP3Decoder, &mp3FrameInfo);
+                if (!ctrl->client || !epd_mp3_frame_params_valid(mp3FrameInfo.layer, mp3FrameInfo.samprate,
+                                                                 mp3FrameInfo.nChans, mp3FrameInfo.outputSamps))
+                {
+                    cache_full_occured = 0;
+                    rt_event_send(ctrl->event, MP3_EVENT_FLAG_DECODE);
+                    continue;
+                }
                 ret = write_data(0, ctrl, outBuf, outBuf2, &mp3FrameInfo, vbe_out);
                 if (ret == 0)
                 {
@@ -1592,9 +1620,26 @@ static void mp3ctrl_thread_entry_file(void *parameter)
         {
             /* no error */
             int ret;
-            frame_err = 0;
 
             MP3GetLastFrameInfo(hMP3Decoder, &mp3FrameInfo);
+            if (!epd_mp3_frame_params_valid(mp3FrameInfo.layer, mp3FrameInfo.samprate,
+                                            mp3FrameInfo.nChans, mp3FrameInfo.outputSamps))
+            {
+                LOG_W("mp3 invalid frame layer=%d sr=%d ch=%d samps=%d, skip",
+                      mp3FrameInfo.layer, mp3FrameInfo.samprate,
+                      mp3FrameInfo.nChans, mp3FrameInfo.outputSamps);
+                frame_err++;
+                if (frame_err > 128)
+                {
+                    rt_thread_mdelay(100);
+                    ctrl->is_file_end = 1;
+                    ctrl->cache_bytesLeft = 0;
+                    LOG_W("mp3 too many invalid frames, seek to file end");
+                }
+                rt_event_send(ctrl->event, MP3_EVENT_FLAG_DECODE);
+                continue;
+            }
+            frame_err = 0;
             uint8_t want_mono = mp3ctrl_want_speaker_mono(ctrl, (uint8_t)mp3FrameInfo.nChans);
 
             if ((mp3FrameInfo.nChans != ctrl->old_channels ||
@@ -1644,12 +1689,24 @@ static void mp3ctrl_thread_entry_file(void *parameter)
                     ctrl->speaker_mono = 0;
                 }
 #endif
-                pa.write_cache_size = MP3_FRAME_CACHE_SIZE;
+                pa.write_cache_size = epd_mp3_tx_cache_size(pa.write_samplerate, pa.write_channnel_num,
+                                                            MP3_ONE_STEREO_FRAME_SIZE * 2u, MP3_FRAME_CACHE_SIZE);
                 ctrl->frameinfo.samplerate = mp3FrameInfo.samprate;
                 ctrl->frameinfo.channels = mp3FrameInfo.nChans;
                 ctrl->frameinfo.one_channel_sampels = mp3FrameInfo.outputSamps / mp3FrameInfo.nChans;
                 ctrl->client = mp3ctrl_client_open(ctrl, &pa);
-                RT_ASSERT(ctrl->client);
+                if (!ctrl->client)
+                {
+                    LOG_E("mp3 client open failed sr=%u ch=%u cache=%u",
+                          (unsigned)pa.write_samplerate, (unsigned)pa.write_channnel_num,
+                          (unsigned)pa.write_cache_size);
+                    ctrl->is_file_end = 1;
+                    ctrl->cache_bytesLeft = 0;
+                    is_paused = 1;
+                    if (ctrl->callback && 0 == is_closing)
+                        mp3ctrl_callback(ctrl, as_callback_cmd_play_to_end, ctrl->userdata, 0);
+                    continue;
+                }
 #if BT_BAP_BROADCAST_SOURCE
                 if (audio_server_is_ble_src_enable())
                 {
@@ -2068,6 +2125,15 @@ check_write_result:
         }
         ctrl->frame_index++;
         nFrames++;
+        if (!epd_mp3_samplerate_valid(ctrl->wave_samplerate) || !epd_mp3_channels_valid(ctrl->wave_channels))
+        {
+            LOG_E("wav invalid format sr=%u ch=%u",
+                  (unsigned)ctrl->wave_samplerate, (unsigned)ctrl->wave_channels);
+            is_paused = 1;
+            if (ctrl->callback && 0 == is_closing)
+                mp3ctrl_callback(ctrl, as_callback_cmd_play_to_end, ctrl->userdata, 0);
+            continue;
+        }
         uint8_t wav_want_mono = mp3ctrl_want_speaker_mono(ctrl, ctrl->wave_channels);
         if (ctrl->wave_channels != old_channels || ctrl->wave_samplerate != old_samplerate ||
             wav_want_mono != ctrl->speaker_mono)
@@ -2101,7 +2167,15 @@ check_write_result:
             ctrl->frameinfo.channels = old_channels;
             ctrl->frameinfo.one_channel_sampels = WAV_FRAME_SIZE / 2 / old_channels;
             ctrl->client = mp3ctrl_client_open(ctrl, &pa);
-            RT_ASSERT(ctrl->client);
+            if (!ctrl->client)
+            {
+                LOG_E("wav client open failed sr=%u ch=%u",
+                      (unsigned)pa.write_samplerate, (unsigned)pa.write_channnel_num);
+                is_paused = 1;
+                if (ctrl->callback && 0 == is_closing)
+                    mp3ctrl_callback(ctrl, as_callback_cmd_play_to_end, ctrl->userdata, 0);
+                continue;
+            }
             LOG_I("wav open ctrl=0x%x, client=0x%x, c=%d samrate=%d",
                   ctrl, ctrl->client, ctrl->wave_channels, ctrl->wave_samplerate);
         }
@@ -2238,7 +2312,8 @@ static int get_frame_info(mp3ctrl_handle ctrl, MP3FrameInfo *mp3FrameInfo)
             ctrl->cache_bytesLeft -= offset;
             load_file_to_cache(ctrl);
             memcpy(mp3FrameInfo, &temp, sizeof(MP3FrameInfo));
-            if (ERR_MP3_NONE == MP3GetNextFrameInfo(hMP3Decoder, &temp, ctrl->cache_read_ptr))
+            if (ERR_MP3_NONE == MP3GetNextFrameInfo(hMP3Decoder, &temp, ctrl->cache_read_ptr) &&
+                epd_mp3_frame_params_valid(temp.layer, temp.samprate, temp.nChans, temp.outputSamps))
             {
                 err_cnt = 0;
                 memcpy(mp3FrameInfo, &temp, sizeof(MP3FrameInfo));
@@ -2378,7 +2453,7 @@ static mp3ctrl_handle mp3ctrl_open_allocated(audio_type_t type,
     handle->cache_bytesLeft = 0;
     if (handle->is_wave == 0 && get_frame_info(handle, &frameinfo) == 0)
     {
-        handle->total_time_in_seconds = (handle->mp3_data_len - handle->tag_len) * 8 / frameinfo.bitrate;
+        handle->total_time_in_seconds = epd_mp3_duration_seconds(handle->mp3_data_len, handle->tag_len, frameinfo.bitrate);
         handle->bitrate = frameinfo.bitrate;
         LOG_I("f=%d d=%d time=%d channel=%d samprate=%d samps=%d", file_size, handle->mp3_data_len,
               handle->total_time_in_seconds, frameinfo.nChans, frameinfo.samprate, frameinfo.outputSamps);
@@ -2817,10 +2892,10 @@ int mp3ctrl_getinfo(const char *filename, mp3_info_t *info)
     }
     if (handle->is_wave == 0 && get_frame_info(handle, &frameinfo) == 0)
     {
-        info->total_time_in_seconds = (handle->mp3_data_len - handle->tag_len) * 8 / frameinfo.bitrate;
+        info->total_time_in_seconds = epd_mp3_duration_seconds(handle->mp3_data_len, handle->tag_len, frameinfo.bitrate);
         info->samplerate = frameinfo.samprate;
         info->channels = frameinfo.nChans;
-        info->one_channel_sampels = frameinfo.outputSamps / frameinfo.nChans;
+        info->one_channel_sampels = frameinfo.nChans > 0 ? frameinfo.outputSamps / frameinfo.nChans : 0;
         ret = 0;
     }
     else if (handle->is_wave == 1 && handle->wave_bytes_per_second != 0)

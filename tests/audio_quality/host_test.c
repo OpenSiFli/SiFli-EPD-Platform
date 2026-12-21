@@ -11,6 +11,7 @@
 #include "sifli_resample.h"
 #include "music_resample.h"
 #include "epd_pcm_output.h"
+#include "epd_audio_mp3_guard.h"
 #include "a2dp_gain.inc"
 
 #ifndef M_PI
@@ -418,6 +419,53 @@ static void test_a2dp_q15_volume_curve(void)
     printf("PASS test_a2dp_q15_volume_curve\n");
 }
 
+static void test_mp3_frame_guard_and_tx_cache(void)
+{
+    /* Regression for RC1 crash log_id=3: MP3GetLastFrameInfo zeroes struct on layer!=3 */
+    assert(!epd_mp3_frame_params_valid(0, 0, 0, 0));
+    assert(!epd_mp3_frame_params_valid(1, 44100, 2, 1152));
+    assert(!epd_mp3_frame_params_valid(2, 44100, 2, 1152));
+    assert(!epd_mp3_frame_params_valid(3, 0, 2, 1152));
+    assert(!epd_mp3_frame_params_valid(3, 44100, 0, 1152));
+    assert(!epd_mp3_frame_params_valid(3, 44100, 3, 1152));
+    assert(!epd_mp3_frame_params_valid(3, 44100, 2, 0));
+    assert(!epd_mp3_frame_params_valid(3, 44100, 2, 1153));
+    assert(!epd_mp3_frame_params_valid(3, 44100, 2, EPD_AUDIO_MAX_MP3_SAMPLES + 2));
+    assert(!epd_mp3_frame_params_valid(3, 96000, 2, 2304));
+    assert(!epd_mp3_frame_params_valid(3, 4000, 1, 576));
+
+    /* Valid MPEG1/2/2.5 Layer-3 frames */
+    assert(epd_mp3_frame_params_valid(3, 44100, 2, 2304));
+    assert(epd_mp3_frame_params_valid(3, 22050, 2, 1152));
+    assert(epd_mp3_frame_params_valid(3, 8000, 1, 576));
+    assert(epd_mp3_frame_params_valid(3, 48000, 2, 2304));
+
+    /* Invalid params must yield 0 cache size (never reach audio_client_init) */
+    assert(epd_mp3_tx_cache_size(0, 2, 9216u, 92160u) == 0u);
+    assert(epd_mp3_tx_cache_size(44100, 0, 9216u, 92160u) == 0u);
+
+    /* SOFTWARE_TX_MIX_ENABLE resampled ring size must stay positive & bounded for all rates */
+    const uint32_t rates[] = {8000u, 11025u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u};
+    for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); ++i)
+    {
+        for (uint8_t ch = 1; ch <= 2; ++ch)
+        {
+            uint32_t cache = epd_mp3_tx_cache_size(rates[i], ch, 9216u, 92160u);
+            assert(cache >= 9216u && cache <= 92160u);
+            double resampled = (double)cache * 96000.0 / (double)rates[i] + 2048.0;
+            assert(resampled > 0.0 && resampled < 240.0 * 1024.0);
+        }
+    }
+
+    /* Duration calculation must never divide by zero or underflow when tag_len >= data_len */
+    assert(epd_mp3_duration_seconds(0, 100, 128000) == 0u);
+    assert(epd_mp3_duration_seconds(100, 100, 128000) == 0u);
+    assert(epd_mp3_duration_seconds(1000000, 100, 0) == 0u);
+    assert(epd_mp3_duration_seconds(1000000, 0, -1) == 0u);
+    assert(epd_mp3_duration_seconds(1600000, 0, 128000) == 100u);
+    printf("PASS test_mp3_frame_guard_and_tx_cache\n");
+}
+
 int main(void)
 {
     test_resample_dc_and_passthrough();
@@ -426,6 +474,7 @@ int main(void)
     test_music_resample_stereo_96k();
     test_epd_pcm_output_routes();
     test_a2dp_q15_volume_curve();
+    test_mp3_frame_guard_and_tx_cache();
     printf("ALL AUDIO QUALITY HOST TESTS PASSED\n");
     return 0;
 }
