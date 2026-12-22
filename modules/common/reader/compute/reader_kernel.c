@@ -476,7 +476,8 @@ static pair_plan_t plan_pair(uint32_t prev_letter, uint32_t prev_meta,
 static bool measure_cluster(const epd_reader_batch_t *b, uint32_t start,
                             uint32_t prev_letter, uint32_t prev_meta,
                             bool has_prev, uint32_t limit,
-                            int32_t *eol_delta_cur, uint32_t *eol_fresh)
+                            int32_t *eol_delta_cur, uint32_t *eol_fresh,
+                            int32_t *open_min_cur, uint32_t *open_min_fresh)
 {
     epd_reader_glyph_t first;
     if (!glyph_valid(b, start, &first)) return false;
@@ -492,6 +493,10 @@ static bool measure_cluster(const epd_reader_batch_t *b, uint32_t start,
     bool cur_start = !has_prev;
     bool fresh_start = true;
     uint32_t last_trim_r = 0;
+    bool capture_open_min = false;
+    bool have_open_min = false;
+    int32_t min_cur = 0;
+    uint32_t min_fresh = 0;
 
     /* Helper macro to advance one glyph into both cur_w and fresh_w. */
 #define CONSUME_GLYPH(G) do { \
@@ -503,6 +508,12 @@ static bool measure_cluster(const epd_reader_batch_t *b, uint32_t start,
         cur_w += (int32_t)_pc.extra_space + (int32_t)_wc - (int32_t)_pc.prev_trim; \
         if (_pf.prev_trim <= fresh_w) fresh_w -= _pf.prev_trim; else fresh_w = 0u; \
         fresh_w += _pf.extra_space + _wf; \
+        if (capture_open_min) { \
+            min_cur = cur_w; \
+            min_fresh = fresh_w; \
+            have_open_min = true; \
+            capture_open_min = false; \
+        } \
         uint32_t _tr = punct_trim_right(_g, em); \
         uint32_t _rsb = glyph_rsb(_g); \
         bool _ink = glyph_has_ink(_g); \
@@ -521,6 +532,7 @@ static bool measure_cluster(const epd_reader_batch_t *b, uint32_t start,
         ++open_cnt;
         if (fresh_w > limit) break;
     }
+    capture_open_min = open_cnt > 0u;
 
     /* 2. Core atomic unit following any opening marks. */
     if (fresh_w <= limit && glyph_valid(b, at, &g) && !is_ascii_space(g.letter)) {
@@ -578,6 +590,8 @@ static bool measure_cluster(const epd_reader_batch_t *b, uint32_t start,
      * optically (CLREQ §3.1.3 & §3.1.5 squeeze-in). */
     *eol_delta_cur = cur_w - (int32_t)last_trim_r;
     *eol_fresh = fresh_w > last_trim_r ? fresh_w - last_trim_r : 0u;
+    if (open_min_cur) *open_min_cur = have_open_min ? min_cur : 0;
+    if (open_min_fresh) *open_min_fresh = have_open_min ? min_fresh : UINT32_MAX;
     return true;
 }
 
@@ -939,7 +953,8 @@ int epd_reader_layout(epd_reader_batch_t *b)
                         int32_t cur_w = 0;
                         uint32_t fresh_w = 0;
                         uint32_t hyph_w = glyph.width ? glyph.width : (font_em(b) + 2u) / 3u;
-                        if (measure_cluster(b, next_at, p->last_letter, p->last_meta, true, avail, &cur_w, &fresh_w) &&
+                        if (measure_cluster(b, next_at, p->last_letter, p->last_meta, true, avail,
+                                            &cur_w, &fresh_w, NULL, NULL) &&
                             (int32_t)p->x + cur_w > (int32_t)p->line_right &&
                             fresh_w <= avail &&
                             p->x + hyph_w <= p->line_right) {
@@ -971,13 +986,17 @@ int epd_reader_layout(epd_reader_batch_t *b)
                             if (has_line(p)) {
                                 uint32_t avail = line_available_width(b);
                                 uint32_t next_at = p->cursor.byte + glyph.bytes;
-                                int32_t next_cur = 0;
-                                uint32_t next_fresh = 0;
+                                int32_t next_cur = 0, next_open_cur = 0;
+                                uint32_t next_fresh = 0, next_open_fresh = UINT32_MAX;
                                 bool has_next = next_at < b->length &&
-                                    measure_cluster(b, next_at, ' ', 0u, true, avail, &next_cur, &next_fresh);
-                                if (p->x + glyph.width > p->line_right ||
-                                    (has_next && next_fresh <= avail &&
-                                     (int32_t)(p->x + glyph.width) + next_cur > (int32_t)p->line_right)) {
+                                    measure_cluster(b, next_at, ' ', 0u, true, avail,
+                                                    &next_cur, &next_fresh, &next_open_cur, &next_open_fresh);
+                                bool break_before_next = has_next &&
+                                    ((next_fresh <= avail &&
+                                      (int32_t)(p->x + glyph.width) + next_cur > (int32_t)p->line_right) ||
+                                     (next_fresh > avail && next_open_fresh <= avail &&
+                                      (int32_t)(p->x + glyph.width) + next_open_cur > (int32_t)p->line_right));
+                                if (p->x + glyph.width > p->line_right || break_before_next) {
                                     line_finish(b, true);
                                     p->cursor.byte += glyph.bytes;
                                     if (p->cursor.byte >= b->length) {
@@ -991,12 +1010,13 @@ int epd_reader_layout(epd_reader_batch_t *b)
                             }
                         } else if (has_line(p) && is_cluster_start(p->last_letter, glyph.letter)) {
                             uint32_t avail = line_available_width(b);
-                            int32_t cur_w = 0;
-                            uint32_t fresh_w = 0;
+                            int32_t cur_w = 0, open_cur = 0;
+                            uint32_t fresh_w = 0, open_fresh = UINT32_MAX;
                             if (measure_cluster(b, p->cursor.byte, p->last_letter, p->last_meta,
-                                                true, avail, &cur_w, &fresh_w) &&
-                                fresh_w <= avail &&
-                                (int32_t)p->x + cur_w > (int32_t)p->line_right) {
+                                                true, avail, &cur_w, &fresh_w, &open_cur, &open_fresh) &&
+                                ((fresh_w <= avail && (int32_t)p->x + cur_w > (int32_t)p->line_right) ||
+                                 (fresh_w > avail && open_fresh <= avail &&
+                                  (int32_t)p->x + open_cur > (int32_t)p->line_right))) {
                                 line_finish(b, true);
                                 if (p->y + b->font_height > b->height) { p->done = 1u; return 0; }
                             }
