@@ -1169,6 +1169,45 @@
       ]
     },
     {
+      "id": "reading-font-validate",
+      "entry": "tests/reading_font_validate/run.py",
+      "platform": "windows",
+      "groups": [
+        "quick",
+        "full"
+      ],
+      "timeout_s": 60,
+      "risks": [
+        "READ-01",
+        "STO-01"
+      ],
+      "covers": [
+        "src/services/reading_font_validate.c",
+        "src/services/reading_font_validate.h",
+        "tests/reading_font_validate/"
+      ]
+    },
+    {
+      "id": "reading-font-validate-asan",
+      "entry": "tests/reading_font_validate/run.py",
+      "platform": "linux-asan",
+      "groups": [
+        "quick",
+        "full"
+      ],
+      "timeout_s": 60,
+      "risks": [
+        "READ-01",
+        "STO-01",
+        "MEM-01"
+      ],
+      "covers": [
+        "src/services/reading_font_validate.c",
+        "src/services/reading_font_validate.h",
+        "tests/reading_font_validate/"
+      ]
+    },
+    {
       "id": "release-version",
       "entry": "tests/release_version/run.py",
       "platform": "windows",
