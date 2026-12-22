@@ -190,7 +190,7 @@ Uploads a raw binary `home_layout.bin` backup to restore the home-screen layout 
 | `/api/session`, `/api/logout` | `GET` / `POST` | Inspect current login session, sign in to obtain Cookie/CSRF token, or sign out |
 | `/api/files`, `/api/file`, `/api/folders` | `GET` / `PUT` / `POST` / `DELETE` | Browse TF card directories, upload/download files, delete items, and create folders |
 | `/api/fonts/status`, `/api/fonts/catalog` | `GET` | Query font service state, specific job progress (supports `?ticket=<N>`, returning `404 font_job_unavailable` once expired), and installed font catalog |
-| `/api/font` | `PUT` | Stream-upload a `.ttf` font (`name=<basename.ttf>&storage=sd\|internal`, defaulting to `sd`, max 32 MiB per file) |
+| `/api/font` | `PUT` | Stream-upload a `.ttf` font (`name=<basename.ttf>&storage=sd\|internal`, defaulting to `sd`, max 64 MiB per file) |
 | `/api/fonts/select`, `/api/fonts/delete` | `POST` | Switch the preferred system/reading font or delete an external font (deleting the currently active/preferred font requires `"confirm_active": true`, otherwise returns `409 font_confirmation_required`) |
 | `/api/layout/backup`, `/api/layout/restore` | `GET` / `POST` | Export and restore home-screen layout `home_layout.bin` (`HML2` v2 + CRC32 verification) |
 | `/api/ai/config`, `/api/ai/config/job` | `GET` / `POST` | Query/update platform-managed AI service configuration and poll async save job status (API keys are never echoed in plaintext) |

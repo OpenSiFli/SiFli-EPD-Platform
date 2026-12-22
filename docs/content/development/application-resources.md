@@ -64,7 +64,7 @@ const lv_font_t *bold_f  = epd_app_font_style(EPD_FONT_BODY, EPD_FONT_STYLE_BOLD
 
 ### 2. 异步阅读字体（`platform/epd_app_font.h` / `platform/epd_reader_font.h`）
 
-阅读正文使用用户选定的内置 MiSans 或外置静态 TrueType（`.ttf`，上限 32 MiB，仅支持 `glyf` 轮廓，不支持 CFF）。完整接入步骤：
+阅读正文使用用户选定的内置 MiSans 或外置静态 TrueType（`.ttf`，上限 64 MiB，仅支持 `glyf` 轮廓，不支持 CFF）。完整接入步骤：
 
 1. **新阅读会话初始化**（UI 线程）：调用一次 `epd_app_reading_font_begin()`（或辅助封装 `epd_reader_font_begin()`），随后读取 `epd_app_reading_font_id()`（稳定目录 ID）与 `epd_app_reading_font_revision()`（内容版本号），复用缓存前须同时比对两者（也可用 `epd_reader_font_fingerprint()` 生成联合指纹）。
 2. **创建异步字体**（UI 线程）：先可选检查 `epd_app_reading_font_can_create()`（当平台正在执行协同内存压力回收时该函数会暂时返回 `false`，调用方应让出 UI 循环等待回收完成信号后再重试），再调用 `epd_app_reading_font_create(family_id, size, weight, &identity, &fallback)`（`identity` 与 `fallback` 须非 `NULL`）；创建成功不代表度量或字形已就绪，且 ACPU 端内存紧张时框架会自动淘汰空闲的远端字体源会话以腾出配额。

@@ -7,13 +7,16 @@
 
 #define BLOCK_BYTES 32768u
 #define MIN_BLOCK_BYTES 16384u
+/* FTZ1 is used only for firmware built-in NOR flash font archives, keeping
+ * the bounded offset table workspace within the 548 KiB ACPU source contract. */
+#define FTZ_MAX_FILE_BYTES (32u * 1024u * 1024u)
 /* READ transfers contain raw bytes and can use the full 16 KiB pipe payload. */
 #define INPUT_BYTES 16384u
 /* The complete bounded workspace is charged by crf_ftz_bytes(). */
 #define BLOCK_SLOTS 16u
 #define OUTPUT_BYTES (BLOCK_SLOTS * BLOCK_BYTES)
 #define MAX_SLOTS (OUTPUT_BYTES / MIN_BLOCK_BYTES)
-_Static_assert(CRF_MAX_FILE_BYTES / MIN_BLOCK_BYTES < UINT16_MAX, "FTZ block tag capacity");
+_Static_assert(FTZ_MAX_FILE_BYTES / MIN_BLOCK_BYTES < UINT16_MAX, "FTZ block tag capacity");
 struct crf_ftz {
     crf_ftz_stats stats;
     crf_ftz_read_fn read;
@@ -24,7 +27,7 @@ struct crf_ftz {
     uint32_t packed, length, font_bytes, count, block_bytes;
     uint16_t cached[MAX_SLOTS];
     uint8_t recent[MAX_SLOTS], block_shift, active;
-    uint32_t offsets[CRF_MAX_FILE_BYTES / MIN_BLOCK_BYTES + 1u];
+    uint32_t offsets[FTZ_MAX_FILE_BYTES / MIN_BLOCK_BYTES + 1u];
     tinfl_decompressor inflater;
     uint8_t input[INPUT_BYTES], output[OUTPUT_BYTES];
 };
@@ -54,7 +57,7 @@ crf_status crf_ftz_open(crf_ftz *s, uint32_t packed, uint32_t font_bytes,
     s->length = u32(s->input + 4); s->count = u32(s->input + 12);
     s->block_bytes = u32(s->input + 8);
     s->block_shift = s->block_bytes == MIN_BLOCK_BYTES ? 14u : 15u;
-    if (memcmp(s->input, "FTZ1", 4) || !s->length || s->length > CRF_MAX_FILE_BYTES ||
+    if (memcmp(s->input, "FTZ1", 4) || !s->length || s->length > FTZ_MAX_FILE_BYTES ||
         font_bytes > s->length || (s->block_bytes != MIN_BLOCK_BYTES && s->block_bytes != BLOCK_BYTES) ||
         s->count != ((s->length - 1) >> s->block_shift) + 1 || s->count > (packed - 20) / 4 ||
         u32(s->input + 16) != 20 + s->count * 4) return CRF_INVALID_FONT;

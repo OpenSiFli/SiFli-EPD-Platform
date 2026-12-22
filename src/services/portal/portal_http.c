@@ -703,7 +703,7 @@ static void package_upload(connection_t *c)
  * GET /api/fonts/status?ticket=N resolves a current or retained completed job;
  * 404 font_job_unavailable means its record is no longer available.
  * PUT /api/font?name=<basename.ttf>&storage=sd|internal streams a raw body,
- * 1..32 MiB, through begin/write/finish on the destination. Default: sd.
+ * 1..64 MiB, through begin/write/finish on the destination. Default: sd.
  * POST /api/fonts/select {"id":uint32}; /api/fonts/delete additionally accepts
  * {"confirm_active":true}, required for a selected/preferred font.
  * 202 {accepted,ticket} means queued, never completed. Poll status?ticket=N

@@ -61,7 +61,7 @@ While the device is actively installing or uninstalling an app, the Portal retur
 
 ### Fonts, Home Layout & Platform Services
 
-- **Settings → Reading Fonts**: Upload static TrueType fonts (`.ttf`, up to 32 MiB per file) to the TF Card Volume (recommended) or Internal Flash Volume, and manage imported fonts. Uploaded fonts can be selected right away as reading fonts in Bookshelf, or installed as the global system font through System Settings.
+- **Settings → Reading Fonts**: Upload static TrueType fonts (`.ttf`, up to 64 MiB per file) to the TF Card Volume (recommended) or Internal Flash Volume, and manage imported fonts. Uploaded fonts can be selected right away as reading fonts in Bookshelf, or installed as the global system font through System Settings.
 - **Settings → Home Layout**: Export and restore the device's free-grid home layout, folders, widgets, and bottom Dock arrangement (`home_layout.bin`; magic bytes, format version, and CRC32 are strictly validated before restoration).
 - **Settings → Platform AI / Speech Services**: Centrally configure providers, endpoints, API keys, models, default services, and per-app authorization. Credentials are managed exclusively by the platform so third-party Dynamic Apps never store API keys; see [AI Services](../services/ai-services.md) and [Speech Services](../services/speech-services.md).
 

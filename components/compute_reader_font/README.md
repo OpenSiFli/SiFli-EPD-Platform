@@ -2,7 +2,7 @@
 
 `epd/reader-font`（协议版本 `3`）在 ACPU 上提供独立的阅读字体上下文、批量字符对字偶距测量与 8 位灰度（A8）字形栅格化。核心轮廓引擎基于仓库内 `SiFli-SDK/external/lvgl_v9/src/libs/tiny_ttf/stb_truetype_htcw.h` 独立裁剪封装，编译与运行均不依赖 LVGL：
 
-- **支持格式**：带 `glyf` 轮廓表的静态 TrueType（`.ttf` / `.ttc`）及固件内置 FTZ1 压缩字体包，单文件上限 **32 MiB**；遇到 CFF 轮廓明确返回 `CRF_UNSUPPORTED_FONT`。
+- **支持格式**：带 `glyf` 轮廓表的静态 TrueType（`.ttf` / `.ttc`，单文件上限 **64 MiB**）及固件内置 FTZ1 压缩字体包（上限 **32 MiB**）；遇到 CFF 轮廓明确返回 `CRF_UNSUPPORTED_FONT`。
 - **构建产物**：公共头文件为 [include/compute_reader_font.h](include/compute_reader_font.h)，线协议头为 [include/font_wire.h](include/font_wire.h)；ACPU 实现由 [compute.json](compute.json) 声明（`compute_reader_font.c`、`font_remote.c`、`font_ftz.c`、`font_inflate.c`，使用 `-O2` 编译并导出 `epd_reader_font_remote_ops`）。
 
 ## 一、纯算法接口契约

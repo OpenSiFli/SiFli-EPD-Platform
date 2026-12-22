@@ -64,7 +64,7 @@ Returned pointers are owned by the platform and **must never be destroyed** by t
 
 ### 2. Asynchronous Reader Fonts (`platform/epd_app_font.h` / `platform/epd_reader_font.h`)
 
-Reader body text uses the user-selected built-in MiSans font or an external static TrueType font (`.ttf`, up to 32 MiB, `glyf` outlines only—CFF outlines are unsupported). Complete integration steps:
+Reader body text uses the user-selected built-in MiSans font or an external static TrueType font (`.ttf`, up to 64 MiB, `glyf` outlines only—CFF outlines are unsupported). Complete integration steps:
 
 1. **Initialize a new reading session** (UI thread): Call `epd_app_reading_font_begin()` once (or the helper wrapper `epd_reader_font_begin()`), then read `epd_app_reading_font_id()` (stable catalog ID) and `epd_app_reading_font_revision()` (content revision); both must be compared before reusing cached layouts (or combined into a single fingerprint via `epd_reader_font_fingerprint()`).
 2. **Create an asynchronous font** (UI thread): Optionally check `epd_app_reading_font_can_create()` first (which temporarily returns `false` while the platform is executing cooperative memory-pressure reclamation—yield the UI loop and retry once reclamation finishes), then call `epd_app_reading_font_create(family_id, size, weight, &identity, &fallback)` (`identity` and `fallback` must be non-`NULL`). Successful creation does not mean metrics or glyphs are ready yet, and when `ACPU` memory is tight the framework automatically evicts idle remote font-source sessions to free quota.

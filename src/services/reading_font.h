@@ -5,7 +5,7 @@
 
 #define READING_FONT_LIMIT 24
 #define READING_FONT_NAME_MAX 96
-#define READING_FONT_FILE_MAX (32u * 1024u * 1024u)
+#define READING_FONT_FILE_MAX (64u * 1024u * 1024u)
 #define READING_FONT_BUILTIN 0u
 
 typedef struct

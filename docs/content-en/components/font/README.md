@@ -7,7 +7,7 @@ description: "Standalone ACPU reader font engine (epd/reader-font v3) providing 
 
 `epd/reader-font` (protocol version `3`) provides isolated reader font contexts, batch character-pair kerning measurement, and 8-bit grayscale (A8) glyph rasterization on the ACPU. Its core outline engine is independently trimmed and wrapped around the in-tree `SiFli-SDK/external/lvgl_v9/src/libs/tiny_ttf/stb_truetype_htcw.h`, compiling and executing with no LVGL dependency:
 
-- **Supported Formats**: Static TrueType fonts carrying `glyf` outline tables (`.ttf` / `.ttc`) and firmware built-in FTZ1 compressed font archives, with a per-file ceiling of **32 MiB**; CFF outlines explicitly return `CRF_UNSUPPORTED_FONT`.
+- **Supported Formats**: Static TrueType fonts carrying `glyf` outline tables (`.ttf` / `.ttc`, per-file ceiling of **64 MiB**) and firmware built-in FTZ1 compressed font archives (**32 MiB** ceiling); CFF outlines explicitly return `CRF_UNSUPPORTED_FONT`.
 - **Build Artifacts**: Public header [include/compute_reader_font.h](include/compute_reader_font.h) and wire protocol header [include/font_wire.h](include/font_wire.h); the ACPU implementation is declared by [compute.json](compute.json) (`compute_reader_font.c`, `font_remote.c`, `font_ftz.c`, and `font_inflate.c`, compiled at `-O2` and exporting `epd_reader_font_remote_ops`).
 
 ## 1. Pure Algorithm API Contract

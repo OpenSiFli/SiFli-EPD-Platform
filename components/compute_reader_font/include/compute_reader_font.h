@@ -12,7 +12,7 @@ extern "C" {
 #define CRF_CACHE_BLOCK_BYTES 4096u
 #define CRF_MAX_CACHE_BYTES (256u * 1024u)
 #define CRF_MAX_MEMORY_BYTES (2u * 1024u * 1024u)
-#define CRF_MAX_FILE_BYTES (32u * 1024u * 1024u)
+#define CRF_MAX_FILE_BYTES (64u * 1024u * 1024u)
 #define CRF_MAX_BATCH 1024u
 #define CRF_MAX_SIZE_PX 256u
 #define CRF_MAX_BOX 512u

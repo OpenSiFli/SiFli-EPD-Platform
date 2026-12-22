@@ -190,7 +190,7 @@ description: "设备端 Web Portal 提供给网页前端与 tools/epd_dev.py CLI
 | `/api/session`、`/api/logout` | `GET` / `POST` | 查询当前登录会话、登录获取 Cookie/CSRF 或退出登录 |
 | `/api/files`、`/api/file`、`/api/folders` | `GET` / `PUT` / `POST` / `DELETE` | TF 卡目录浏览、文件上传下载、删除与新建文件夹 |
 | `/api/fonts/status`、`/api/fonts/catalog` | `GET` | 查询字体服务状态、指定任务进度（支持 `?ticket=<N>`，过期返回 `404 font_job_unavailable`）与已安装字体目录 |
-| `/api/font` | `PUT` | 流式上传 `.ttf` 字体（参数 `name=<basename.ttf>&storage=sd\|internal`，默认 `sd`，单文件上限 32 MiB） |
+| `/api/font` | `PUT` | 流式上传 `.ttf` 字体（参数 `name=<basename.ttf>&storage=sd\|internal`，默认 `sd`，单文件上限 64 MiB） |
 | `/api/fonts/select`、`/api/fonts/delete` | `POST` | 切换首选系统/阅读字体，或删除外置字体（删除当前生效/首选字体时须传 `"confirm_active": true`，否则返回 `409 font_confirmation_required`） |
 | `/api/layout/backup`、`/api/layout/restore` | `GET` / `POST` | 导出与恢复桌面布局 `home_layout.bin`（`HML2` v2 + CRC32 校验） |
 | `/api/ai/config`、`/api/ai/config/job` | `GET` / `POST` | 查询/更新平台托管 AI 服务配置与异步保存任务状态（密钥不明文回显） |
