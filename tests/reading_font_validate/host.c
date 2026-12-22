@@ -135,7 +135,7 @@ static void buf_pad4(buf_t *b)
 
 typedef struct
 {
-    char tag[4];
+    char tag[5];
     const uint8_t *data;
     size_t len;
 } ttf_table_t;
