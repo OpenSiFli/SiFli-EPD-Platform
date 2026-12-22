@@ -37,7 +37,7 @@ typedef struct {
 
 typedef struct {
     lv_obj_t *screen, *image, *status;
-    lv_obj_t *bar, *btn_back, *btn_wall, *btn_cover, *btn_rotate, *btn_refresh, *btn_del;
+    lv_obj_t *bar, *btn_back, *btn_wall, *btn_rotate, *btn_refresh, *btn_del;
     char path[STORAGE_PATH_MAX], root[STORAGE_PATH_MAX];
     char previous_path[STORAGE_PATH_MAX], next_path[STORAGE_PATH_MAX];
     uint32_t request, work_serial, card_session, locale_revision, scale_revision;
@@ -645,8 +645,7 @@ static void viewer_bar_retranslate(viewer_t *page)
 {
     if (!page) return;
     bool en = viewer_en();
-    viewer_btn_text(page->btn_wall, en ? "Wall" : "设壁纸");
-    viewer_btn_text(page->btn_cover, en ? "Cover" : "设封面");
+    viewer_btn_text(page->btn_wall, en ? "Wallpaper" : "设为壁纸");
     viewer_btn_text(page->btn_rotate, en ? "Rotate" : "旋转");
     viewer_btn_text(page->btn_refresh, en ? "Clean" : "精刷");
     viewer_btn_text(page->btn_del, page->del_armed ? (en ? "Confirm?" : "确认删除")
@@ -684,18 +683,8 @@ static void viewer_wall_cb(lv_event_t *event)
     if (!page || !page->path[0]) return;
     bool ok = epd_app_set_lock_wallpaper(page->path);
     viewer_bar_set(page, false);
-    epd_app_toast(ok ? (viewer_en() ? "Setting lock wallpaper..." : "正在设为锁屏壁纸...")
-                     : (viewer_en() ? "Wallpaper failed" : "锁屏壁纸设置失败"), 2200);
-}
-
-static void viewer_cover_cb(lv_event_t *event)
-{
-    viewer_t *page = lv_event_get_user_data(event);
-    if (!page || !page->path[0]) return;
-    bool ok = epd_app_publish_cover_file("gallery", page->path);
-    viewer_bar_set(page, false);
-    epd_app_toast(ok ? (viewer_en() ? "Set as sleep cover" : "已设为休眠封面")
-                     : (viewer_en() ? "Cover failed" : "休眠封面设置失败"), 2000);
+    epd_app_toast(ok ? (viewer_en() ? "Setting sleep wallpaper..." : "正在设置休眠壁纸...")
+                     : (viewer_en() ? "Sleep wallpaper failed" : "休眠壁纸设置失败"), 2200);
 }
 
 static void viewer_drop_rot(viewer_t *page)
@@ -859,7 +848,7 @@ static void viewer_layout(viewer_t *page)
         !memcmp(&page->area, &area, sizeof(area))) return;
 
     int sw = lv_obj_get_width(page->screen);
-    int pad = epd_ui_px(14), bh = epd_ui_touch(64), gap = epd_ui_px(8);
+    int pad = epd_ui_px(10), bh = epd_ui_touch(76), gap = epd_ui_px(8);
     int bar_w = sw - epd_ui_px(28), bar_h = bh + pad * 2;
     int bar_y = area.y2 + 1 - bar_h - epd_ui_px(24);
     if (bar_y < epd_ui_px(24)) bar_y = epd_ui_px(24);
@@ -881,14 +870,15 @@ static void viewer_layout(viewer_t *page)
     if (page->bar) {
         box(page->bar, epd_ui_px(14), bar_y, bar_w, bar_h);
         lv_obj_set_style_radius(page->bar, epd_ui_px(28), 0);
-        int bw = (bar_w - pad * 2 - gap * 4) / 5;
-        lv_obj_t *btns[5] = {
-            page->btn_wall, page->btn_cover, page->btn_rotate,
+        int bw = (bar_w - pad * 2 - gap * 3) / 4;
+        lv_obj_t *btns[4] = {
+            page->btn_wall, page->btn_rotate,
             page->btn_refresh, page->btn_del
         };
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 4; ++i) {
             if (!btns[i]) continue;
             box(btns[i], pad + (bw + gap) * i, pad, bw, bh);
+            lv_obj_set_ext_click_area(btns[i], epd_ui_px(4));
             lv_obj_set_style_radius(btns[i], epd_ui_px(16), 0);
             lv_obj_t *lbl = lv_obj_get_child(btns[i], 0);
             if (lbl) {
@@ -1052,13 +1042,13 @@ static void viewer_message(gui_app_msg_type_t message, void *parameter)
         page->btn_back = epd_app_back_button_cb(page->screen, viewer_back_cb, page);
 
         page->bar = epd_app_panel(page->screen, 0, 0, 1, 1);
+        lv_obj_add_flag(page->bar, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_style_bg_color(page->bar, lv_color_white(), 0);
         lv_obj_set_style_bg_opa(page->bar, LV_OPA_COVER, 0);
         lv_obj_set_style_border_color(page->bar, lv_color_black(), 0);
         lv_obj_set_style_border_width(page->bar, 2, 0);
         bool en = viewer_en();
-        page->btn_wall = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Wall" : "设壁纸", viewer_wall_cb, page, true);
-        page->btn_cover = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Cover" : "设封面", viewer_cover_cb, page, false);
+        page->btn_wall = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Wallpaper" : "设为壁纸", viewer_wall_cb, page, true);
         page->btn_rotate = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Rotate" : "旋转", viewer_rotate_cb, page, false);
         page->btn_refresh = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Clean" : "精刷", viewer_refresh_cb, page, false);
         page->btn_del = viewer_bar_btn(page->bar, 0, 0, 1, 1, en ? "Delete" : "删除", viewer_del_cb, page, false);
