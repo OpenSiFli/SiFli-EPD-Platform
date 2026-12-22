@@ -79,7 +79,7 @@ typedef struct
     lv_obj_t *body, *title;
     ui_settings_list_t *list;
     /* Bloom Hero Settings Home widgets (UI_PAGE_SETTINGS only) */
-    lv_obj_t *hero_card, *hero_art, *hero_name, *hero_sub;
+    lv_obj_t *hero_card, *hero_art, *hero_name;
     lv_obj_t *group_cards[3];
     hero_row_t hero_rows[HERO_ROW_COUNT];
     int32_t hero_card_w, hero_rx, hero_row_h;
@@ -249,11 +249,6 @@ static void hero_settings_create(settings_page_t *view)
     lv_label_set_long_mode(view->hero_name, LV_LABEL_LONG_DOT);
     lv_obj_remove_flag(view->hero_name, LV_OBJ_FLAG_CLICKABLE);
 
-    view->hero_sub = label_create(view->hero_card, "", 0, 0, 1, epd_app_font_role(EPD_FONT_SMALL));
-    lv_label_set_long_mode(view->hero_sub, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_color(view->hero_sub, BLOOM_COLOR_INK_SUB, 0);
-    lv_obj_remove_flag(view->hero_sub, LV_OBJ_FLAG_CLICKABLE);
-
     /* Symmetrical 4-2-3 Rounded Card Groups */
     static const unsigned group_counts[3] = {4, 2, 3};
     static const int targets[HERO_ROW_COUNT] = {
@@ -393,10 +388,9 @@ static void hero_settings_layout(settings_page_t *view)
     int32_t group_gap = epd_ui_px(16);
 
     const lv_font_t *name_f = epd_app_font_role(EPD_FONT_TITLE);
-    const lv_font_t *cap_f = epd_app_font_role(EPD_FONT_SMALL);
 
     /* Adapt row height smoothly so Hero + 9 rows fit single-screen without clipping */
-    int32_t hero_h = LV_MAX(epd_ui_px(128), name_f->line_height + cap_f->line_height + epd_ui_px(44));
+    int32_t hero_h = LV_MAX(epd_ui_px(128), name_f->line_height + epd_ui_px(44));
     int32_t max_row_h = (avail_h - hero_h - 3 * group_gap - epd_ui_px(12)) / HERO_ROW_COUNT;
     int32_t row_h = LV_CLAMP(epd_ui_px(72), LV_MIN(epd_ui_px(88), max_row_h), epd_ui_px(96));
     if (hero_h + HERO_ROW_COUNT * row_h + 3 * group_gap > avail_h)
@@ -409,21 +403,18 @@ static void hero_settings_layout(settings_page_t *view)
     lv_obj_set_size(view->hero_card, card_w, hero_h);
     lv_obj_set_style_radius(view->hero_card, epd_ui_px(BLOOM_RADIUS_SHEET), 0);
 
-    int32_t art_h = LV_MIN(epd_ui_px(84), hero_h - epd_ui_px(32));
+    int32_t hero_inner_h = LV_MAX(1, hero_h - 2 * lv_obj_get_style_border_width(view->hero_card, 0));
+    int32_t art_h = LV_MIN(epd_ui_px(84), hero_inner_h - epd_ui_px(28));
     int32_t art_w = art_h * 60 / 100;
-    lv_obj_set_pos(view->hero_art, epd_ui_px(26), (hero_h - art_h) / 2);
+    lv_obj_set_pos(view->hero_art, epd_ui_px(26), (hero_inner_h - art_h) / 2);
     lv_obj_set_size(view->hero_art, art_w, art_h);
 
     int32_t tx = epd_ui_px(26) + art_w + epd_ui_px(22);
     int32_t tw = LV_MAX(1, card_w - tx - epd_ui_px(48));
-    int32_t th = name_f->line_height + epd_ui_px(8) + cap_f->line_height;
-    int32_t ty = LV_MAX(epd_ui_px(12), (hero_h - th) / 2);
+    int32_t ty = (hero_inner_h - name_f->line_height) / 2;
     lv_obj_set_style_text_font(view->hero_name, name_f, 0);
     lv_obj_set_pos(view->hero_name, tx, ty);
     lv_obj_set_size(view->hero_name, tw, name_f->line_height);
-    lv_obj_set_style_text_font(view->hero_sub, cap_f, 0);
-    lv_obj_set_pos(view->hero_sub, tx, ty + name_f->line_height + epd_ui_px(8));
-    lv_obj_set_size(view->hero_sub, tw, cap_f->line_height);
 
     /* 4-2-3 Card Groups */
     static const unsigned group_counts[3] = {4, 2, 3};
@@ -481,17 +472,10 @@ static void hero_settings_update(settings_page_t *view)
 
     storage_info_t sinfo = {0};
     char free_str[32] = "";
-    char sub[96];
     if (storage_info(STORAGE_FLASH, &sinfo) && sinfo.mounted && sinfo.total >= sinfo.used)
     {
         storage_format_size(sinfo.total - sinfo.used, free_str, sizeof(free_str));
-        EPD_FMT_settings_my_device_sub_mem(sub, sizeof(sub), status.battery_percent, free_str);
     }
-    else
-    {
-        EPD_FMT_settings_my_device_sub(sub, sizeof(sub), status.battery_percent);
-    }
-    text_update(view->hero_sub, sub);
 
     /* Live right-side status summaries for all 8 symmetrical rows */
     network_snapshot_t net;
