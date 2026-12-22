@@ -11,9 +11,10 @@
 #define VF_CONTOURS 256u
 #define VF_DEPTH 16u
 #define VF_COMPONENTS 256u
-#define VF_WORK (16u * 1024u * 1024u)
+#define VF_WORK (128u * 1024u * 1024u)
 #define VF_CANCEL_WORK 256u
 #define VF_CACHE_BYTES 4096u
+#define VF_STREAM_BYTES 256u
 #define VF_TAG(a,b,c,d) (((uint32_t)(a)<<24)|((uint32_t)(b)<<16)|((uint32_t)(c)<<8)|(d))
 
 typedef struct { uint32_t tag, offset, length; } vf_table_t;
@@ -47,6 +48,7 @@ typedef struct
     vf_cache_t index_cache, data_cache[2];
     unsigned data_recent;
     uint8_t flags[VF_POINTS];
+    uint8_t stream_buf[VF_STREAM_BYTES];
     vf_phase_t phase;
     rt_tick_t phase_started;
     vf_metrics_t metrics[VF_PHASES];
@@ -122,13 +124,22 @@ static bool vf_cancel(vf_t *v)
     return true;
 }
 
-static bool vf_tick(vf_t *v)
+static bool vf_charge(vf_t *v, uint32_t units)
 {
     if (v->error) return false;
-    if (++v->work > VF_WORK) return vf_fail(v, -RT_EINVAL);
-    /* Cached one-byte reads still consume work, but need not poll the service
-     * on every coordinate. I/O and final publication force a cancellation check. */
-    return ((v->work - 1u) % VF_CANCEL_WORK) || vf_cancel(v);
+    if (!units) return true;
+    if (units > VF_WORK - v->work) return vf_fail(v, -RT_EINVAL);
+    uint32_t before = v->work;
+    v->work += units;
+    /* Poll cancellation at least once every VF_CANCEL_WORK units; I/O and
+     * final publication also check cancellation directly. */
+    return ((before / VF_CANCEL_WORK) == ((v->work - 1u) / VF_CANCEL_WORK) &&
+            (before % VF_CANCEL_WORK) != 0u) || vf_cancel(v);
+}
+
+static bool vf_tick(vf_t *v)
+{
+    return vf_charge(v, 1u);
 }
 
 static bool vf_range(uint32_t offset, uint32_t length, uint32_t end)
@@ -222,6 +233,9 @@ static bool vf_read(vf_t *v, uint32_t at, void *out, uint32_t size)
 static uint16_t vf_be16(const uint8_t *b)
 { return (uint16_t)((b[0] << 8) | b[1]); }
 
+static uint32_t vf_be32(const uint8_t *b)
+{ return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3]; }
+
 static uint16_t vf_u16(vf_t *v, uint32_t at)
 {
     uint8_t b[2] = {0};
@@ -233,7 +247,7 @@ static uint32_t vf_u32(vf_t *v, uint32_t at)
 {
     uint8_t b[4] = {0};
     vf_read(v, at, b, sizeof(b));
-    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+    return vf_be32(b);
 }
 
 static bool vf_take(vf_t *v, uint32_t *at, uint32_t length, uint32_t end)
@@ -325,33 +339,110 @@ static bool vf_install_proof(vf_t *v, uint32_t *proof)
         vf_proof_bytes(v, v->maxp.offset, 32, proof);
 }
 
-static uint32_t vf_location(vf_t *v, unsigned glyph)
+static bool vf_locations(vf_t *v, unsigned glyph, uint32_t *first, uint32_t *last)
 {
-    return v->loca_format ? vf_u32(v, v->loca.offset + glyph * 4) :
-                           (uint32_t)vf_u16(v, v->loca.offset + glyph * 2) * 2;
+    if (v->loca_format)
+    {
+        uint8_t b[8];
+        if (!vf_read(v, v->loca.offset + glyph * 4u, b, sizeof(b))) return false;
+        *first = vf_be32(b);
+        *last = vf_be32(b + 4);
+        return true;
+    }
+    uint8_t b[4];
+    if (!vf_read(v, v->loca.offset + glyph * 2u, b, sizeof(b))) return false;
+    *first = (uint32_t)vf_be16(b) * 2u;
+    *last = (uint32_t)vf_be16(b + 2) * 2u;
+    return true;
+}
+
+typedef struct
+{
+    vf_t *v;
+    uint32_t at, end;
+    unsigned pos, len;
+} vf_stream_t;
+
+static void vf_stream_init(vf_stream_t *s, vf_t *v, uint32_t at, uint32_t end)
+{
+    s->v = v;
+    s->at = at;
+    s->end = end;
+    s->pos = 0;
+    s->len = 0;
+}
+
+static bool vf_stream_refill(vf_stream_t *s)
+{
+    if (s->at >= s->end) return false;
+    uint32_t n = s->end - s->at;
+    if (n > VF_STREAM_BYTES) n = VF_STREAM_BYTES;
+    if (!vf_read(s->v, s->at, s->v->stream_buf, n)) return false;
+    s->at += n;
+    s->pos = 0;
+    s->len = (unsigned)n;
+    return true;
+}
+
+static bool vf_stream_u8(vf_stream_t *s, uint8_t *out)
+{
+    if (s->pos == s->len && !vf_stream_refill(s)) return false;
+    *out = s->v->stream_buf[s->pos++];
+    return true;
+}
+
+static bool vf_stream_u16(vf_stream_t *s, uint16_t *out)
+{
+    if (s->len - s->pos >= 2u)
+    {
+        *out = vf_be16(s->v->stream_buf + s->pos);
+        s->pos += 2u;
+        return true;
+    }
+    uint8_t hi = 0, lo = 0;
+    if (!vf_stream_u8(s, &hi) || !vf_stream_u8(s, &lo)) return false;
+    *out = (uint16_t)(((unsigned)hi << 8) | lo);
+    return true;
+}
+
+static bool vf_stream_skip(vf_stream_t *s, uint32_t length)
+{
+    unsigned buffered = s->len - s->pos;
+    if (length <= buffered) { s->pos += (unsigned)length; return true; }
+    length -= buffered;
+    s->pos = s->len = 0;
+    if (!vf_range(s->at, length, s->end)) return vf_fail(s->v, -RT_EINVAL);
+    s->at += length;
+    return !s->v->error;
 }
 
 static bool vf_simple(vf_t *v, uint32_t at, uint32_t end, unsigned contours,
                       uint32_t *points_total, uint32_t *contours_total)
 {
     if (contours > VF_CONTOURS || !vf_range(at, contours * 2 + 2, end)) return false;
+    vf_stream_t s;
+    vf_stream_init(&s, v, at, end);
     unsigned points = 0;
     for (unsigned i = 0; i < contours; ++i)
     {
-        unsigned next = (unsigned)vf_u16(v, at + i * 2) + 1;
+        uint16_t last = 0;
+        if (!vf_stream_u16(&s, &last)) return false;
+        unsigned next = (unsigned)last + 1u;
         if (next <= points || next > VF_POINTS) return false;
         points = next;
     }
-    at += contours * 2;
-    unsigned instructions = vf_u16(v, at);
-    at += 2;
-    if (!vf_take(v, &at, instructions, end)) return false;
+    uint16_t instructions = 0;
+    if (!vf_stream_u16(&s, &instructions) || !vf_stream_skip(&s, instructions)) return false;
+    /* Charge per expanded point so RLE flag repeats remain work-bounded. */
+    if (!vf_charge(v, points)) return false;
     for (unsigned i = 0; i < points;)
     {
         uint8_t flag = 0, repeat = 0;
-        if (!vf_range(at, 1, end) || !vf_read(v, at++, &flag, 1) || (flag & 0x80)) return false;
+        if (!vf_stream_u8(&s, &flag) || (flag & 0x80)) return false;
         if (flag & 8)
-            if (!vf_range(at, 1, end) || !vf_read(v, at++, &repeat, 1)) return false;
+        {
+            if (!vf_stream_u8(&s, &repeat)) return false;
+        }
         if ((unsigned)repeat + 1 > points - i) return false;
         do { v->flags[i++] = flag; } while (repeat--);
     }
@@ -361,23 +452,25 @@ static bool vf_simple(vf_t *v, uint32_t at, uint32_t end, unsigned contours,
         unsigned short_bit = axis ? 4 : 2, same_bit = axis ? 32 : 16;
         for (unsigned i = 0; i < points; ++i)
         {
-            uint8_t flag = v->flags[i], delta = 0;
+            uint8_t flag = v->flags[i];
             if (flag & short_bit)
             {
-                if (!vf_range(at, 1, end) || !vf_read(v, at++, &delta, 1)) return false;
-                coordinate += (flag & same_bit) ? delta : -(int)delta;
+                uint8_t delta = 0;
+                if (!vf_stream_u8(&s, &delta)) return false;
+                coordinate += (flag & same_bit) ? (int)delta : -(int)delta;
             }
             else if (!(flag & same_bit))
             {
-                if (!vf_range(at, 2, end)) return false;
-                coordinate += (int16_t)vf_u16(v, at); at += 2;
+                uint16_t delta = 0;
+                if (!vf_stream_u16(&s, &delta)) return false;
+                coordinate += (int16_t)delta;
             }
-            if (coordinate < -32768 || coordinate > 32767 || v->error) return false;
+            if (coordinate < -32768 || coordinate > 32767) return false;
         }
     }
     *points_total += points;
     *contours_total += contours;
-    return *points_total <= VF_POINTS && *contours_total <= VF_CONTOURS;
+    return !v->error && *points_total <= VF_POINTS && *contours_total <= VF_CONTOURS;
 }
 
 static bool vf_glyph(vf_t *v, unsigned glyph, unsigned depth, unsigned *visits,
@@ -386,15 +479,16 @@ static bool vf_glyph(vf_t *v, unsigned glyph, unsigned depth, unsigned *visits,
     if (!vf_tick(v) || glyph >= v->glyphs || depth >= VF_DEPTH || ++*visits > VF_COMPONENTS) return false;
     for (unsigned i = 0; i < depth; ++i) if (v->ancestors[i] == glyph) return false;
     v->ancestors[depth] = (uint16_t)glyph;
-    uint32_t first = vf_location(v, glyph), last = vf_location(v, glyph + 1);
-    if (first > last || last > v->glyf.length || v->error) return false;
+    uint32_t first = 0, last = 0;
+    if (!vf_locations(v, glyph, &first, &last) || first > last || last > v->glyf.length) return false;
     if (first == last) return true;
     uint32_t at = v->glyf.offset + first, end = v->glyf.offset + last;
-    if (!vf_range(at, 10, end)) return false;
-    int count = (int16_t)vf_u16(v, at);
-    if ((int16_t)vf_u16(v, at + 2) > (int16_t)vf_u16(v, at + 6) ||
-        (int16_t)vf_u16(v, at + 4) > (int16_t)vf_u16(v, at + 8)) return false;
-    at += 10;
+    uint8_t hdr[10];
+    if (!vf_range(at, sizeof(hdr), end) || !vf_read(v, at, hdr, sizeof(hdr))) return false;
+    int count = (int16_t)vf_be16(hdr);
+    if ((int16_t)vf_be16(hdr + 2) > (int16_t)vf_be16(hdr + 6) ||
+        (int16_t)vf_be16(hdr + 4) > (int16_t)vf_be16(hdr + 8)) return false;
+    at += sizeof(hdr);
     if (count >= 0)
     {
         if (!count && at == end) return true;
