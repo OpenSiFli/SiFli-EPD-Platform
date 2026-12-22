@@ -33,7 +33,7 @@ bool ui_reader_font_remote_owns(const lv_font_t *font) { (void)font; return fals
 void ui_reader_font_remote_destroy(lv_font_t *font) { (void)font; assert(0); }
 static void native_ui_factory_immediate(void)
 {
-    FILE *input = fopen("font/MiSans-Normal.ttf", "rb"); assert(input);
+    FILE *input = fopen("font/MiSans-Semibold.ttf", "rb"); assert(input);
     assert(!fseek(input, 0, SEEK_END)); native_font_bytes = (size_t)ftell(input); rewind(input);
     native_font_data = malloc(native_font_bytes); assert(native_font_data);
     assert(fread(native_font_data, 1, native_font_bytes, input) == native_font_bytes); fclose(input);

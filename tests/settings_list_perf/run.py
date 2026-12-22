@@ -29,7 +29,7 @@ def main():
     states = []
     for name in (["settings_list_reference", "settings_list_perf"] if args.reference else ["settings_list_perf"]):
         executable = output / "build" / ("Release/" + name + ".exe" if os.name == "nt" else name)
-        result = subprocess.run([str(executable), str(ROOT / "font/MiSans-Normal.ttf")], capture_output=True, timeout=120)
+        result = subprocess.run([str(executable), str(ROOT / "font/MiSans-Semibold.ttf")], capture_output=True, timeout=120)
         (output / (name + ".log")).write_bytes(result.stdout + result.stderr)
         text = (result.stdout + result.stderr).decode(errors="replace").replace("\r\n", "\n")
         print(name + "\n" + text, flush=True)

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Comprehensive W3C CLREQ & UAX #14 typography regression against real MiSans-Normal.ttf. */
+/* Comprehensive W3C CLREQ & UAX #14 typography regression against real MiSans-Semibold.ttf. */
 #include "epd_reader_layout.h"
 #include "reader_wire.h"
 #include "compute_reader_font.h"

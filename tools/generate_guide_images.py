@@ -28,7 +28,7 @@ import fitz
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FONT_PATH = REPO_ROOT / "font" / "MiSans-Normal.ttf"
+FONT_PATH = REPO_ROOT / "font" / "MiSans-Semibold.ttf"
 CAPTURES_DIR = REPO_ROOT / "assets" / "guide" / "captures"
 OUT_DIR = REPO_ROOT / "assets" / "guide"
 

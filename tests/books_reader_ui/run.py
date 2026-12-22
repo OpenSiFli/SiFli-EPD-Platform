@@ -87,7 +87,7 @@ for command, name in ((['cmake', '-S', str(HERE), '-B', str(OUT / 'build'), '-DG
     if result.returncode:
         print((OUT / name).read_text(encoding='utf-8', errors='replace')[-15000:])
         raise SystemExit(result.returncode)
-result = subprocess.run([str(OUT / 'build/Release/books_reader_ui.exe'), str(OUT), str(ROOT / 'font/MiSans-Normal.ttf'),
+result = subprocess.run([str(OUT / 'build/Release/books_reader_ui.exe'), str(OUT), str(ROOT / 'font/MiSans-Semibold.ttf'),
                          *(['--navigation-only'] if args.navigation_only else ['--font-only'] if args.font_only else [])], env=env, capture_output=True, timeout=90)
 (OUT / 'run.log').write_bytes(result.stdout + result.stderr)
 print((result.stdout + result.stderr).decode('utf-8', errors='replace'))

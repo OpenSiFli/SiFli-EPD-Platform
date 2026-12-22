@@ -59,7 +59,7 @@ def main():
         else:
             flags = ['-std=c11', '-O1', '-g', *(f'-I{p}' for p in includes), *sources, '-lm', '-o', exe]
         subprocess.run([cc, *flags], cwd=build, env=env, check=True, timeout=60)
-        subprocess.run([exe, ROOT / 'font/MiSans-Normal.ttf'], cwd=build, env=env, check=True, timeout=30)
+        subprocess.run([exe, ROOT / 'font/MiSans-Semibold.ttf'], cwd=build, env=env, check=True, timeout=30)
 
 
 if __name__ == '__main__':

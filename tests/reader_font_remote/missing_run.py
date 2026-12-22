@@ -22,7 +22,7 @@ from cache_run import compiler_environment
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--font", type=Path, default=ROOT / "font/MiSans-Normal.ttf")
+    parser.add_argument("--font", type=Path, default=ROOT / "font/MiSans-Semibold.ttf")
     parser.add_argument("--source", type=Path, help="Alternate production remote source for negative tests")
     parser.add_argument("--expect-negative", action="store_true")
     parser.add_argument("--expect-border-negative", action="store_true")
