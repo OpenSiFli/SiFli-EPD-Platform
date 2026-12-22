@@ -57,6 +57,7 @@ static unsigned display_width L2_RET_BSS_SECT(wallpaper_state);
 static unsigned display_height L2_RET_BSS_SECT(wallpaper_state);
 L2_RET_BSS_SECT_END
 static bool wallpaper_initialized;
+static wallpaper_result_cb_t result_observer;
 static struct
 {
     job_kind_t kind;
@@ -88,6 +89,14 @@ static void *image_alloc(size_t bytes)
     return epd_app_alloc(bytes, EPD_APP_PSRAM);
 }
 
+static void *system_alloc(size_t bytes)
+{
+    epd_memory_owner_t previous = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
+    void *ptr = epd_app_alloc(bytes, EPD_APP_PSRAM);
+    if (previous != EPD_MEMORY_OWNER_INVALID) epd_memory_owner_leave_trusted(previous);
+    return ptr;
+}
+
 static void image_work_close(void)
 {
     epd_activity_work_close(job.work);
@@ -102,9 +111,10 @@ static void image_work_close(void)
 
 static bool image_work_open(void)
 {
-    /* Resident settings have no dynamic-module PAGE. The accepted UI import
-     * owns this foreground binding until its final file access has ended. */
-    job.image_owner = epd_memory_scope_create_trusted(epd_memory_owner_current(), EPD_MEMORY_SCOPE_PAGE);
+    /* Wallpaper import runs inside the system wallpap service; bind the work
+     * scope to SYSTEM rather than the caller's .sap account so the system
+     * worker can enter it and app exit cannot revoke an accepted import. */
+    job.image_owner = epd_memory_scope_create_trusted(EPD_MEMORY_OWNER_SYSTEM, EPD_MEMORY_SCOPE_PAGE);
     if (job.image_owner == EPD_MEMORY_OWNER_INVALID) return false;
     epd_memory_owner_t previous = epd_memory_owner_enter_trusted(job.image_owner);
     if (previous != EPD_MEMORY_OWNER_INVALID) {
@@ -114,6 +124,7 @@ static bool image_work_open(void)
         epd_memory_owner_leave_trusted(previous);
     }
     if (job.work) return true;
+    rt_kprintf("[wallpaper] image_work_open failed\n");
     image_work_close();
     return false;
 }
@@ -189,6 +200,33 @@ static bool cover_auto_activates(const char *id)
 {
     /* Apps publish sleep covers only on explicit user action. */
     return id && id[0];
+}
+
+static bool wallpaper_file_write(const char *path, const void *data, size_t size,
+                                 bool prune_gallery_cover)
+{
+    if (storage_file_replace(path, data, size)) return true;
+    if (!system_reset_write_allowed() || storage_changing()) return false;
+    /* Tight /flash fallback: atomic .tmp replacement needs ~2x file size,
+     * which can exceed factory free space. Drop the old target (and inactive
+     * gallery photo cover when switching away from it) before retrying once. */
+    storage_lock();
+    bool had_old = unlink(path) == 0;
+    storage_unlock();
+    if (had_old && storage_file_replace(path, data, size)) return true;
+    if (prune_gallery_cover)
+    {
+        char gallery_cover[STORAGE_PATH_MAX];
+        if (cover_file_path("gallery", gallery_cover, sizeof(gallery_cover)) &&
+            strcmp(gallery_cover, path) != 0)
+        {
+            storage_lock();
+            bool pruned = unlink(gallery_cover) == 0;
+            storage_unlock();
+            if (pruned && storage_file_replace(path, data, size)) return true;
+        }
+    }
+    return false;
 }
 
 static size_t lz4_compress_win2k_buf(const uint8_t *src, size_t src_len, uint8_t *dst,
@@ -329,7 +367,7 @@ static bool lz4_decompress_block(const uint8_t *src, size_t src_len, uint8_t *ds
 
 static wallpaper_image_t *compress_record(const wallpaper_record_t *record, size_t size)
 {
-    wallpaper_image_t *image = image_alloc(sizeof(*image));
+    wallpaper_image_t *image = system_alloc(sizeof(*image));
     if (!image) return NULL;
     memset(image, 0, sizeof(*image));
     size_t capacity = elz4_compress_bound(size);
@@ -352,7 +390,7 @@ static wallpaper_image_t *compress_record(const wallpaper_record_t *record, size
             ok = true;
         }
     }
-    if (ok) image->compressed = image_alloc(image->size);
+    if (ok) image->compressed = system_alloc(image->size);
     if (image->compressed) memcpy(image->compressed, temporary, image->size);
     epd_app_free(temporary);
     if (!image->compressed) { image_release(image); return NULL; }
@@ -591,8 +629,8 @@ static wallpaper_bitmap_t *bitmap_create(const wallpaper_image_t *image)
 
 static wallpaper_image_t *load_elz4_file(const char *path)
 {
-    struct stat st;
-    wallpaper_image_t *image = epd_app_alloc(sizeof(*image), EPD_APP_PSRAM);
+    struct stat st = {0};
+    wallpaper_image_t *image = system_alloc(sizeof(*image));
     if (!image) return NULL;
     memset(image, 0, sizeof(*image));
     storage_lock();
@@ -604,7 +642,7 @@ static wallpaper_image_t *load_elz4_file(const char *path)
     if (ok)
     {
         image->size = (size_t)st.st_size;
-        image->compressed = epd_app_alloc(image->size, EPD_APP_PSRAM);
+        image->compressed = system_alloc(image->size);
         ok = image->compressed != NULL;
         size_t offset = 0;
         while (ok && offset < image->size)
@@ -618,7 +656,7 @@ static wallpaper_image_t *load_elz4_file(const char *path)
     storage_unlock();
     if (!ok) { image_release(image); return NULL; }
     size_t record_cap = RT_ALIGN(record_size(), 32);
-    void *record_mem = epd_app_alloc(record_cap + 31u, EPD_APP_PSRAM);
+    void *record_mem = system_alloc(record_cap + 31u);
     if (!record_mem) { image_release(image); return NULL; }
     wallpaper_record_t *record = (wallpaper_record_t *)RT_ALIGN((uintptr_t)record_mem, 32);
     size_t size;
@@ -665,8 +703,8 @@ static void load_cover_config(void)
 static void load_image(epd_service_t *service)
 {
     load_cover_config();
-    struct stat st;
-    wallpaper_image_t *image = epd_app_alloc(sizeof(*image), EPD_APP_PSRAM);
+    struct stat st = {0};
+    wallpaper_image_t *image = system_alloc(sizeof(*image));
     if (!image) { job.error = -RT_ENOMEM; return; }
     memset(image, 0, sizeof(*image));
     storage_lock();
@@ -679,7 +717,7 @@ static void load_image(epd_service_t *service)
     if (ok)
     {
         image->size = st.st_size;
-        image->compressed = epd_app_alloc(image->size, EPD_APP_PSRAM);
+        image->compressed = system_alloc(image->size);
         ok = image->compressed != NULL;
         if (!ok) job.error = -RT_ENOMEM;
         size_t offset = 0;
@@ -701,7 +739,7 @@ static void load_image(epd_service_t *service)
         size_t length = image->size - marker;
         if (memchr(path, 0, length) == path + length - 1u && wallpaper_path_valid(path))
         {
-            job.folder = epd_app_alloc(sizeof(*job.folder), EPD_APP_PSRAM);
+            job.folder = system_alloc(sizeof(*job.folder));
             if (job.folder)
             {
                 strcpy(job.folder->path, path);
@@ -714,7 +752,7 @@ static void load_image(epd_service_t *service)
         return;
     }
     size_t record_cap = RT_ALIGN(record_size(), 32);
-    void *record_mem = epd_app_alloc(record_cap + 31u, EPD_APP_PSRAM);
+    void *record_mem = system_alloc(record_cap + 31u);
     if (!record_mem) { image_release(image); job.error = -RT_ENOMEM; return; }
     wallpaper_record_t *record = (wallpaper_record_t *)RT_ALIGN((uintptr_t)record_mem, 32);
     size_t size;
@@ -731,12 +769,20 @@ static void import_image(epd_service_t *service)
     int ready = -1;
     while (!cancelled(service) && (ready = epd_activity_work_ready(job.work)) == 0) {
         rt_tick_t elapsed = rt_tick_get() - start;
-        if (elapsed >= timeout) { job.error = -RT_ENOMEM; return; }
+        if (elapsed >= timeout) {
+            rt_kprintf("[wallpaper] work ready timeout (kind=%d)\n", (int)job.kind);
+            job.error = -RT_ENOMEM;
+            return;
+        }
         epd_service_wait(service, (rt_int32_t)(timeout - elapsed));
     }
     if (cancelled(service)) return;
     epd_activity_guard_t guard;
-    if (ready < 0 || !epd_activity_work_enter(job.work, &guard)) { job.error = -RT_ENOMEM; return; }
+    if (ready < 0 || !epd_activity_work_enter(job.work, &guard)) {
+        rt_kprintf("[wallpaper] work enter failed ready=%d\n", ready);
+        job.error = -RT_ENOMEM;
+        return;
+    }
     raster_decoder_t decoder = {0};
     decoder.fd = -1;
     decoder.path = job.path;
@@ -748,7 +794,11 @@ static void import_image(epd_service_t *service)
     decoder.cover = true;
     void *record_mem = NULL;
     wallpaper_record_t *record = NULL;
-    if (cancelled(service) || !raster_io_open(&decoder) || !raster_decode(&decoder)) goto done;
+    if (cancelled(service) || !raster_io_open(&decoder) || !raster_decode(&decoder)) {
+        if (!cancelled(service))
+            rt_kprintf("[wallpaper] decode failed err='%s' path='%s'\n", decoder.error, job.path);
+        goto done;
+    }
     size_t packed_bytes = record_size() - sizeof(*record);
     size_t packed_cap = RT_ALIGN(packed_bytes, 32);
     record_mem = image_alloc(packed_cap + sizeof(*record) + 63u);
@@ -797,7 +847,9 @@ static void import_image(epd_service_t *service)
             char selection[sizeof(FOLDER_MAGIC) + STORAGE_PATH_MAX];
             int length = snprintf(selection, sizeof(selection), FOLDER_MAGIC "%s", job.folder->path);
             job.success = length > 0 && (size_t)length < sizeof(selection) &&
-                storage_file_replace(WALLPAPER_PATH, selection, (size_t)length + 1u);
+                wallpaper_file_write(WALLPAPER_PATH, selection, (size_t)length + 1u, true);
+            if (job.success)
+                (void)wallpaper_file_write(COVER_SOURCE_PATH, "", 0, false);
         }
         else if (job.kind == JOB_PUBLISH_COVER)
         {
@@ -805,13 +857,25 @@ static void import_image(epd_service_t *service)
             storage_lock();
             mkdir(COVER_DIR, 0777);
             storage_unlock();
+            bool prune_gallery = cover_auto_activates(job.cover_id) && strcmp(job.cover_id, "gallery") != 0;
             job.success = cover_file_path(job.cover_id, out_path, sizeof(out_path)) &&
-                storage_file_replace(out_path, job.image->compressed, job.image->size);
+                wallpaper_file_write(out_path, job.image->compressed, job.image->size, prune_gallery);
             if (job.success && cover_auto_activates(job.cover_id))
-                (void)storage_file_replace(COVER_SOURCE_PATH, job.cover_id, strlen(job.cover_id));
+                (void)wallpaper_file_write(COVER_SOURCE_PATH, job.cover_id, strlen(job.cover_id), false);
+            if (!job.success)
+                rt_kprintf("[wallpaper] save cover failed id=%s sz=%u\n",
+                           job.cover_id, (unsigned)job.image->size);
         }
-        else job.success = job.kind == JOB_ROTATE ||
-            storage_file_replace(WALLPAPER_PATH, job.image->compressed, job.image->size);
+        else
+        {
+            job.success = job.kind == JOB_ROTATE ||
+                wallpaper_file_write(WALLPAPER_PATH, job.image->compressed, job.image->size, true);
+            if (job.success && job.kind == JOB_IMPORT)
+                (void)wallpaper_file_write(COVER_SOURCE_PATH, "", 0, false);
+            if (!job.success)
+                rt_kprintf("[wallpaper] save wallpaper failed kind=%d sz=%u\n",
+                           (int)job.kind, (unsigned)job.image->size);
+        }
     }
 done:
     epd_app_free(record_mem);
@@ -880,7 +944,11 @@ static void worker(epd_service_t *service)
         const wallpaper_record_t builtin = {0};
         wallpaper_image_t *image = compress_record(&builtin, sizeof(builtin));
         if (image)
-            job.success = storage_file_replace(WALLPAPER_PATH, image->compressed, image->size);
+        {
+            job.success = wallpaper_file_write(WALLPAPER_PATH, image->compressed, image->size, true);
+            if (job.success)
+                (void)wallpaper_file_write(COVER_SOURCE_PATH, "", 0, false);
+        }
         else job.error = -RT_ENOMEM;
         image_release(image);
     }
@@ -898,6 +966,9 @@ static bool publish(epd_service_t *service, bool stopping)
     if (!stopping) return false;
     epd_service_ui_watch(service, EPD_SERVICE_UI_DISPLAY);
     if (!epd_app_refresh_done()) return false;
+    job_kind_t finished_kind = job.kind;
+    bool finished_ok = job.success;
+    rt_err_t finished_err = job.success ? RT_EOK : job.error;
     if (job.success)
     {
         if (job.kind == JOB_PUBLISH_COVER)
@@ -934,6 +1005,13 @@ static bool publish(epd_service_t *service, bool stopping)
                 job.cover = NULL;
                 image_release(old_cover);
             }
+            else if (job.kind == JOB_IMPORT || job.kind == JOB_DEFAULT || job.kind == JOB_FOLDER)
+            {
+                cover_source[0] = '\0';
+                wallpaper_image_t *old_cover = selected_cover;
+                selected_cover = NULL;
+                image_release(old_cover);
+            }
         }
     }
     else if (job.kind == JOB_LOAD)
@@ -956,13 +1034,15 @@ static bool publish(epd_service_t *service, bool stopping)
     epd_app_free(job.folder);
     job.folder = NULL;
     epd_service_sleep_release(service);
+    if (result_observer && (finished_kind == JOB_IMPORT || finished_kind == JOB_PUBLISH_COVER))
+        result_observer(finished_kind == JOB_PUBLISH_COVER, finished_ok, finished_err);
     return true;
 }
 
 static bool flush(void) { return !state.busy; }
 
 static const epd_background_t background = {
-    .run = worker, .stack_size = 6144, .priority = 25, .ui_process = publish, .flush = flush
+    .run = worker, .stack_size = 8192, .priority = 25, .ui_process = publish, .flush = flush
 };
 
 static rt_err_t start(job_kind_t kind, const char *path, const char *cover_id)
@@ -983,7 +1063,7 @@ static rt_err_t start(job_kind_t kind, const char *path, const char *cover_id)
     }
     if (kind == JOB_FOLDER || kind == JOB_ROTATE)
     {
-        job.folder = epd_app_alloc(sizeof(*job.folder), EPD_APP_PSRAM);
+        job.folder = system_alloc(sizeof(*job.folder));
         if (!job.folder) return -RT_ENOMEM;
         if (kind == JOB_ROTATE) *job.folder = *rotation;
         else
@@ -1015,7 +1095,7 @@ static rt_err_t start(job_kind_t kind, const char *path, const char *cover_id)
     return RT_EOK;
 }
 
-bool wallpaper_init(void)
+static bool ensure_display_initialized(void)
 {
     if (!wallpaper_initialized)
     {
@@ -1028,7 +1108,7 @@ bool wallpaper_init(void)
         rotation_session = 0;
         wallpaper_initialized = true;
     }
-    if (state.ready || state.busy) return true;
+    if (display_width && display_height) return true;
     lv_display_t *display = lv_display_get_default();
     if (!display) return false;
     int32_t width = lv_display_get_horizontal_resolution(display);
@@ -1036,6 +1116,13 @@ bool wallpaper_init(void)
     if (!dimensions_valid(width, height)) return false;
     display_width = (unsigned)width;
     display_height = (unsigned)height;
+    return true;
+}
+
+bool wallpaper_init(void)
+{
+    if (!ensure_display_initialized()) return false;
+    if (state.ready || state.busy) return true;
     return start(JOB_LOAD, NULL, NULL) == RT_EOK;
 }
 
@@ -1044,17 +1131,22 @@ void wallpaper_get_status(wallpaper_status_t *out)
     if (out) *out = wallpaper_initialized ? state : (wallpaper_status_t){0};
 }
 
+void wallpaper_set_result_observer(wallpaper_result_cb_t cb)
+{
+    result_observer = cb;
+}
+
 rt_err_t wallpaper_import(const char *path)
 {
     if (!path || !*path) return -RT_EINVAL;
-    if (!state.ready) { wallpaper_init(); return -RT_EBUSY; }
+    if (!ensure_display_initialized()) return -RT_EBUSY;
     return start(JOB_IMPORT, path, NULL);
 }
 
 rt_err_t wallpaper_import_folder(const char *path)
 {
     if (!wallpaper_path_valid(path)) return -RT_EINVAL;
-    if (!state.ready) { wallpaper_init(); return -RT_EBUSY; }
+    if (!ensure_display_initialized()) return -RT_EBUSY;
     return start(JOB_FOLDER, path, NULL);
 }
 
@@ -1078,7 +1170,7 @@ void wallpaper_rotation_shown(void)
 
 rt_err_t wallpaper_use_default(void)
 {
-    if (!state.ready) { wallpaper_init(); return -RT_EBUSY; }
+    if (!ensure_display_initialized()) return -RT_EBUSY;
     return start(JOB_DEFAULT, NULL, NULL);
 }
 
@@ -1095,7 +1187,7 @@ rt_err_t wallpaper_set_cover_source(const char *app_id)
     if (storage_changing() || system_reset_blocks_apps()) return -RT_EBUSY;
     const char *id = (app_id && *app_id) ? app_id : "";
     if (id[0] && !cover_id_valid(id)) return -RT_EINVAL;
-    if (!storage_file_replace(COVER_SOURCE_PATH, id, strlen(id)))
+    if (!wallpaper_file_write(COVER_SOURCE_PATH, id, strlen(id), false))
         return -RT_EIO;
     strcpy(cover_source, id);
     wallpaper_image_t *old = selected_cover;
@@ -1115,7 +1207,8 @@ rt_err_t wallpaper_set_cover_source(const char *app_id)
 rt_err_t wallpaper_publish_app_cover(const char *app_id, const char *image_path)
 {
     if (!cover_id_valid(app_id) || !wallpaper_path_valid(image_path)) return -RT_EINVAL;
-    if (!state.ready) { wallpaper_init(); return -RT_EBUSY; }
+    if (!ensure_display_initialized()) return -RT_EBUSY;
+    if (!state.ready) { if (!state.busy) (void)start(JOB_LOAD, NULL, NULL); return -RT_EBUSY; }
     return start(JOB_PUBLISH_COVER, image_path, app_id);
 }
 
@@ -1123,11 +1216,11 @@ rt_err_t wallpaper_publish_app_cover_l8(const char *app_id, const uint8_t *l8_pi
                                         uint16_t width, uint16_t height)
 {
     if (!cover_id_valid(app_id) || !l8_pixels || !width || !height) return -RT_EINVAL;
-    if (!wallpaper_initialized || !display_width || !display_height) return -RT_EBUSY;
+    if (!ensure_display_initialized()) return -RT_EBUSY;
     if (storage_changing() || system_reset_blocks_apps()) return -RT_EBUSY;
 
     size_t rec_sz = record_size();
-    wallpaper_record_t *rec = epd_app_alloc(rec_sz, EPD_APP_PSRAM);
+    wallpaper_record_t *rec = system_alloc(rec_sz);
     if (!rec) return -RT_ENOMEM;
     rec->custom = 1;
     rec->width = display_width;
@@ -1150,8 +1243,8 @@ rt_err_t wallpaper_publish_app_cover_l8(const char *app_id, const uint8_t *l8_pi
     }
 
     size_t cap = elz4_compress_bound(rec_sz);
-    uint8_t *tmp = epd_app_alloc(cap, EPD_APP_PSRAM);
-    uint32_t *ht = epd_app_alloc(512u * sizeof(*ht), EPD_APP_PSRAM);
+    uint8_t *tmp = system_alloc(cap);
+    uint32_t *ht = system_alloc(512u * sizeof(*ht));
     if (!tmp || !ht)
     {
         epd_app_free(ht); epd_app_free(tmp); epd_app_free(rec);
@@ -1205,22 +1298,22 @@ rt_err_t wallpaper_publish_app_cover_l8(const char *app_id, const uint8_t *l8_pi
         }
     }
     storage_unlock();
-    bool wrote = have_path && (same_file || storage_file_replace(out_path, tmp, total_sz));
+    bool prune_gallery = cover_auto_activates(app_id) && strcmp(app_id, "gallery") != 0;
+    bool wrote = have_path && (same_file || wallpaper_file_write(out_path, tmp, total_sz, prune_gallery));
     if (wrote && cover_auto_activates(app_id) && strcmp(cover_source, app_id) != 0)
     {
-        if (storage_file_replace(COVER_SOURCE_PATH, app_id, strlen(app_id)))
+        if (wallpaper_file_write(COVER_SOURCE_PATH, app_id, strlen(app_id), false))
             strcpy(cover_source, app_id);
     }
     if (wrote && cover_source[0] && !strcmp(cover_source, app_id))
     {
         /* selected_cover is a persistent system-wide cache; allocate under SYSTEM
          * so closing the calling dynamic app never reclaims its pixels. */
-        epd_memory_owner_t previous = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
-        wallpaper_image_t *img = epd_app_alloc(sizeof(*img), EPD_APP_PSRAM);
+        wallpaper_image_t *img = system_alloc(sizeof(*img));
         if (img)
         {
             img->size = total_sz;
-            img->compressed = epd_app_alloc(total_sz, EPD_APP_PSRAM);
+            img->compressed = system_alloc(total_sz);
             if (img->compressed)
             {
                 memcpy(img->compressed, tmp, total_sz);
@@ -1230,12 +1323,12 @@ rt_err_t wallpaper_publish_app_cover_l8(const char *app_id, const uint8_t *l8_pi
             }
             else epd_app_free(img);
         }
-        if (previous != EPD_MEMORY_OWNER_INVALID) epd_memory_owner_leave_trusted(previous);
     }
     epd_app_free(tmp);
     if (!wrote) return -RT_EIO;
     ++state.revision;
     app_service_ui_signal(EPD_SERVICE_UI_WALLPAPER);
+    if (!state.ready && !state.busy) (void)wallpaper_init();
     return RT_EOK;
 }
 
@@ -1249,6 +1342,8 @@ rt_err_t wallpaper_clear_app_cover(const char *app_id)
     storage_unlock();
     if (cover_source[0] && !strcmp(cover_source, app_id))
     {
+        cover_source[0] = '\0';
+        (void)wallpaper_file_write(COVER_SOURCE_PATH, "", 0, false);
         wallpaper_image_t *old = selected_cover;
         selected_cover = NULL;
         image_release(old);

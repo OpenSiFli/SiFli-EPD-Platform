@@ -13,10 +13,13 @@ typedef struct
     rt_err_t error;
 } wallpaper_status_t;
 
+typedef void (*wallpaper_result_cb_t)(bool is_cover, bool success, rt_err_t error);
+
 /* UI thread, after storage and the default display are initialized. Loading
  * runs in an app_service worker. Repeated calls do not reload a ready image. */
 bool wallpaper_init(void);
 void wallpaper_get_status(wallpaper_status_t *status);
+void wallpaper_set_result_observer(wallpaper_result_cb_t cb);
 /* UI thread. Copies the source path before returning. Success means accepted;
  * status.busy clears after conversion, persistence and UI publication finish.
  * A failed request retains both the saved selection and the current image. */

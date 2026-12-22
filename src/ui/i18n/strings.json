@@ -469,8 +469,8 @@
       "en_us": "Install app"
     },
     "files_act_wallpaper": {
-      "zh_cn": "设为锁屏壁纸",
-      "en_us": "Set as lock wallpaper"
+      "zh_cn": "设为休眠壁纸",
+      "en_us": "Set as sleep wallpaper"
     },
     "files_act_rename": {
       "zh_cn": "重命名",
@@ -489,8 +489,8 @@
       "en_us": "Installing app..."
     },
     "files_wallpaper_set": {
-      "zh_cn": "正在设置锁屏壁纸...",
-      "en_us": "Setting lock wallpaper..."
+      "zh_cn": "正在设置休眠壁纸...",
+      "en_us": "Setting sleep wallpaper..."
     },
     "files_renamed": {
       "zh_cn": "已重命名",

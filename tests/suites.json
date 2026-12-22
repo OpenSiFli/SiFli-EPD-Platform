@@ -1129,6 +1129,46 @@
       ]
     },
     {
+      "id": "wallpaper",
+      "entry": "tests/wallpaper/run.py",
+      "platform": "windows",
+      "groups": [
+        "quick",
+        "full"
+      ],
+      "timeout_s": 60,
+      "risks": [
+        "MEM-01",
+        "STO-01",
+        "UI-01"
+      ],
+      "covers": [
+        "src/services/wallpaper.c",
+        "src/services/wallpaper.h",
+        "tests/wallpaper/"
+      ]
+    },
+    {
+      "id": "wallpaper-asan",
+      "entry": "tests/wallpaper/run.py",
+      "platform": "linux-asan",
+      "groups": [
+        "quick",
+        "full"
+      ],
+      "timeout_s": 60,
+      "risks": [
+        "MEM-01",
+        "STO-01",
+        "UI-01"
+      ],
+      "covers": [
+        "src/services/wallpaper.c",
+        "src/services/wallpaper.h",
+        "tests/wallpaper/"
+      ]
+    },
+    {
       "id": "release-version",
       "entry": "tests/release_version/run.py",
       "platform": "windows",

@@ -13,6 +13,10 @@
 #include "reading_font.h"
 #include "frontlight.h"
 #include "wallpaper.h"
+#include "epd_lock.h"
+#include "epd_locale.h"
+#include "oobe_store.h"
+#include "system_reset_guard.h"
 #include "apps/reading_fonts.h"
 #include <rtdevice.h>
 #include "ui_internal.h"
@@ -317,9 +321,34 @@ void epd_app_toast(const char *text, uint32_t duration_ms)
 }
 RTM_EXPORT(epd_app_toast);
 
+static bool wallpaper_toast_pending;
+static bool cover_toast_pending;
+
+static void wallpaper_result_toast(bool is_cover, bool success, rt_err_t error)
+{
+    (void)error;
+    bool notify = is_cover ? cover_toast_pending : wallpaper_toast_pending;
+    if (is_cover) cover_toast_pending = false;
+    else wallpaper_toast_pending = false;
+    if (!notify || epd_lock_active() || oobe_blocks_apps() || system_reset_blocks_apps()) return;
+    const char *locale = epd_locale_get();
+    bool en = locale && !strncmp(locale, "en", 2);
+    const char *msg;
+    if (is_cover)
+        msg = success ? (en ? "Set as sleep cover" : "已设为休眠封面")
+                      : (en ? "Sleep cover failed" : "休眠封面设置失败");
+    else
+        msg = success ? (en ? "Set as sleep wallpaper" : "已设为休眠壁纸")
+                      : (en ? "Sleep wallpaper failed" : "休眠壁纸设置失败");
+    epd_app_toast(msg, 2200);
+}
+
 bool epd_app_publish_cover_file(const char *app_id, const char *path)
 {
-    return wallpaper_publish_app_cover(app_id, path) == RT_EOK;
+    wallpaper_set_result_observer(wallpaper_result_toast);
+    if (wallpaper_publish_app_cover(app_id, path) != RT_EOK) return false;
+    cover_toast_pending = true;
+    return true;
 }
 RTM_EXPORT(epd_app_publish_cover_file);
 
@@ -444,7 +473,9 @@ bool epd_app_publish_cover_poster(const char *app_id, const char *eyebrow,
     if (!app_id || !app_id[0] || !headline || !headline[0]) return false;
     const int pw = WIDTH, ph = HEIGHT;
     size_t bytes = (size_t)pw * (size_t)ph;
+    epd_memory_owner_t previous = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
     uint8_t *buf = epd_app_alloc(bytes, EPD_APP_PSRAM);
+    if (previous != EPD_MEMORY_OWNER_INVALID) epd_memory_owner_leave_trusted(previous);
     if (!buf) return false;
     memset(buf, 0xFF, bytes);
 
@@ -505,7 +536,10 @@ RTM_EXPORT(epd_app_clear_cover);
 bool epd_app_set_lock_wallpaper(const char *path)
 {
     if (!path || !path[0]) return false;
-    return wallpaper_import(path) == RT_EOK;
+    wallpaper_set_result_observer(wallpaper_result_toast);
+    if (wallpaper_import(path) != RT_EOK) return false;
+    wallpaper_toast_pending = true;
+    return true;
 }
 RTM_EXPORT(epd_app_set_lock_wallpaper);
 
