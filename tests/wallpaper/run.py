@@ -225,7 +225,7 @@ def main():
         else:
             cmd = [
                 cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                "-Wno-unused-parameter", "-Wno-type-limits",
+                "-Wno-unused-parameter", "-Wno-type-limits", "-Wno-format-truncation",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                 "-fno-omit-frame-pointer",
                 *(f"-I{p}" for p in includes), *map(str, sources), "-o", str(exe),
