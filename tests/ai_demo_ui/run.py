@@ -98,7 +98,7 @@ def prepare(output):
     files = [*HERE.rglob("*.c"), *HERE.rglob("*.h"), *HERE.rglob("*.inc"), HERE / "run.py", HERE / "CMakeLists.txt",
              * (ROOT / "modules/ai_demo/src").glob("*.c"),
              * (ROOT / "modules/ai_demo/src").glob("*.h"),
-             ROOT / "font/MiSans-Semibold.ttf", ROOT / "src/ui/platform/epd_keyboard.c",
+             ROOT / "font/MiSans-Medium.ttf", ROOT / "src/ui/platform/epd_keyboard.c",
              ROOT / "src/ui/platform/epd_refresh.c",
              ROOT / "src/ui/platform/epd_ui_scale.c", ROOT / "src/ui/platform/epd_app.c",
              ROOT / "src/ui/ui_system_font_cache.c", ROOT / "src/ui/ui_font_style.c",
@@ -181,7 +181,7 @@ def keyboard_contact_sheet(folder):
     from PIL import Image, ImageDraw, ImageFont
     sheet = Image.new("RGB", (2148, 1320), "#eeeeee")
     draw = ImageDraw.Draw(sheet)
-    font = ImageFont.truetype(str(ROOT / "font/MiSans-Semibold.ttf"), 32)
+    font = ImageFont.truetype(str(ROOT / "font/MiSans-Medium.ttf"), 32)
     for i, (name, title) in enumerate(zip(KEYBOARD_FRAMES, ("未输入", "拼音输入中", "选词后"))):
         path = folder / (name + ".png")
         if not path.is_file():
@@ -250,7 +250,7 @@ def main():
         for pattern in ("*.ppm", "*.png", "*-geometry.json", "keyboard-preedit.json", "capture-checks.json", "pointer-*.jsonl"):
             for old in folder.glob(pattern):
                 old.unlink()
-        command = [str(executable), str(scale), str(folder), str(ROOT / "font/MiSans-Semibold.ttf"), locale, mode]
+        command = [str(executable), str(scale), str(folder), str(ROOT / "font/MiSans-Medium.ttf"), locale, mode]
         try:
             result = subprocess.run(command, cwd=output, env=env, capture_output=True, timeout=args.timeout)
         except subprocess.TimeoutExpired as error:
@@ -289,7 +289,7 @@ def main():
         from PIL import ImageDraw, ImageFont
         sheet = Image.new("RGB", (2148, 1320), "#eeeeee")
         draw = ImageDraw.Draw(sheet)
-        font = ImageFont.truetype(str(ROOT / "font/MiSans-Semibold.ttf"), 32)
+        font = ImageFont.truetype(str(ROOT / "font/MiSans-Medium.ttf"), 32)
         for index, (name, title) in enumerate((("01-empty", "新对话"), ("02-chat", "对话中"), ("03-history", "会话历史"))):
             path = output / "100" / (name + ".png")
             if path.exists():

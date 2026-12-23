@@ -62,7 +62,7 @@ def prepare(output):
              'epd_input_back', 'epd_input_scope_id')
     write('input.inc', declarations + '\n'.join(function(source, name) for name in names))
     inputs = [reader / 'reader_note_ui.c', reader / 'reader_note_ui.h',
-              ROOT / 'modules/books/document/document.h', ROOT / 'font/MiSans-Semibold.ttf',
+              ROOT / 'modules/books/document/document.h', ROOT / 'font/MiSans-Medium.ttf',
               ROOT / 'src/ui/platform/epd_input.c', ROOT / 'src/ui/platform/epd_app.c',
               ROOT / 'src/ui/platform/epd_ui_scale.c', ROOT / 'src/ui/launcher.c']
     (output / 'sources.json').write_text(json.dumps({str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -122,7 +122,7 @@ def main():
         folder.mkdir(exist_ok=True)
         (folder / 'background').mkdir(exist_ok=True)
         result = subprocess.run([str(output / 'build/Release/reader_note_ui.exe'), str(folder),
-            str(ROOT / 'font/MiSans-Semibold.ttf'), str(scale)], env=env, capture_output=True, timeout=90)
+            str(ROOT / 'font/MiSans-Medium.ttf'), str(scale)], env=env, capture_output=True, timeout=90)
         (folder / 'run.log').write_bytes(result.stdout + result.stderr)
         transcript = (result.stdout + result.stderr).decode('utf-8', errors='replace')
         print(transcript, flush=True)
@@ -147,7 +147,7 @@ def main():
         (folder / 'visual-checks.json').write_text(json.dumps(visual_checks, indent=2), encoding='utf-8')
         sheet = Image.new('RGB', (4 * 342, ((len(frames) + 3) // 4) * 640), '#eeeeee')
         draw = ImageDraw.Draw(sheet)
-        font = ImageFont.truetype(str(ROOT / 'font/MiSans-Semibold.ttf'), 18)
+        font = ImageFont.truetype(str(ROOT / 'font/MiSans-Medium.ttf'), 18)
         for i, path in enumerate(frames):
             x, y = (i % 4) * 342, (i // 4) * 640
             draw.text((x + 8, y + 6), path.stem, fill='black', font=font)

@@ -145,8 +145,8 @@ with tempfile.TemporaryDirectory(prefix="host-", dir=tmp) as directory:
     # actual ACPU font engine. Only transport/stack switching and byte storage
     # are replaced; real MiSans bytes flow through the HCPU READ service.
     component = ROOT / "components/compute_reader_font"
-    font = ROOT / "font/MiSans-Semibold.ttf"
-    pack_file = args.font_pack.resolve() if args.font_pack else ROOT / "project/build_sf32lb57-epd-gyd7n6_hcpu/font/MiSans-Semibold.ftz"
+    font = ROOT / "font/MiSans-Medium.ttf"
+    pack_file = args.font_pack.resolve() if args.font_pack else ROOT / "project/build_sf32lb57-epd-gyd7n6_hcpu/font/MiSans-Medium.ftz"
     packed = pack_file.read_bytes()
     magic, total, block, count = struct.unpack_from("<4sIII", packed)
     offsets = struct.unpack_from(f"<{count + 1}I", packed, 16)

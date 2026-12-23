@@ -16,7 +16,7 @@ static void retained_free(void *p)
 { if (p) { assert(retained_live); --retained_live; epd_app_free(p); } }
 static void ttf_transient_pool(void)
 {
-    FILE *file = fopen("font/MiSans-Semibold.ttf", "rb"); assert(file);
+    FILE *file = fopen("font/MiSans-Medium.ttf", "rb"); assert(file);
     assert(!fseek(file, 0, SEEK_END)); size_t bytes = (size_t)ftell(file); rewind(file);
     void *data = malloc(bytes); assert(data);
     assert(fread(data, 1, bytes, file) == bytes); fclose(file);

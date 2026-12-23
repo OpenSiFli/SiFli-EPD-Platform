@@ -82,7 +82,7 @@ def main():
     results = {}
     for variant in ("span", "label"):
         for case in ("compare", *CASES):
-            command = [str(build / f"markdown_{variant}"), case, str(root / "font/MiSans-Semibold.ttf")]
+            command = [str(build / f"markdown_{variant}"), case, str(root / "font/MiSans-Medium.ttf")]
             if case == "compare":
                 command.append(str(sample))
             run = subprocess.run(command, env=env, stdout=subprocess.PIPE,

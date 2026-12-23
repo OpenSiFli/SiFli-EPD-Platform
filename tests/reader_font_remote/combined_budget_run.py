@@ -36,7 +36,7 @@ def main():
     parser.add_argument("--build", type=Path)
     parser.add_argument("--synthetic-ftz-pressure", action="store_true",
                         help="Compatibility option; dual-FTZ OOM and recovery are now always tested.")
-    parser.add_argument("--pack", type=Path, default=ROOT / "project/build_sf32lb57-epd-gyd7n6_hcpu/font/MiSans-Semibold.ftz")
+    parser.add_argument("--pack", type=Path, default=ROOT / "project/build_sf32lb57-epd-gyd7n6_hcpu/font/MiSans-Medium.ftz")
     args = parser.parse_args()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     build = (args.build or ARTIFACTS / stamp).resolve()
@@ -116,7 +116,7 @@ def main():
     exe = build / "combined"
     subprocess.run(["g++", *(str(p) for p, _ in compiled), "-pthread", "-lm", "-fsanitize=address,undefined",
                     "-no-pie", "-Wl,--gc-sections", "-Wl,--wrap=ri_svg_render_active", "-o", str(exe)], check=True)
-    command = [str(exe), str(ROOT / "font/MiSans-Semibold.ttf"), str(args.pack.resolve()),
+    command = [str(exe), str(ROOT / "font/MiSans-Medium.ttf"), str(args.pack.resolve()),
                "fixtures/deflated.epub", "fixtures/budget.xhtml"]
     log = build / f"regression-{stamp}.log"
     env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
@@ -128,7 +128,7 @@ def main():
     evidence = {}
     for _, record in compiled:
         evidence.update(record["inputs"])
-    evidence.update({str(p): digest(p) for p in [Path(__file__), ROOT / "font/MiSans-Semibold.ttf", args.pack.resolve(),
+    evidence.update({str(p): digest(p) for p in [Path(__file__), ROOT / "font/MiSans-Medium.ttf", args.pack.resolve(),
                                                *sorted(p for p in fixtures.rglob("*") if p.is_file())]})
     digest.cache_clear()
     if any(digest(p) != h for p, h in evidence.items()):
