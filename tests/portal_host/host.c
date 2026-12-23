@@ -220,27 +220,23 @@ static int parse_copy(const char *raw, portal_request_t *out)
 static void test_http_request_parse(void)
 {
     portal_request_t req;
-    const char *tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     char raw[1024];
 
-    /* 1. Valid request with Host, Content-Length, Cookie, Origin, CSRF, Expect: 100-continue */
+    /* 1. Valid request with Host (with random port), Content-Length, Origin, Expect: 100-continue */
     snprintf(raw, sizeof(raw),
              "PUT /api/package?volume=sd HTTP/1.1\r\n"
-             "Host: 192.168.169.1\r\n"
+             "Host: 10.21.10.50:42183\r\n"
              "Content-Length: 1024\r\n"
-             "Cookie: theme=light; epd_session=%s\r\n"
-             "Origin: http://192.168.169.1\r\n"
-             "X-CSRF-Token: csrf_abc123\r\n"
+             "Cookie: theme=light; leftover=ignored\r\n"
+             "Origin: http://10.21.10.50:42183\r\n"
              "Expect: 100-continue\r\n"
-             "Content-Type: application/octet-stream\r\n\r\n",
-             tok);
+             "Content-Type: application/octet-stream\r\n\r\n");
     CHECK(parse_copy(raw, &req) == 0);
     CHECK(strcmp(req.method, "PUT") == 0);
     CHECK(strcmp(req.target, "/api/package?volume=sd") == 0);
     CHECK(req.has_length && req.length == 1024);
-    CHECK(strcmp(req.session_token, tok) == 0);
-    CHECK(strcmp(req.csrf, "csrf_abc123") == 0);
-    CHECK(strcmp(req.origin, "http://192.168.169.1") == 0);
+    CHECK(strcmp(req.host, "10.21.10.50:42183") == 0);
+    CHECK(strcmp(req.origin, "http://10.21.10.50:42183") == 0);
     CHECK(req.expect_continue);
 
     /* 2. Reject missing Host */
@@ -252,12 +248,32 @@ static void test_http_request_parse(void)
     /* 4. Reject duplicate security / framing headers (case-insensitive) */
     CHECK(parse_copy("POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\ncontent-length: 1\r\n\r\n", &req) == 400);
     CHECK(parse_copy("GET /x HTTP/1.1\r\nHost: a\r\nCookie: a=1\r\nCOOKIE: b=2\r\n\r\n", &req) == 400);
-    CHECK(parse_copy("POST /x HTTP/1.1\r\nHost: a\r\nX-CSRF-Token: a\r\nx-csrf-token: b\r\n\r\n", &req) == 400);
     CHECK(parse_copy("GET /x HTTP/1.1\r\nHost: a\r\nOrigin: http://a\r\nOrigin: http://b\r\n\r\n", &req) == 400);
 
-    /* 5. Reject malformed / uppercase / short epd_session cookie or duplicate cookie name */
-    CHECK(parse_copy("GET /x HTTP/1.1\r\nHost: a\r\nCookie: epd_session=short\r\n\r\n", &req) == 400);
-    CHECK(parse_copy("GET /x HTTP/1.1\r\nHost: a\r\nCookie: a=1; a=2\r\n\r\n", &req) == 400);
+    /* 5. Port-aware Host and Origin enforcement (AP port 80 and random LAN port) */
+    CHECK(portal_host_allowed("192.168.169.1", "192.168.169.1", 80));
+    CHECK(portal_host_allowed("192.168.169.1:80", "192.168.169.1", 80));
+    CHECK(!portal_host_allowed("192.168.169.1:8080", "192.168.169.1", 80));
+    CHECK(!portal_host_allowed("evil.com", "192.168.169.1", 80));
+    CHECK(portal_origin_allowed("", "192.168.169.1", 80, false));
+    CHECK(!portal_origin_allowed("", "192.168.169.1", 80, true));
+    CHECK(portal_origin_allowed("http://192.168.169.1", "192.168.169.1", 80, true));
+    CHECK(portal_origin_allowed("http://192.168.169.1:80", "192.168.169.1", 80, true));
+    CHECK(!portal_origin_allowed("http://evil.com", "192.168.169.1", 80, false));
+
+    CHECK(portal_host_allowed("10.21.10.50:42183", "10.21.10.50", 42183));
+    CHECK(!portal_host_allowed("10.21.10.50", "10.21.10.50", 42183));
+    CHECK(!portal_host_allowed("10.21.10.50:80", "10.21.10.50", 42183));
+    CHECK(!portal_host_allowed("10.21.10.50:42184", "10.21.10.50", 42183));
+    CHECK(!portal_host_allowed("evil.com:42183", "10.21.10.50", 42183));
+    CHECK(portal_origin_allowed("", "10.21.10.50", 42183, false));
+    CHECK(!portal_origin_allowed("", "10.21.10.50", 42183, true));
+    CHECK(portal_origin_allowed("http://10.21.10.50:42183", "10.21.10.50", 42183, true));
+    CHECK(!portal_origin_allowed("http://10.21.10.50", "10.21.10.50", 42183, true));
+    CHECK(!portal_origin_allowed("http://10.21.10.50:80", "10.21.10.50", 42183, true));
+    CHECK(!portal_origin_allowed("http://10.21.10.50:42184", "10.21.10.50", 42183, true));
+    CHECK(!portal_origin_allowed("https://10.21.10.50:42183", "10.21.10.50", 42183, true));
+    CHECK(!portal_origin_allowed("null", "10.21.10.50", 42183, true));
 
     /* 6. Reject unsupported Expect -> 417 */
     CHECK(parse_copy("PUT /x HTTP/1.1\r\nHost: a\r\nExpect: custom\r\n\r\n", &req) == 417);
@@ -277,7 +293,7 @@ static void test_http_request_parse(void)
     pos += (size_t)snprintf(many + pos, sizeof(many) - pos, "\r\n");
     CHECK(portal_request_parse(many, pos, &req) == 431);
 
-    puts("PASS portal_protocol HTTP framing, smuggling, cookie & header bounds");
+    puts("PASS portal_protocol HTTP framing, smuggling, port-aware Host/Origin & header bounds");
 }
 
 static void test_query_path_secret_json(void)

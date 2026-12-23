@@ -1,58 +1,47 @@
 ---
 title: "Device Connectivity & Web Portal"
-description: "Enable the Device Web Portal over LAN Wi-Fi or SoftAP, create management accounts, and push apps, manage files, or collect diagnostics via the web UI or tools/epd_dev.py CLI."
+description: "Enable the on-demand passwordless Device Web Portal over LAN Wi-Fi or SoftAP, and push apps, manage files, or collect diagnostics via the web UI or tools/epd_dev.py CLI."
 ---
 
 # Device Connectivity & Web Portal
 
-The built-in Device Web Portal provides browser-based file management, `.sap` app installation, font import, AI/speech service configuration, and device status inspection. At the same time, the developer CLI `tools/epd_dev.py` reuses the exact same Portal HTTP protocol and account authentication for cable-free one-command package pushes and diagnostic exports.
+The built-in Device Web Portal provides browser-based file management, `.sap` app installation, font import, AI/speech service configuration, and device status inspection. At the same time, the developer CLI `tools/epd_dev.py` reuses the exact same Portal HTTP protocol for cable-free one-command package pushes and diagnostic exports.
 
 ::: tip End-User Daily Operations vs. Developer Management
-For everyday on-device operations such as power controls, Screen Lock gestures, display settings, and frontlight presets, see [Device User Guide](../user/user-guide.md); this page focuses on **network connectivity, Portal accounts, browser management, and CLI workflows**.
+For everyday on-device operations such as power controls, Screen Lock gestures, display settings, and frontlight presets, see [Device User Guide](../user/user-guide.md); this page focuses on **network connectivity, on-demand Web Portal access, and CLI workflows**.
 :::
 
-## 1. Establish Network Connectivity
+## 1. Establish Network Connectivity & On-Demand Access
 
-Both connection modes share the same Device Web Portal service and account store:
+The Device Web Portal requires no account or password — scan the QR code or open the on-screen URL to enter directly:
 
 | Mode | How to Enable | Access URL | Notes |
 | --- | --- | --- | --- |
-| **LAN Wi-Fi** | Connect to a router under **Settings → Wireless & Connectivity → WLAN**; view the IP address or scan the QR code under **Web Portal** | `http://<device-lan-ip>/` | Router-assigned IP (may change across reconnects); allows the device to access internet AI, speech, and weather services simultaneously. |
-| **Device Hotspot (SoftAP)** | Turn on the hotspot under **Web Portal** and connect your computer to the SSID and password shown on screen | `http://192.168.169.1/` | Ideal when no router is available; provides local browser and CLI access only and does not route internet traffic. |
+| **LAN Wi-Fi** | Connect to a router under **Settings → Wireless & Connectivity → WLAN**, then open **Web Portal** (or the OOBE Services step) on the device | `http://<device-lan-ip>:<random-port>/` | Starts on demand with a random high port (`10000–59999`) only while the Web Portal screen is open, and stops automatically on exit or screen lock; allows internet AI, speech, and weather access simultaneously. |
+| **Device Hotspot (SoftAP)** | Turn on the hotspot under **Web Portal** and connect your computer or phone to the SSID and random WPA2 password shown on screen | `http://192.168.169.1/` | Ideal when no router is available; provides local browser and CLI access only without routing internet traffic, and stops when the hotspot is turned off. |
 
-## 2. Create & Manage Portal Accounts
+## 2. Developer CLI Workflow (`tools/epd_dev.py`)
 
-Before using the Device Web Portal for the first time, complete one-time account initialization on the device:
-
-1. On the device, open **Web Portal → Web Account Management**, tap **Enable Initial Account Setup**, and note the one-time setup code shown on screen (valid for 5 minutes).
-2. Open the device URL in your browser, fill in the username, password, password confirmation, and one-time setup code, then submit:
-   - Username: 3–32 ASCII letters, digits, `_`, `.`, or `-`;
-   - Password: 8–64 UTF-8 bytes.
-3. Afterward, you can add accounts (up to 5 total), change passwords, or delete accounts from the on-device Web Account Management screen; saved passwords are never echoed back. Deleting an account immediately invalidates all of its active login sessions.
-
-## 3. Developer CLI Workflow (`tools/epd_dev.py`)
-
-Once a Portal account is set up, you can run your entire debug and deployment loop directly from the terminal without picking files in a browser or toggling USB card-reader mode (see [Device Portal HTTP API](../reference/portal-api.md) for the underlying HTTP specification):
+With the **Web Portal** page open on the device (or the device hotspot enabled), you can run your entire debug and deployment loop directly from the terminal without picking files in a browser or toggling USB card-reader mode (see [Device Portal HTTP API](../reference/portal-api.md) for the underlying HTTP specification):
 
 ```powershell
-# 1. Query target board, ABI, build_id, free Flash/TF space, and all installed apps
-python tools/epd_dev.py device-info --host 192.168.169.1 --user admin
+# 1. Query target board, ABI, build_id, free Flash/TF space, and all installed apps (pass --port in LAN mode)
+python tools/epd_dev.py device-info --host 192.168.169.1
 
 # 2. Push and install .sap (preflights target/version/free space and streams Stage B preflight and install progress)
 python tools/epd_dev.py push "C:/work/myapp/output/myapp.sap" `
   --host 192.168.169.1 `
-  --volume sd `
-  --user admin
+  --volume sd
 
 # 3. Export a structured sanitized diagnostic JSON (filters sensitive JSON keys such as password/token/csrf/cookie/api_key; free-form text and raw UART logs are preserved verbatim, so review before public sharing)
-python tools/epd_dev.py diag --host 192.168.169.1 --user admin --output diag.json
+python tools/epd_dev.py diag --host 192.168.169.1 --output diag.json
 ```
 
 ::: info Concurrency During App Installation
 While the device is actively installing or uninstalling an app, the Portal returns HTTP `409` on `/api/info`, `/api/apps`, and file endpoints to prioritize installation progress polling; normal queries resume automatically as soon as the task finishes.
 :::
 
-## 4. Browser Management Features
+## 3. Browser Management Features
 
 ### File & `.sap` App Management
 
@@ -65,7 +54,7 @@ While the device is actively installing or uninstalling an app, the Portal retur
 - **Settings → Home Layout**: Export and restore the device's free-grid home layout, folders, widgets, and bottom Dock arrangement (`home_layout.bin`; magic bytes, format version, and CRC32 are strictly validated before restoration).
 - **Settings → Platform AI / Speech Services**: Centrally configure providers, endpoints, API keys, models, default services, and per-app authorization. Credentials are managed exclusively by the platform so third-party Dynamic Apps never store API keys; see [AI Services](../services/ai-services.md) and [Speech Services](../services/speech-services.md).
 
-## 5. USB TF Card Reader & Card Session Handoff
+## 4. USB TF Card Reader & Card Session Handoff
 
 When transferring large batches of books, music tracks, or backup archives, enable USB mass-storage mode on the device under **Settings → Wireless & Connectivity → USB → TF Card Reader**:
 

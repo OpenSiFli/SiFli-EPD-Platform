@@ -820,12 +820,22 @@ static void page_request(int target)
         popup_open_i18n(target == NAV_BACK ? LV_EXT_STR_ID(platform_back_failed) : LV_EXT_STR_ID(platform_page_open_failed), NULL);
 }
 
+static bool portal_page_active(void)
+{
+    if (ui_shell_locked() || board_power_pending() || system_reset_blocks_apps())
+        return false;
+    if (ui_oobe_keep_awake()) return true;
+    return current && current->foreground &&
+           (current->id == UI_PAGE_PORTAL || current->id == UI_PAGE_PORTAL_WEB);
+}
+
 void launcher_process(void)
 {
     if (!initialized) return;
     (void)reading_font_init();
     if (board_power_pending())
     {
+        portal_set_active(false);
         app_service_maintenance_process();
         if (storage_release_requested()) (void)launcher_storage_process();
         if (lv_refreshing_done()) board_power_process();
@@ -834,6 +844,7 @@ void launcher_process(void)
     }
     app_installer_process();
     epd_pkg_service_process();
+    portal_set_active(portal_page_active());
     portal_process();
     app_catalog_process();
     home_process();
@@ -852,6 +863,8 @@ void launcher_process(void)
     int target = pending_page;
     pending_page = NAV_IDLE;
     page_request(target);
+    portal_set_active(portal_page_active());
+    portal_process();
     epd_refresh_process();
 }
 
@@ -860,7 +873,9 @@ uint32_t launcher_next_delay(uint32_t delay)
     if (!initialized || !current || !current->foreground || board_power_pending()) return delay;
     if (pending_page != NAV_IDLE) return 0u;
     if (current->id == UI_PAGE_HOME) delay = home_next_delay(delay);
-    if (current->id == UI_PAGE_OOBE) delay = LV_MIN(delay, 1000u);
+    if (current->id == UI_PAGE_OOBE ||
+        current->id == UI_PAGE_PORTAL || current->id == UI_PAGE_PORTAL_WEB)
+        delay = LV_MIN(delay, 1000u);
     return settings_next_delay(delay);
 }
 

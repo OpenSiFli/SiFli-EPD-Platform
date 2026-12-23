@@ -571,9 +571,10 @@ def inspect_sap_manifest(sap_path):
 
 
 def cmd_device_info(args):
-    password = args.password if args.password is not None else getpass.getpass('Portal password: ')
     client = PortalClient(args.host, args.port)
-    client.login(args.user, password)
+    if args.user:
+        password = args.password if args.password is not None else getpass.getpass('Portal password: ')
+        client.login(args.user, password)
     st_info, info = client.get_json('/api/info')
     st_apps, apps = client.get_json('/api/apps')
     print(json.dumps({'info_status': st_info, 'info': info,
@@ -585,10 +586,11 @@ def cmd_push(args):
     manifest, sap_bytes = inspect_sap_manifest(sap_path)
     app_id = manifest['id']
     volume_index = 0 if args.volume == 'flash' else 1
-    password = args.password if args.password is not None else getpass.getpass('Portal password: ')
 
     client = PortalClient(args.host, args.port)
-    client.login(args.user, password)
+    if args.user:
+        password = args.password if args.password is not None else getpass.getpass('Portal password: ')
+        client.login(args.user, password)
 
     # Read-only preflight snapshot if device supports extended /api/info and /api/apps.
     st_info, info = client.get_json('/api/info')
@@ -768,9 +770,10 @@ def cmd_diag(args):
         'collected_at_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
     }
     if args.host:
-        password = args.password if args.password is not None else getpass.getpass('Portal password: ')
         client = PortalClient(args.host, args.http_port)
-        client.login(args.user, password)
+        if args.user:
+            password = args.password if args.password is not None else getpass.getpass('Portal password: ')
+            client.login(args.user, password)
         st_info, info = client.get_json('/api/info')
         st_apps, apps = client.get_json('/api/apps')
         portal_block = {
@@ -828,18 +831,18 @@ def main():
     p_push = sub.add_parser('push', help='Upload and install a .sap via device Portal')
     p_push.add_argument('sap', help='Path to .sap package')
     p_push.add_argument('--host', required=True, help='Device IP address')
-    p_push.add_argument('--port', type=int, default=80)
+    p_push.add_argument('--port', type=int, default=80, help='Portal port shown on device (80 for AP, random port for LAN)')
     p_push.add_argument('--volume', choices=('flash', 'sd'), default='sd')
-    p_push.add_argument('--user', required=True)
-    p_push.add_argument('--password')
+    p_push.add_argument('--user', help='Optional legacy Portal username (omit for passwordless firmware)')
+    p_push.add_argument('--password', help='Optional legacy Portal password')
     p_push.add_argument('--timeout', type=int, default=120)
     p_push.set_defaults(func=cmd_push)
 
     p_info = sub.add_parser('device-info', help='Query device snapshot and installed apps via Portal')
     p_info.add_argument('--host', required=True)
     p_info.add_argument('--port', type=int, default=80)
-    p_info.add_argument('--user', required=True)
-    p_info.add_argument('--password')
+    p_info.add_argument('--user', help='Optional legacy Portal username (omit for passwordless firmware)')
+    p_info.add_argument('--password', help='Optional legacy Portal password')
     p_info.set_defaults(func=cmd_device_info)
 
     p_logs = sub.add_parser('logs', help='Stream UART logs without toggling DTR/RTS')
@@ -852,8 +855,8 @@ def main():
     p_diag = sub.add_parser('diag', help='Export structured-key sanitized diagnostics (review free-form text/logs before sharing)')
     p_diag.add_argument('--host', help='Optional Portal IP address')
     p_diag.add_argument('--http-port', type=int, default=80)
-    p_diag.add_argument('--user', default='admin')
-    p_diag.add_argument('--password')
+    p_diag.add_argument('--user', help='Optional legacy Portal username (omit for passwordless firmware)')
+    p_diag.add_argument('--password', help='Optional legacy Portal password')
     p_diag.add_argument('--upload', help='Optional Portal upload ID to include job reason_code/phase')
     p_diag.add_argument('--port', help='Optional UART serial port (e.g. COM9)')
     p_diag.add_argument('--baud', type=int, default=1000000)

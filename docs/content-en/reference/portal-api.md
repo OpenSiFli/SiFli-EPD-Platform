@@ -5,30 +5,14 @@ description: "HTTP protocol reference for authentication, device snapshots, app 
 
 # Device Portal HTTP API
 
-When connected to a LAN WLAN or running its built-in SoftAP hotspot (default address `http://192.168.169.1`), the device hosts the built-in Device Web Portal HTTP service (source: [portal_http.c](../../../src/services/portal/portal_http.c), [portal_package.c](../../../src/services/portal/portal_package.c)). The `push`, `device-info`, and `diag` subcommands of `tools/epd_dev.py` reuse the exact same authentication and endpoint protocol.
+The device runs the built-in Device Web Portal HTTP service on demand only while the user is on the Web Portal screen (or OOBE Services setup step) or while the SoftAP hotspot (default `http://192.168.169.1`) is active (source: [portal_http.c](../../../src/services/portal/portal_http.c), [portal_package.c](../../../src/services/portal/portal_package.c)); leaving the page or locking the screen stops the LAN listener automatically. The `push`, `device-info`, and `diag` subcommands of `tools/epd_dev.py` reuse the same HTTP protocol.
 
-## Authentication, Sessions & Same-Origin Protection
+## On-Demand Lifecycle, Random Port & Same-Origin Protection
 
-- **Site-wide boundary checks**: Every request validates the `Host` header and verifies that the client IP belongs to the same subnet, rejecting cross-subnet access or forged host headers.
-- **Login & setup exemptions**: Static assets, `GET /api/auth/status`, `POST /api/auth/setup`, and `POST /api/session` do not require a session Cookie (when unauthenticated they also waive `X-CSRF-Token` while still enforcing a same-origin `Origin` header; however, if the request already carries a valid `epd_session` Cookie, repeating `/api/session` or `/api/auth/setup` must also include `X-CSRF-Token`). All other `/api/*` requests must carry the `epd_session` Cookie issued at login, and all non-`GET` requests must additionally carry both a same-origin `Origin` header and `X-CSRF-Token`.
-- **Session & rate-limit rules**:
-  - Cookie attributes: `epd_session=<64-hex>; Path=/; HttpOnly; SameSite=Strict`;
-  - Idle timeout of 30 minutes (`1800 s`), absolute timeout of 8 hours (`28800 s`), up to 16 concurrent active sessions;
-  - `POST /api/auth/setup` expects `{"username", "password", "code"}`, where `code` is the 8-digit one-time setup code generated on the device screen (valid for 5 minutes);
-  - Login and setup endpoints are rate-limited (5 requests/minute per IP, 10 requests/minute globally), returning HTTP `429` with a `Retry-After` header when exceeded.
-
-### `POST /api/session`
-
-Request headers: `Content-Type: application/json`, `Origin: http://<host>`
-
-```json
-{
-  "username": "admin",
-  "password": "your-portal-password"
-}
-```
-
-Returns HTTP `200` on success, sets the session Cookie via `Set-Cookie: epd_session=...`, and returns a `csrf` token in the JSON response body for subsequent `POST`/`PUT`/`DELETE` requests to pass in `X-CSRF-Token`.
+- **Passwordless on-demand access**: No account creation or sign-in screen is required — scanning the QR code or opening the on-screen URL goes straight into the workspace.
+  - **LAN mode (WLAN)**: Starts only while the device is on the Web Portal page or the OOBE Services step, binding a fresh hardware-TRNG random high port (`10000–59999`, formatted as `http://<ip>:<port>/`) on each activation; stops and closes the port immediately upon exit, lock, or sleep.
+  - **Hotspot mode (SoftAP)**: Generates a fresh random WPA2 password on each start and listens on `http://192.168.169.1/` (port `80`) until the hotspot is stopped.
+- **Site-wide boundary & same-origin checks**: Every request validates the `Host` header (including the active port) and verifies that the client IP belongs to the same subnet; all non-`GET` mutations (`POST` / `PUT` / `DELETE`) require a matching same-origin `Origin` header (`http://<ip>:<port>`), and configured API keys are write-only (never echoed back in plaintext).
 
 ## Device Snapshot & App Queries
 
@@ -171,13 +155,13 @@ Note: `portal_http.c` emits the hardcoded UTF-8 Chinese `message` above regardle
 
 ### `GET /api/layout/backup`
 
-Exports the persisted home-screen grid, folders, widgets, and Dock layout file `/flash/system/home_layout.bin` (requires an authenticated session Cookie):
+Exports the persisted home-screen grid, folders, widgets, and Dock layout file `/flash/system/home_layout.bin`:
 - Returns HTTP `200`, `Content-Type: application/octet-stream`, and `Content-Disposition: attachment; filename="home_layout.bin"` on success;
 - Returns HTTP `404` (`{"error":"not_found",...}`) if no custom layout has been saved yet, or HTTP `503` if Flash is temporarily unavailable.
 
 ### `POST /api/layout/restore`
 
-Uploads a raw binary `home_layout.bin` backup to restore the home-screen layout (requires session Cookie, same-origin `Origin`, and `X-CSRF-Token`):
+Uploads a raw binary `home_layout.bin` backup to restore the home-screen layout (requires a matching same-origin `Origin` header):
 - Request body is the raw binary layout record (byte length must match the record header + `ui_home_layout_t` exactly, capped at 16 KiB);
 - The server strictly validates magic `0x324C4D48` (`"HML2"`), version `2`, byte length, CRC32, and `ui_home_layout_valid()` before atomically replacing `/flash/system/home_layout.bin` and refreshing the home screen;
 - Returns HTTP `200` `{"restored": true, "bytes": <N>}` on success, `400` (`invalid_request` / `invalid_layout`) on malformed input, `500` (`storage_error`) on write failure, or `503` when storage is unavailable.
@@ -186,8 +170,6 @@ Uploads a raw binary `home_layout.bin` backup to restore the home-screen layout 
 
 | Path | Method | Purpose |
 | --- | --- | --- |
-| `/api/auth/status`, `/api/auth/setup` | `GET` / `POST` | Query Portal account initialization state and configure the administrator password on first use (requires the 8-digit setup code) |
-| `/api/session`, `/api/logout` | `GET` / `POST` | Inspect current login session, sign in to obtain Cookie/CSRF token, or sign out |
 | `/api/files`, `/api/file`, `/api/folders` | `GET` / `PUT` / `POST` / `DELETE` | Browse TF card directories, upload/download files, delete items, and create folders |
 | `/api/fonts/status`, `/api/fonts/catalog` | `GET` | Query font service state, specific job progress (supports `?ticket=<N>`, returning `404 font_job_unavailable` once expired), and installed font catalog |
 | `/api/font` | `PUT` | Stream-upload a `.ttf` font (`name=<basename.ttf>&storage=sd\|internal`, defaulting to `sd`, max 64 MiB per file) |

@@ -7,6 +7,7 @@
 typedef struct
 {
     const char *address;
+    uint16_t port;
     uint32_t netmask; /* Network byte order, from the selected interface. */
     epd_service_t *service;
     void (*ready)(void);

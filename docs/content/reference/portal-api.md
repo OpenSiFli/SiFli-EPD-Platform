@@ -5,30 +5,14 @@ description: "设备端 Web Portal 提供给网页前端与 tools/epd_dev.py CLI
 
 # 设备 Portal HTTP API
 
-设备在连接局域网 WLAN 或开启设备热点（默认地址 `http://192.168.169.1`）后运行内建 HTTP Portal 服务（源码：[portal_http.c](../../../src/services/portal/portal_http.c)、[portal_package.c](../../../src/services/portal/portal_package.c)）。`tools/epd_dev.py` 的 `push`、`device-info` 与 `diag` 命令复用同一套认证与接口协议。
+设备仅在用户停留在「网页管理」页面（或 OOBE 服务配置步骤），或主动开启设备热点（默认地址 `http://192.168.169.1`）时按需运行内建 HTTP Portal 服务（源码：[portal_http.c](../../../src/services/portal/portal_http.c)、[portal_package.c](../../../src/services/portal/portal_package.c)）；离开页面或锁屏时局域网监听自动关闭。`tools/epd_dev.py` 的 `push`、`device-info` 与 `diag` 命令复用同一套接口协议。
 
-## 认证、会话与同源保护
+## 按需启停、随机端口与同源保护
 
-- **全站边界校验**：所有请求均强制校验 `Host` 与同网段来源 IP，拒绝跨网段或主机头伪造访问。
-- **登录与初始化例外**：静态资源、`GET /api/auth/status`、`POST /api/auth/setup` 与 `POST /api/session` 免携带会话 Cookie（未登录态同时免 `X-CSRF-Token`，仍校验同源 `Origin`；若请求已携带有效 `epd_session` Cookie，再次请求 `/api/session` 或 `/api/auth/setup` 时也须携带 `X-CSRF-Token`）；其余 `/api/*` 请求均须携带登录返回的 `epd_session` Cookie，所有非 `GET` 请求还须携带同源 `Origin` 与 `X-CSRF-Token`。
-- **会话与限流约束**：
-  - Cookie 标志为 `epd_session=<64-hex>; Path=/; HttpOnly; SameSite=Strict`；
-  - 空闲过期 30 分钟（`1800 s`）、绝对过期 8 小时（`28800 s`），最多同时保留 16 个活跃会话；
-  - `POST /api/auth/setup` 需传入 `{"username", "password", "code"}`，其中 `code` 为设备端生成的 8 位一次性初始化码（有效期 5 分钟）；
-  - 登录与初始化接口受速率限制（单 IP 每分钟 5 次、全局每分钟 10 次），超限返回 HTTP `429` 与 `Retry-After` 头。
-
-### `POST /api/session`
-
-请求头：`Content-Type: application/json`，`Origin: http://<host>`
-
-```json
-{
-  "username": "admin",
-  "password": "your-portal-password"
-}
-```
-
-成功返回 HTTP `200`，通过 `Set-Cookie: epd_session=...` 下发会话 Cookie，并在响应体返回 `csrf` 令牌供后续 `POST`/`PUT`/`DELETE` 写入 `X-CSRF-Token`。
+- **免登录按需启停**：网页管理不再要求创建或登录账号密码，手机扫码或浏览器打开屏幕展示的地址即可直接进入管理界面。
+  - **局域网模式（WLAN）**：仅在设备停留在「网页管理」页面或 OOBE「服务配置」步骤时开启，每次启动通过硬件 TRNG 随机分配高端口（`10000–59999`，格式 `http://<ip>:<port>/`）；退出页面、锁屏或休眠后立即停服并关闭端口。
+  - **设备热点模式（SoftAP）**：每次开启生成随机 WPA2 密码，监听 `http://192.168.169.1/`（端口 `80`），直至手动关闭热点。
+- **全站边界与同源校验**：所有请求均强制校验 `Host`（含对应端口）与同网段来源 IP，拒绝跨网段或主机头伪造访问；所有非 `GET` 写操作（`POST` / `PUT` / `DELETE`）均强制校验同源 `Origin`（`http://<ip>:<port>`），API 密钥采用只写脱敏策略不明文回显。
 
 ## 设备快照与应用查询
 
@@ -171,13 +155,13 @@ description: "设备端 Web Portal 提供给网页前端与 tools/epd_dev.py CLI
 
 ### `GET /api/layout/backup`
 
-导出当前持久化桌面网格、文件夹、小工具与 Dock 布局文件 `/flash/system/home_layout.bin`（需已登录会话 Cookie）：
+导出当前持久化桌面网格、文件夹、小工具与 Dock 布局文件 `/flash/system/home_layout.bin`：
 - 成功返回 HTTP `200`、`Content-Type: application/octet-stream` 与 `Content-Disposition: attachment; filename="home_layout.bin"`；
 - 若尚未保存自定义布局返回 HTTP `404`（`{"error":"not_found",...}`）；Flash 暂不可用返回 HTTP `503`。
 
 ### `POST /api/layout/restore`
 
-上传原始二进制 `home_layout.bin` 备份并恢复桌面布局（需登录 Cookie、同源 `Origin` 与 `X-CSRF-Token`）：
+上传原始二进制 `home_layout.bin` 备份并恢复桌面布局（需同源 `Origin` 头）：
 - 请求体为原始二进制布局记录（长度须精确匹配记录头 + `ui_home_layout_t`，上限 16 KiB）；
 - 服务端严格校验魔数 `0x324C4D48`（`"HML2"`）、版本号 `2`、长度、CRC32 与 `ui_home_layout_valid()` 后原子替换 `/flash/system/home_layout.bin` 并刷新桌面；
 - 成功返回 HTTP `200` `{"restored": true, "bytes": <N>}`；格式非法返回 `400`（`invalid_request` / `invalid_layout`），写入失败返回 `500`（`storage_error`），存储不可用返回 `503`。
@@ -186,8 +170,6 @@ description: "设备端 Web Portal 提供给网页前端与 tools/epd_dev.py CLI
 
 | 路径 | 方法 | 用途 |
 | --- | --- | --- |
-| `/api/auth/status`、`/api/auth/setup` | `GET` / `POST` | 查询 Portal 账号初始化状态与首次设置管理员密码（需 8 位初始化码） |
-| `/api/session`、`/api/logout` | `GET` / `POST` | 查询当前登录会话、登录获取 Cookie/CSRF 或退出登录 |
 | `/api/files`、`/api/file`、`/api/folders` | `GET` / `PUT` / `POST` / `DELETE` | TF 卡目录浏览、文件上传下载、删除与新建文件夹 |
 | `/api/fonts/status`、`/api/fonts/catalog` | `GET` | 查询字体服务状态、指定任务进度（支持 `?ticket=<N>`，过期返回 `404 font_job_unavailable`）与已安装字体目录 |
 | `/api/font` | `PUT` | 流式上传 `.ttf` 字体（参数 `name=<basename.ttf>&storage=sd\|internal`，默认 `sd`，单文件上限 64 MiB） |

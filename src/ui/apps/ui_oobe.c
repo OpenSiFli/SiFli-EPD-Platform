@@ -19,7 +19,6 @@
 #include "services/cloud/epd_cloud.h"
 #ifdef RT_USING_WIFI
 #include "services/portal/portal.h"
-#include "services/portal/portal_auth.h"
 #endif
 #include <stdio.h>
 #include <string.h>
@@ -78,7 +77,7 @@ enum
     W_NONE = 0, W_BLOOM, W_HEAD, W_NEXT,
     W_L0, W_L1, W_R0, W_R1,
     W_WB, W_WS, W_WIP,
-    W_A0, W_A1, W_A2, W_QR, W_QRC, W_QU, W_QH, W_QV, W_NW, W_NWB,
+    W_A0, W_A1, W_A2, W_QR, W_QRC, W_QU, W_NW, W_NWB,
     W_GK2, W_S0, W_S1, W_S2, W_S3, W_COUNT
 };
 
@@ -103,7 +102,7 @@ enum
     K_CONT = 0, K_BACK, K_NEXT, K_SKIP, K_START, K_SAVE_ERR,
     K_LANG_SUB, K_WIFI_TITLE, K_WIFI_CHOOSE, K_CONN, K_DISCONN,
     K_AI_TITLE, K_EVAL_READY, K_AI_ROW, K_SP_ROW, K_WX_ROW, K_CFG, K_NOT_SET,
-    K_QR_TITLE, K_QR_NOWIFI, K_CONNECT_WIFI, K_PAIR_CODE,
+    K_QR_TITLE, K_QR_NOWIFI, K_CONNECT_WIFI, K_PORTAL_STARTING,
     K_GUIDE_TITLE, K_GK, K_GK1, K_GC, K_GC1, K_GC2, K_GM, K_GM1, K_GM2,
     K_DONE_TITLE, K_SUM_LANG, K_SUM_WIFI, K_SUM_KEYS, K_SUM_READY, K_LANG_ERR,
     K_KEYS_PAIR, K_KEY_UP, K_KEY_DOWN, K_SYNCING, K_DEV_ID, K_CLOSE,
@@ -122,7 +121,7 @@ static const uint16_t SID[] = {
     (uint16_t)LV_EXT_STR_ID(oobe_speech_row), (uint16_t)LV_EXT_STR_ID(oobe_weather_row),
     (uint16_t)LV_EXT_STR_ID(speech_configured), (uint16_t)LV_EXT_STR_ID(oobe_not_set),
     (uint16_t)LV_EXT_STR_ID(oobe_qr_title), (uint16_t)LV_EXT_STR_ID(oobe_qr_nowifi),
-    (uint16_t)LV_EXT_STR_ID(oobe_connect_wifi), (uint16_t)LV_EXT_STR_ID(oobe_pair_code),
+    (uint16_t)LV_EXT_STR_ID(oobe_connect_wifi), (uint16_t)LV_EXT_STR_ID(portal_starting),
     (uint16_t)LV_EXT_STR_ID(oobe_guide_title),
     (uint16_t)LV_EXT_STR_ID(oobe_guide_keys), (uint16_t)LV_EXT_STR_ID(oobe_guide_keys_1),
     (uint16_t)LV_EXT_STR_ID(oobe_guide_cc),
@@ -149,7 +148,7 @@ typedef struct
 } oobe_n_t;
 
 #ifdef RT_USING_WIFI
-#define AI_NODES 27
+#define AI_NODES 25
 #else
 #define AI_NODES 16
 #endif
@@ -200,11 +199,9 @@ static const oobe_n_t NODES[] = {
     {OPS(N_TEXT,  2, G_BORDER), SL(W_A2,   LF_RGT), K_EMPTY,       D(312), CTR,    D(-336), EPD_FONT_SMALL},
 #ifdef RT_USING_WIFI
     {OPS(N_RECT,  0, ST_CARD),    SL(W_QR,   0),      0,              0,      D(376), 0,       D(248)},
-    {OPS(N_BADGE, 1, ST_IBARE),   SL(W_NONE, 0),      IC_PORTAL,      D(240), D(20),  D(44),   D(44)},
-    {OPS(N_TEXT,  1, G_INK),      SL(W_NONE, 0),      K_QR_TITLE,     D(284), D(28),  D(-308), EPD_FONT_SUBTITLE | RF_BOLD},
-    {OPS(N_TEXT,  1, G_MUTED),    SL(W_QU,   0),      K_EMPTY,        D(248), D(76),  D(-272), EPD_FONT_CAPTION},
-    {OPS(N_TEXT,  1, G_MUTED),    SL(W_QH,   0),      K_EMPTY,        D(248), D(132), D(-272), EPD_FONT_SMALL},
-    {OPS(N_TEXT,  1, G_INK),      SL(W_QV,   0),      K_EMPTY,        D(248), D(168), D(-272), EPD_FONT_SUBTITLE | RF_BOLD},
+    {OPS(N_BADGE, 1, ST_IBARE),   SL(W_NONE, 0),      IC_PORTAL,      D(240), D(44),  D(44),   D(44)},
+    {OPS(N_TEXT,  1, G_INK),      SL(W_NONE, 0),      K_QR_TITLE,     D(284), D(52),  D(-308), EPD_FONT_SUBTITLE | RF_BOLD},
+    {OPS(N_TEXT,  1, G_MUTED),    SL(W_QU,   LF_WRAP),K_EMPTY,        D(248), D(108), D(-272), EPD_FONT_CAPTION},
     {OPS(N_RECT,  0, ST_CARD),    SL(W_NW,   0),      0,              0,      D(376), 0,       D(196)},
     {OPS(N_BADGE, 1, ST_BADGE),   SL(W_NONE, 0),      IC_WIFI_DARK,   D(24),  D(24),  D(48),   D(48)},
     {OPS(N_TEXT,  1, G_INK),      SL(W_NONE, 0),      K_QR_NOWIFI,    D(88),  D(32),  D(-112), EPD_FONT_SUBTITLE},
@@ -279,9 +276,8 @@ typedef struct
     uint8_t step, key_tab, last_key_up, last_key_down, bloom_tap_count;
     int8_t last_wifi_conn, last_wifi_next, last_ai_ok, last_sp_ok, last_wx_ok;
     bool wifi_connected, eval_active, ai_ok, sp_ok, wx_ok;
-    bool owns_bootstrap, bootstrap_wanted;
     bool cloud_sync_started, cloud_sync_done;
-    uint32_t locale_rev, poll_tick, code_rem_disp, bloom_tap_tick;
+    uint32_t locale_rev, poll_tick, bloom_tap_tick;
     uint32_t cloud_sync_seq0, cloud_sync_tick;
     char wifi_ssid[WLAN_SERVICE_SSID_BYTES + 1];
     char cloud_sync_ssid[WLAN_SERVICE_SSID_BYTES + 1];
@@ -393,16 +389,6 @@ static void oobe_wipe(void *data, size_t length)
     while (length--) *p++ = 0;
 }
 #endif
-
-static void oobe_bootstrap_close(oobe_view_t *v)
-{
-    if (!v) return;
-    v->bootstrap_wanted = false;
-#ifdef RT_USING_WIFI
-    if (v->owns_bootstrap) { portal_auth_bootstrap_close(); v->owns_bootstrap = false; }
-#endif
-    if (v->w[W_QV]) text_update(v->w[W_QV], "");
-}
 
 static void oobe_chip_modal_close(oobe_view_t *v)
 {
@@ -830,7 +816,6 @@ static __attribute__((noinline)) void oobe_poll_state(oobe_view_t *v)
         bool ev_now = epd_eval_is_active();
         if (ev_now != v->eval_active)
         {
-            oobe_bootstrap_close(v);
             oobe_render_step(v);
             return;
         }
@@ -843,33 +828,14 @@ static __attribute__((noinline)) void oobe_poll_state(oobe_view_t *v)
             oobe_row_st(v->w[W_A2], &v->last_wx_ok, v->wx_ok);
 #ifdef RT_USING_WIFI
             portal_snapshot_t ps;
-            portal_auth_snapshot_t au;
             portal_snapshot(&ps);
             bool qr_show = ps.phase == PORTAL_ON && ps.lan_available && ps.url[0];
-            portal_auth_snapshot(&au);
-            if (!qr_show && v->owns_bootstrap)
-            {
-                portal_auth_bootstrap_close();
-                v->owns_bootstrap = false;
-                v->bootstrap_wanted = true;
-                portal_auth_snapshot(&au);
-            }
-            else if (v->bootstrap_wanted && au.initialized && qr_show && !au.busy)
-            {
-                if (au.configured || au.setup_open) v->bootstrap_wanted = false;
-                else if (portal_auth_bootstrap_open() == PORTAL_AUTH_OK)
-                {
-                    v->bootstrap_wanted = false;
-                    v->owns_bootstrap = true;
-                    portal_auth_snapshot(&au);
-                }
-            }
-            if (!au.setup_open) v->owns_bootstrap = false;
-            object_visible(v->w[W_QR], qr_show);
-            object_visible(v->w[W_NW], !qr_show);
-            if (v->w[W_NWB] && qr_show && lv_group_get_focused(current->group) == v->w[W_NWB])
+            bool card_show = qr_show || ps.lan_available;
+            object_visible(v->w[W_QR], card_show);
+            object_visible(v->w[W_NW], !card_show);
+            if (v->w[W_NWB] && card_show && lv_group_get_focused(current->group) == v->w[W_NWB])
                 focus_restore(0);
-            bool show_code = qr_show && !au.configured && au.setup_open && au.setup_code[0];
+            object_visible(v->w[W_QRC], qr_show);
             if (qr_show)
             {
                 int n = snprintf(buf, sizeof(buf), "%s%s", ps.url,
@@ -881,22 +847,12 @@ static __attribute__((noinline)) void oobe_poll_state(oobe_view_t *v)
                     strcpy(v->qr_payload, buf);
                 }
                 text_update(v->w[W_QU], ps.url);
-                text_update(v->w[W_QV], show_code ? au.setup_code : "");
-                if (show_code)
-                {
-                    uint32_t disp = ((au.setup_remaining_seconds + 9u) / 10u) * 10u;
-                    if (disp != v->code_rem_disp)
-                    {
-                        v->code_rem_disp = disp;
-                        snprintf(buf, sizeof(buf), "%s · %02u:%02u", S(K_PAIR_CODE),
-                                 (unsigned)(disp / 60u), (unsigned)(disp % 60u));
-                        epd_app_status_text(v->w[W_QH], buf);
-                    }
-                }
-                else { text_update(v->w[W_QH], ""); v->code_rem_disp = ~0u; }
             }
-            else { v->qr_payload[0] = '\0'; v->code_rem_disp = ~0u; }
-            oobe_wipe(&au, sizeof(au));
+            else
+            {
+                v->qr_payload[0] = '\0';
+                text_update(v->w[W_QU], card_show ? S(K_PORTAL_STARTING) : "");
+            }
             oobe_wipe(&ps, sizeof(ps));
 #endif
         }
@@ -943,7 +899,6 @@ static void oobe_render_step(oobe_view_t *v)
     memset(v->kcards, 0, sizeof(v->kcards));
     memset(v->krads, 0, sizeof(v->krads));
     v->qr_payload[0] = '\0';
-    v->code_rem_disp = ~0u;
     v->last_wifi_conn = v->last_wifi_next = v->last_ai_ok = v->last_sp_ok = v->last_wx_ok = -1;
 
     lv_group_remove_all_objs(current->group);
@@ -977,9 +932,11 @@ static void oobe_render_step(oobe_view_t *v)
         lv_qrcode_set_size(qr, lv_obj_get_height(v->w[W_QR]) - 2 * pad);
         lv_qrcode_set_quiet_zone(qr, true);
         lv_obj_set_pos(qr, pad, pad);
-        lv_obj_set_style_text_letter_space(v->w[W_QV], 2, 0);
-        portal_auth_start();
-        v->bootstrap_wanted = true;
+        portal_set_active(true);
+    }
+    else
+    {
+        portal_set_active(false);
     }
 #endif
     oobe_poll_state(v);
@@ -990,7 +947,6 @@ static __attribute__((noinline)) void oobe_set_step(oobe_view_t *v, uint8_t next
 {
     oobe_chip_modal_close(v);
     v->bloom_tap_count = 0u;
-    if (v->step == S_AI) oobe_bootstrap_close(v);
     v->step = next;
     if (next == S_KEYS) v->key_tab = ui_settings_side_keys_preset() >= 0 ? 0u : 1u;
     oobe_render_step(v);
@@ -1027,20 +983,27 @@ void ui_oobe_resume(void)
     oobe_view_t *v = oobe_view();
     if (!v) return;
 #ifdef RT_USING_WIFI
-    if (v->step == S_AI && !v->eval_active) { portal_auth_start(); v->bootstrap_wanted = true; }
+    if (v->step == S_AI && !v->eval_active) portal_set_active(true);
 #endif
     v->poll_tick = lv_tick_get();
     oobe_poll_state(v);
 }
 
-void ui_oobe_pause(void) { oobe_bootstrap_close(oobe_view()); }
+void ui_oobe_pause(void)
+{
+#ifdef RT_USING_WIFI
+    portal_set_active(false);
+#endif
+}
 
 void ui_oobe_stop(void)
 {
     oobe_view_t *v = oobe_view();
     if (!v) return;
     oobe_chip_modal_close(v);
-    oobe_bootstrap_close(v);
+#ifdef RT_USING_WIFI
+    portal_set_active(false);
+#endif
     epd_app_free(v);
     current->feature = NULL;
 }
@@ -1104,7 +1067,9 @@ bool ui_oobe_action(int *target)
             if (!oobe_wifi_sync_update(v)) return true;
         }
         if (v->step + 1u < S_COUNT) { oobe_set_step(v, (uint8_t)(v->step + 1u)); return true; }
-        oobe_bootstrap_close(v);
+#ifdef RT_USING_WIFI
+        portal_set_active(false);
+#endif
         if (oobe_mark_complete() != RT_EOK) { epd_app_toast(S(K_SAVE_ERR), 2500); return true; }
         reminder_start();
         app_catalog_background_resume();
@@ -1143,12 +1108,8 @@ bool ui_oobe_action(int *target)
     }
     if (act >= 0)
     {
-        oobe_bootstrap_close(v);
         if (!ui_navigation_open((ui_page_id_t)act))
-        {
-            v->bootstrap_wanted = (v->step == S_AI && !v->eval_active);
             popup_open_i18n(LV_EXT_STR_ID(platform_page_open_failed), NULL);
-        }
         return true;
     }
     return false;

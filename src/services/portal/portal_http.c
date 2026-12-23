@@ -3,7 +3,6 @@
 #include "portal_listener.h"
 #include "portal.h"
 #include "portal_protocol.h"
-#include "portal_auth.h"
 #include "portal_assets.h"
 #include "portal_files.h"
 #include "portal_package.h"
@@ -56,7 +55,6 @@ typedef struct
     size_t initial, consumed, header_bytes;
     uint32_t session;
     uint32_t peer;
-    bool auth_checked;
 } connection_t;
 static bool files_blocked;
 static unsigned file_users;
@@ -79,8 +77,7 @@ bool portal_http_storage_idle(void)
 static bool cancelled(connection_t *c)
 {
     return epd_service_cancelled(c->config.service) || board_power_pending() || system_reset_busy() ||
-        (c->config.keep_running && !c->config.keep_running()) ||
-        (c->auth_checked && portal_auth_session(c->request.session_token,NULL,false,NULL)!=PORTAL_AUTH_OK);
+        (c->config.keep_running && !c->config.keep_running());
 }
 static bool card_ready(connection_t *c)
 { return !files_blocked && !storage_changing() && !storage_release_requested() && storage_session_valid(STORAGE_SD,c->session); }
@@ -220,75 +217,6 @@ static cJSON *body_json(connection_t *c)
     cJSON *json=cJSON_ParseWithOpts(c->response,NULL,1);
     if (!json) failure(c,400);
     return json;
-}
-static void auth_failure(connection_t *c,portal_auth_error_t error,unsigned retry)
-{
-    int status=error==PORTAL_AUTH_RATE_LIMITED?429:
-        error==PORTAL_AUTH_BAD_CREDENTIALS||error==PORTAL_AUTH_UNAUTHENTICATED?401:
-        error==PORTAL_AUTH_CSRF_INVALID||error==PORTAL_AUTH_SETUP_CLOSED?403:
-        error==PORTAL_AUTH_INVALID?400:error==PORTAL_AUTH_BUSY||error==PORTAL_AUTH_ACCOUNT_EXISTS||error==PORTAL_AUTH_ACCOUNT_LIMIT?409:503;
-    char body[128],extra[64]="";
-    snprintf(body,sizeof(body),"{\"error\":\"%s\"}",portal_auth_error_code(error));
-    if (status==429) snprintf(extra,sizeof(extra),"Retry-After: %u\r\n",retry?retry:1);
-    reply(c,status,body,extra);
-}
-static void auth_response(connection_t *c,const portal_auth_session_t *session,bool set_cookie)
-{
-    portal_json_t json; portal_json_init(&json,c->response,sizeof(c->response));
-    portal_json_raw(&json,"{\"authenticated\":true,\"username\":"); portal_json_string(&json,session->username);
-    portal_json_raw(&json,",\"csrf\":"); portal_json_string(&json,session->csrf); portal_json_raw(&json,"}");
-    char cookie[192]="";
-    if (set_cookie) snprintf(cookie,sizeof(cookie),"Set-Cookie: epd_session=%s; Path=/; HttpOnly; SameSite=Strict\r\n",session->token);
-    reply(c,200,c->response,cookie);
-}
-static void auth_status(connection_t *c)
-{
-    portal_auth_snapshot_t state; portal_auth_snapshot(&state);
-    /* The device-only snapshot also carries the setup code. Discard it before
-     * building the deliberately smaller public status response. */
-    memset(state.setup_code,0,sizeof(state.setup_code));
-    if (!state.initialized || state.error!=PORTAL_AUTH_OK) { auth_failure(c,state.error,0); return; }
-    portal_auth_session_t session;
-    bool logged_in=portal_auth_session(c->request.session_token,NULL,false,&session)==PORTAL_AUTH_OK;
-    portal_json_t json; portal_json_init(&json,c->response,sizeof(c->response));
-    portal_json_raw(&json,state.configured?"{\"configured\":true":"{\"configured\":false");
-    portal_json_raw(&json,state.setup_open?",\"setup_open\":true":",\"setup_open\":false");
-    portal_json_raw(&json,logged_in?",\"authenticated\":true,\"username\":":",\"authenticated\":false,\"username\":");
-    portal_json_string(&json,logged_in?session.username:"");
-    portal_json_raw(&json,",\"locale\":"); portal_json_string(&json,epd_locale_get());
-    portal_json_raw(&json,"}");
-    reply(c,200,c->response,NULL); memset(&session,0,sizeof(session));
-}
-static void login(connection_t *c,bool setup)
-{
-    if (strcmp(c->request.content_type,"application/json") && strcmp(c->request.content_type,"application/json; charset=utf-8"))
-    { auth_failure(c,PORTAL_AUTH_INVALID,0); return; }
-    cJSON *body=body_json(c); if (!body) return;
-    bool valid=cJSON_IsObject(body); unsigned seen=0;
-    for (cJSON *item=body->child; item && valid; item=item->next)
-    {
-        unsigned bit=item->string&&!strcmp(item->string,"username")?1:item->string&&!strcmp(item->string,"password")?2:
-            setup&&item->string&&!strcmp(item->string,"code")?4:0;
-        if (!bit || (seen&bit) || !cJSON_IsString(item)) valid=false;
-        seen|=bit;
-    }
-    for (const char *p=c->response; *p; ++p)
-        if (*p=='\\' && p[1]) { if (!strncmp(p+1,"u0000",5)) valid=false; ++p; }
-    valid=valid && seen==(setup?7u:3u);
-    portal_auth_session_t session={0}; unsigned retry=0;
-    portal_auth_error_t error=PORTAL_AUTH_INVALID;
-    if (valid)
-    {
-        const char *username=cJSON_GetObjectItemCaseSensitive(body,"username")->valuestring;
-        const char *password=cJSON_GetObjectItemCaseSensitive(body,"password")->valuestring;
-        error=setup?portal_auth_setup(c->peer,username,password,cJSON_GetObjectItemCaseSensitive(body,"code")->valuestring,&session,&retry):
-            portal_auth_login(c->peer,username,password,&session,&retry);
-    }
-    for (cJSON *item=body->child; item; item=item->next)
-        if (cJSON_IsString(item)) { volatile char *p=item->valuestring; size_t n=strlen(item->valuestring); while (n--) *p++=0; }
-    cJSON_Delete(body); memset(c->response,0,PORTAL_JSON_MAX);
-    if (error==PORTAL_AUTH_OK) auth_response(c,&session,true); else auth_failure(c,error,retry);
-    memset(&session,0,sizeof(session));
 }
 static void volume_json(portal_json_t *j, storage_volume_t volume, bool busy)
 {
@@ -697,7 +625,7 @@ static void package_upload(connection_t *c)
     if (portal_package_result(id,c->response,sizeof(c->response))) reply(c,202,c->response,NULL);
     else failure(c,500);
 }
-/* Reading-font API (authenticated; every PUT/POST also requires CSRF):
+/* Reading-font API (same-origin protected; non-GET requires matching Origin):
  * GET /api/fonts/status returns the service snapshot; /api/fonts/catalog adds
  * fonts[]. selected is the effective font, preferred is the saved choice.
  * GET /api/fonts/status?ticket=N resolves a current or retained completed job;
@@ -1005,14 +933,11 @@ static void pkg_repo_write(connection_t *c)
 static void handle(connection_t *c)
 {
     if (!read_header(c)) return;
-    char expected[64],origin[80],origin_port[80]; snprintf(expected,sizeof(expected),"%s:80",c->config.address);
-    snprintf(origin,sizeof(origin),"http://%s",c->config.address); snprintf(origin_port,sizeof(origin_port),"http://%s:80",c->config.address);
-    if (strcmp(c->request.host,c->config.address) && strcmp(c->request.host,expected)) { failure(c,403); return; }
-    if (*c->request.origin && strcmp(c->request.origin,origin) && strcmp(c->request.origin,origin_port)) { failure(c,403); return; }
+    if (!portal_host_allowed(c->request.host,c->config.address,c->config.port)) { failure(c,403); return; }
     char *query=strchr(c->request.target,'?'); size_t path_size=query?(size_t)(query-c->request.target):strlen(c->request.target);
     bool get=!strcmp(c->request.method,"GET"),post=!strcmp(c->request.method,"POST"),put=!strcmp(c->request.method,"PUT");
     bool remove=!strcmp(c->request.method,"DELETE");
-    if (!get && !*c->request.origin) { failure(c,403); return; }
+    if (!portal_origin_allowed(c->request.origin,c->config.address,c->config.port,!get)) { failure(c,403); return; }
 #define ROUTE(path) (path_size==sizeof(path)-1 && !memcmp(c->request.target,path,sizeof(path)-1))
     if (get && strncmp(c->request.target,"/api/",5))
     {
@@ -1025,25 +950,6 @@ static void handle(connection_t *c)
         }
         failure(c,404); return;
     }
-    if (get && ROUTE("/api/auth/status")) { auth_status(c); return; }
-    if (post && (ROUTE("/api/session") || ROUTE("/api/auth/setup")))
-    {
-        if (portal_auth_session(c->request.session_token,NULL,false,NULL)==PORTAL_AUTH_OK &&
-            portal_auth_session(c->request.session_token,c->request.csrf,true,NULL)!=PORTAL_AUTH_OK)
-        { auth_failure(c,PORTAL_AUTH_CSRF_INVALID,0); return; }
-        login(c,ROUTE("/api/auth/setup")); return;
-    }
-    portal_auth_session_t session;
-    portal_auth_error_t auth_error=portal_auth_session(c->request.session_token,c->request.csrf,!get,&session);
-    if (auth_error!=PORTAL_AUTH_OK) { auth_failure(c,auth_error,0); return; }
-    if (get && ROUTE("/api/session")) { auth_response(c,&session,false); memset(&session,0,sizeof(session)); return; }
-    memset(&session,0,sizeof(session));
-    if (post && ROUTE("/api/logout"))
-    {
-        portal_auth_logout(c->request.session_token);
-        reply(c,200,"{\"authenticated\":false}","Set-Cookie: epd_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n"); return;
-    }
-    c->auth_checked=true;
     if (get && ROUTE("/api/ai/config")) { service_config_read(c,PORTAL_SERVICE_AI); return; }
     if (post && ROUTE("/api/ai/config")) { service_config_submit(c,PORTAL_SERVICE_AI); return; }
     if (get && ROUTE("/api/ai/config/job")) { service_config_poll(c,PORTAL_SERVICE_AI); return; }
@@ -1098,7 +1004,7 @@ static void handle(connection_t *c)
 }
 int portal_http_run(const portal_http_config_t *config)
 {
-    if (!config || !config->address || !config->service || !config->netmask) return -RT_EINVAL;
+    if (!config || !config->address || !config->port || !config->service || !config->netmask) return -RT_EINVAL;
     uint32_t inverse=~ntohl(config->netmask);
     if ((inverse & (inverse+1))!=0) return -RT_EINVAL;
     portal_listener_t listening;
@@ -1106,13 +1012,18 @@ int portal_http_run(const portal_http_config_t *config)
     memset(c,0,sizeof(*c)); c->config=*config;
     int listener=socket(AF_INET,SOCK_STREAM,0), result=-RT_EIO;
     if (listener<0) goto done;
-    struct sockaddr_in address={0}; address.sin_family=AF_INET; address.sin_port=htons(80);
+    struct sockaddr_in address={0}; address.sin_family=AF_INET; address.sin_port=htons(config->port);
     if (!inet_aton(config->address,&address.sin_addr) || address.sin_addr.s_addr==INADDR_ANY || address.sin_addr.s_addr==INADDR_BROADCAST) goto close_listener;
     int reuse=1; setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
     /* A stale select notification must not block accept during sleep drain. */
     int nonblocking=1;
     if (lwip_ioctl(listener,FIONBIO,&nonblocking)<0) goto close_listener;
-    if (bind(listener,(struct sockaddr *)&address,sizeof(address))<0 || listen(listener,4)<0) goto close_listener;
+    if (bind(listener,(struct sockaddr *)&address,sizeof(address))<0)
+    {
+        if (errno==EADDRINUSE) result=-RT_EBUSY;
+        goto close_listener;
+    }
+    if (listen(listener,4)<0) goto close_listener;
     if (config->ready) config->ready();
     while (!cancelled(c) && (!config->accepting || config->accepting()))
     {
@@ -1133,7 +1044,7 @@ int portal_http_run(const portal_http_config_t *config)
             if (!config->keep_awake) epd_service_sleep_release(config->service);
             continue;
         }
-        c->auth_checked=false; c->peer=peer.sin_addr.s_addr;
+        c->peer=peer.sin_addr.s_addr;
         epd_activity_work_t *memory_work = epd_activity_work_open(64u * 1024u, 8192u);
         epd_activity_guard_t memory_guard;
         bool memory_entered = memory_work && epd_activity_work_enter(memory_work, &memory_guard);
@@ -1145,7 +1056,7 @@ int portal_http_run(const portal_http_config_t *config)
                 setsockopt(c->socket,SOL_SOCKET,SO_SNDTIMEO,&io_timeout,sizeof(io_timeout))==0)
                 handle(c);
         }
-        closesocket(c->socket); c->socket=-1; c->auth_checked=false;
+        closesocket(c->socket); c->socket=-1;
         if (memory_entered) epd_activity_work_leave(&memory_guard);
         epd_activity_work_close(memory_work);
         /* Also erase partial or unauthenticated requests before reusing buffers. */

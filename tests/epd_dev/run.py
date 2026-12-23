@@ -221,7 +221,18 @@ class MockPortalServerTests(unittest.TestCase):
                 self.assertEqual(manifest["id"], "demo")
                 self.assertGreater(size, 80)
 
-                # Push succeeds and enforces Cookie + CSRF + Origin
+                # Push succeeds in passwordless mode (default for on-demand random-port Portal)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    epd_dev.cmd_push(argparse.Namespace(
+                        sap=str(sap), host="127.0.0.1", port=port, volume="sd",
+                        user=None, password=None, timeout=10,
+                    ))
+                self.assertIsNone(state["seen_csrf"])
+                self.assertIsNone(state["seen_cookie"])
+                self.assertEqual(state["seen_origin"], f"http://127.0.0.1:{port}")
+
+                # Legacy user/password push still enforces Cookie + CSRF + Origin when supplied
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     epd_dev.cmd_push(argparse.Namespace(

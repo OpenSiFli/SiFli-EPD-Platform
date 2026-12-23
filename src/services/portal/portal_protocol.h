@@ -10,14 +10,16 @@
 #define PORTAL_JSON_MAX 4096
 typedef struct
 {
-    char method[8], target[PORTAL_TARGET_MAX], cookie[512], origin[96], host[64];
-    char session_token[65], csrf[65], content_type[80];
+    char method[8], target[PORTAL_TARGET_MAX], origin[96], host[64];
+    char content_type[80];
     uint64_t length;
     bool has_length, expect_continue;
 } portal_request_t;
 /* Parses one complete header, with CRLF CRLF at the end. Rejects ambiguous
  * framing, unsupported transfer encoding and duplicate security headers. */
 int portal_request_parse(char *header, size_t length, portal_request_t *out);
+bool portal_host_allowed(const char *host, const char *address, uint16_t port);
+bool portal_origin_allowed(const char *origin, const char *address, uint16_t port, bool require_origin);
 bool portal_query(const char *target, const char *key, char *out, size_t capacity);
 /* 0: absent, 1: decoded, -1: malformed/duplicated. */
 int portal_query_value(const char *target, const char *key, char *out, size_t capacity);

@@ -4,6 +4,7 @@
 
 rt_err_t portal_start(void) { return -RT_ENOSYS; }
 void portal_process(void) {}
+void portal_set_active(bool active) { (void)active; }
 void portal_stop(void) {}
 bool portal_prepare_sleep(void) { return true; }
 void portal_resume(void) {}

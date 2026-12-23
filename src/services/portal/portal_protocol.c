@@ -28,35 +28,6 @@ static bool decimal(const char *value, uint64_t *out)
 }
 static bool token_char(unsigned char c)
 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c && strchr("!#$%&'*+-.^_`|~", c)); }
-static bool cookies(portal_request_t *out)
-{
-    const char *p = out->cookie, *names[32]; size_t lengths[32]; unsigned count = 0;
-    if (!*p) return false;
-    while (*p)
-    {
-        while (*p == ' ' || *p == '\t') ++p;
-        const char *name = p; while (token_char((unsigned char)*p)) ++p;
-        size_t n = (size_t)(p - name);
-        if (!n || *p++ != '=' || count == 32) return false;
-        for (unsigned i = 0; i < count; ++i) if (lengths[i] == n && !memcmp(names[i], name, n)) return false;
-        names[count] = name; lengths[count++] = n;
-        const char *value = p;
-        while (*p && *p != ';')
-        {
-            unsigned char c = (unsigned char)*p++;
-            if (!(c == 0x21 || (c >= 0x23 && c <= 0x2b) || (c >= 0x2d && c <= 0x3a) ||
-                  (c >= 0x3c && c <= 0x5b) || (c >= 0x5d && c <= 0x7e))) return false;
-        }
-        if (n == sizeof("epd_session") - 1 && !memcmp(name, "epd_session", n))
-        {
-            if (p - value != 64) return false;
-            for (unsigned i = 0; i < 64; ++i) if (!((value[i] >= '0' && value[i] <= '9') || (value[i] >= 'a' && value[i] <= 'f'))) return false;
-            memcpy(out->session_token, value, 64); out->session_token[64] = 0;
-        }
-        if (*p && !*++p) return false;
-    }
-    return true;
-}
 int portal_request_parse(char *header, size_t length, portal_request_t *out)
 {
     if (!header || !out || length < 4 || length >= PORTAL_HEADER_MAX ||
@@ -92,24 +63,43 @@ int portal_request_parse(char *header, size_t length, portal_request_t *out)
         char *tail = end;
         while (tail > colon && (tail[-1] == ' ' || tail[-1] == '\t')) *--tail = 0;
         for (char *p = colon; *p; ++p) if (((unsigned char)*p < 32 && *p != '\t') || *p == 127) return 400;
-        unsigned bit = same(line, "Content-Length") ? 1 : same(line, "Cookie") ? 2 :
+        unsigned bit = same(line, "Content-Length") ? 1 :
             same(line, "Origin") ? 4 : same(line, "Host") ? 8 : same(line, "Expect") ? 16 :
-            same(line, "X-CSRF-Token") ? 32 : same(line, "Content-Type") ? 64 : 0;
+            same(line, "Content-Type") ? 64 : 0;
         if (bit && (seen & bit)) return 400;
         seen |= bit;
         if (same(line, "Transfer-Encoding")) return 400;
         if (bit == 1) { if (!decimal(colon, &out->length)) return 400; out->has_length = true; }
-        if (bit == 2 && !copy(out->cookie, sizeof(out->cookie), colon)) return 400;
         if (bit == 4 && !copy(out->origin, sizeof(out->origin), colon)) return 400;
         if (bit == 8 && !copy(out->host, sizeof(out->host), colon)) return 400;
         if (bit == 16) { if (!same(colon, "100-continue")) return 417; out->expect_continue = true; }
-        if (bit == 32 && (!*colon || !copy(out->csrf, sizeof(out->csrf), colon))) return 400;
         if (bit == 64 && (!*colon || !copy(out->content_type, sizeof(out->content_type), colon))) return 400;
         line = end + 2;
     }
-    if ((seen & 2) && !cookies(out)) return 400;
     if ((seen & 4) && !out->origin[0]) return 400;
     return (seen & 8) && out->host[0] ? 0 : 400;
+}
+bool portal_host_allowed(const char *host, const char *address, uint16_t port)
+{
+    if (!host || !*host || !address || !*address || !port) return false;
+    char with_port[64];
+    int n = snprintf(with_port, sizeof(with_port), "%s:%u", address, (unsigned)port);
+    if (n <= 0 || (size_t)n >= sizeof(with_port)) return false;
+    if (!strcmp(host, with_port)) return true;
+    return port == 80u && !strcmp(host, address);
+}
+bool portal_origin_allowed(const char *origin, const char *address, uint16_t port, bool require_origin)
+{
+    if (!address || !*address || !port) return false;
+    if (!origin || !*origin) return !require_origin;
+    char with_port[96];
+    int n = snprintf(with_port, sizeof(with_port), "http://%s:%u", address, (unsigned)port);
+    if (n <= 0 || (size_t)n >= sizeof(with_port)) return false;
+    if (!strcmp(origin, with_port)) return true;
+    if (port != 80u) return false;
+    char bare[96];
+    n = snprintf(bare, sizeof(bare), "http://%s", address);
+    return n > 0 && (size_t)n < sizeof(bare) && !strcmp(origin, bare);
 }
 static int hex(unsigned char c)
 {

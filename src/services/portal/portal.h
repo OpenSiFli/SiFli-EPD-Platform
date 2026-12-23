@@ -13,13 +13,17 @@ typedef struct
     unsigned clients;
     bool concurrent;
     bool lan, lan_available, hotspot_requested;
+    uint16_t port;
     char ssid[33], password[17], address[48], url[96];
     char lan_address[48], lan_url[96];
 } portal_snapshot_t;
 
-/* UI-thread polling automatically serves a ready station interface. */
+/* UI-thread polling serves LAN only while active, or an explicit hotspot. */
 void portal_process(void);
-/* These controls own the hotspot; station access follows the Wi-Fi link. */
+/* Enable on-demand LAN serving while a portal UI or OOBE setup page is open.
+ * Does not affect an explicitly requested AP hotspot. */
+void portal_set_active(bool active);
+/* These controls own the hotspot; LAN access is enabled on demand by UI. */
 rt_err_t portal_start(void);
 void portal_stop(void);
 void portal_snapshot(portal_snapshot_t *out);

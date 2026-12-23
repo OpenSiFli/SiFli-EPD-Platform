@@ -30,8 +30,7 @@ static void fixture(int id)
     rows_fail=show_fail=unavailable=changing=releasing=snapshot_fail=qr_fail=false;
     alloc_fail=-1;option_index=35;timezone=487;generation=1;
     portal_state=(portal_snapshot_t){.phase=PORTAL_ON,.revision=1,.lan=true};
-    strcpy(portal_state.url,"http://192.0.2.1/");
-    accounts.visible=false;
+    strcpy(portal_state.url,"http://192.0.2.1:42183/");
 }
 static void stop_page(void)
 {
@@ -105,12 +104,10 @@ static void portal_cases(void)
     ++portal_state.revision;strcpy(portal_state.password,"changed");portal_page_resume();CHECK(qr_updates==2&&strstr(v->qr_value,"changed"));
     qr_fail=true;strcpy(portal_state.password,"fail");portal_page_resume();CHECK(v->qr->hidden&&!v->qr_value[0]);
     qr_fail=false;portal_page_resume();CHECK(!v->qr->hidden&&strstr(v->qr_value,"fail"));
-    portal_state.phase=PORTAL_OFF;portal_page_resume();CHECK(v->qr->hidden&&!v->qr_value[0]);
-    accounts.visible=true;unsigned before=snapshots;portal_page_resume();CHECK(snapshots==before&&v->body->hidden);
-    accounts.visible=false;portal_page_resume();CHECK(!v->body->hidden);portal_page_stop();
+    portal_state.phase=PORTAL_OFF;portal_page_resume();CHECK(v->qr->hidden&&!v->qr_value[0]);portal_page_stop();
     fixture(UI_PAGE_PORTAL_WEB);portal_state.lan=false;portal_state.hotspot_requested=true;
     portal_page_create(current->screen);portal_page_resume();v=current->feature;CHECK(!strcmp(v->qr_value,portal_state.url));portal_page_stop();
-    puts("PASS portal LAN/AP/web QR, unchanged payload reuse, QR failure retry, off state and account panel");
+    puts("PASS portal LAN/AP/web QR, unchanged payload reuse, QR failure retry and off state");
 }
 static void failures(void)
 {

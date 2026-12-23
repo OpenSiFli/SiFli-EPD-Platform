@@ -70,8 +70,7 @@ typedef int app_job_message_t;
 typedef struct {unsigned ticket; int state, message;} app_job_result_t;
 enum {APP_JOB_RUNNING, APP_JOB_DONE, APP_JOB_FAILED, APP_PACKAGE_OK};
 enum {PORTAL_OFF, PORTAL_STARTING, PORTAL_ON, PORTAL_STOPPING, PORTAL_ERROR};
-typedef struct {int phase; unsigned revision, clients; bool lan, hotspot_requested, lan_available; char ssid[33], password[17], url[96];} portal_snapshot_t;
-typedef struct {bool visible;} ui_portal_accounts_t;
+typedef struct {int phase; unsigned revision, clients; bool lan, hotspot_requested, lan_available; uint16_t port; char ssid[33], password[17], url[96];} portal_snapshot_t;
 enum {UI_SETTINGS_ROW_LINK, UI_SETTINGS_ROW_INFO, UI_SETTINGS_ROW_SWITCH, UI_SETTINGS_ROW_CHOICE};
 typedef struct {int key, kind; const char *title, *value; const void *icon; bool enabled, checked, no_chevron; int min_height, icon_size, bottom_gap;} ui_settings_list_row_t;
 typedef struct {size_t count; ui_settings_list_row_t rows[128]; char titles[128][80], values[128][512]; lv_group_t *group; int shown;} ui_settings_list_t;
@@ -211,11 +210,8 @@ static bool app_memory_snapshot(app_memory_snapshot_t *s) {++snapshots;for(unsig
 static void portal_snapshot(portal_snapshot_t *s) {++snapshots;*s=portal_state;}
 static bool ui_portal_wifi_qr(char *s,size_t n,const char *ssid,const char *password) {snprintf(s,n,"WIFI:%s:%s",ssid,password);return true;}
 static int lv_qrcode_update(lv_obj_t *o,const char *s,uint32_t n) {(void)n;++qr_updates;if(qr_fail)return 1;text_update(o,s);return LV_RESULT_OK;}
-static ui_portal_accounts_t accounts;
-static ui_portal_accounts_t *ui_portal_accounts_create(lv_obj_t *s) {(void)s;return &accounts;}
-static bool ui_portal_accounts_visible(ui_portal_accounts_t *a) {return a&&a->visible;}
-static void ui_portal_accounts_process(ui_portal_accounts_t *a,bool layout) {(void)a;(void)layout;}
-static void ui_portal_accounts_destroy(ui_portal_accounts_t *a) {(void)a;}
+#define lv_canvas_get_draw_buf(o) ((void *)(o))
+#define epd_app_clean_draw_buffer(b) ((void)(b))
 static int ui_icon_wifi_entry,ui_icon_settings_wifi,ui_icon_settings_display,ui_icon_settings_lock,ui_icon_settings_sound,
     ui_icon_settings_voice,ui_icon_settings_apps,ui_icon_settings_more,ui_icon_settings_update,ui_icon_bt_entry,ui_icon_usb,ui_icon_settings_network,
     ui_icon_file_flash,ui_icon_file_sd,ui_icon_file_dir,ui_icon_file_book,ui_icon_file_image,ui_icon_file_doc,ui_icon_cc_music;

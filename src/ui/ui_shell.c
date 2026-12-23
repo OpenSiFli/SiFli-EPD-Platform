@@ -30,6 +30,7 @@
 #include "platform/epd_lock.h"
 #include "storage.h"
 #include "frontlight.h"
+#include "portal.h"
 #include "boards/board_service.h"
 #ifdef AUDIO_USING_MANAGER
 #include "platform/epd_pcm_output.h"
@@ -1361,6 +1362,7 @@ static bool portal_setup_sync_awake(void)
 void ui_shell_prepare_lock(void)
 {
     sleep_guard_release(&portal_setup_hold);
+    portal_set_active(false);
     hud_dismiss(false);
     navigation_error_close();
     ui_navigation_cancel();

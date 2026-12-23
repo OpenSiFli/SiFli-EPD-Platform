@@ -24,7 +24,7 @@ The firmware embeds a lightweight HTTP Device Web Portal (reachable at default S
 
 ### Architecture & Security Boundaries
 
-- **Session Authentication & CSRF Protection**: Both browser clients and the CLI authenticate with login credentials first to establish an expiring, rate-limited session cookie; every mutating request (upload, delete, install, layout restore, settings update) validates the session cookie, same-origin `Origin` header, and `X-CSRF-Token` to block unauthorized cross-site or LAN tampering.
+- **On-Demand Serving, Random Port & Same-Origin Protection**: In LAN mode the server starts only while the user is on the Web Portal screen or OOBE Services step, binding a fresh random high port (`10000–59999`) with no login wall and stopping automatically on exit/lock; every request enforces same-subnet peer IP, exact `Host` (with port), and same-origin `Origin` on non-`GET` mutations, while API secrets remain write-only.
 - **Core REST Endpoints**:
   - `GET /api/info`: Returns board `target`, `abi`, `build_id`, `boot_session`, dual storage volume capacities, Wi-Fi state, and memory summary so `epd_dev.py device-info` can verify SDK/firmware pairing (note: build `variant` is emitted exclusively on the serial `epd_boot:` banner).
   - `GET /api/apps`: Lists installed Dynamic Apps (up to 32 per volume) with their target volume, version string, and manifest capability flags (excluding live runtime state).

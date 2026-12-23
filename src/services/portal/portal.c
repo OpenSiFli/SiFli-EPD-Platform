@@ -2,7 +2,6 @@
 #include "ui_settings_internal.h"
 #include "portal.h"
 #include "portal_http.h"
-#include "portal_auth.h"
 #include "portal_package.h"
 #include "app_service.h"
 #include "wlan_service.h"
@@ -11,18 +10,26 @@
 #include "storage.h"
 #include "system_reset_guard.h"
 #include "boards/board_service.h"
+#include "bf0_hal.h"
 #include <wlan_mgnt.h>
 #include <lwip/inet.h>
 #include <rthw.h>
 #include <stdio.h>
 #include <string.h>
 
+#define PORTAL_AP_PORT        80u
+#define PORTAL_LAN_PORT_MIN   10000u
+#define PORTAL_LAN_PORT_RANGE 50000u
+
 static portal_snapshot_t published;
 static uint32_t last_poll, retry_after;
 static bool polled, storage_hold;
+static bool page_active;
 static bool sleep_paused, worker_active;
 static epd_service_t *worker_service;
 static uint32_t hotspot_generation;
+static struct rt_mutex rng_lock;
+static bool rng_ready;
 static struct
 {
     bool prepared, requested, restart;
@@ -32,12 +39,100 @@ static struct
 static network_source_t bound_source;
 static uint32_t bound_address, bound_mask;
 
+static void erase_bytes(void *data, size_t length)
+{
+    volatile unsigned char *p = data;
+    while (length--) *p++ = 0;
+}
+
+/* All hardware RNG calls are serialized by the shared TRNG driver lock. */
+static bool hardware_random(void *out, size_t length)
+{
+#if defined(HAL_RNG_MODULE_ENABLED) && defined(TRNG) && defined(PKG_USING_MBEDTLS)
+    extern int sifli_hw_trng_bytes(unsigned char *output, size_t len);
+    return sifli_hw_trng_bytes((unsigned char *)out, length) == 0;
+#else
+    RNG_HandleTypeDef rng = {0};
+    rng.Instance = TRNG;
+    if (HAL_RNG_Init(&rng) != HAL_OK) return false;
+    unsigned char *p = out;
+    bool ok = true;
+    while (length && ok)
+    {
+        uint32_t seed = 0, value = 0;
+        ok = HAL_RNG_Generate(&rng, &seed, 1) == HAL_OK &&
+             HAL_RNG_Generate(&rng, &value, 0) == HAL_OK;
+        size_t n = length < sizeof(value) ? length : sizeof(value);
+        if (ok) { memcpy(p, &value, n); p += n; length -= n; }
+        erase_bytes(&seed, sizeof(seed));
+        erase_bytes(&value, sizeof(value));
+    }
+    HAL_RNG_DeInit(&rng);
+    return ok;
+#endif
+}
+
+static bool portal_random_bytes(void *out, size_t length)
+{
+    if (!out || !length) return false;
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (!rng_ready) rng_ready = rt_mutex_init(&rng_lock, "prtlrng", RT_IPC_FLAG_PRIO) == RT_EOK;
+    bool ready = rng_ready;
+    rt_hw_interrupt_enable(level);
+    if (!ready || rt_mutex_take(&rng_lock, RT_WAITING_FOREVER) != RT_EOK) return false;
+    bool ok = hardware_random(out, length);
+    rt_mutex_release(&rng_lock);
+    if (!ok) erase_bytes(out, length);
+    return ok;
+}
+
+static uint16_t pick_lan_port(void)
+{
+    uint32_t value = 0;
+    if (!portal_random_bytes(&value, sizeof(value)))
+        value = (uint32_t)rt_tick_get() ^ 0x5a3c9617u;
+    return (uint16_t)(PORTAL_LAN_PORT_MIN + (value % PORTAL_LAN_PORT_RANGE));
+}
+
+static void format_url(const char *address, uint16_t port, char *out, size_t capacity)
+{
+    if (port == PORTAL_AP_PORT)
+        snprintf(out, capacity, "http://%s/", address);
+    else
+        snprintf(out, capacity, "http://%s:%u/", address, (unsigned)port);
+}
+
 static bool accepting_work(void)
 {
     rt_base_t level = rt_hw_interrupt_disable();
     bool accepting = !sleep_paused;
     rt_hw_interrupt_enable(level);
     return accepting;
+}
+
+static bool demand_active(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool active = page_active;
+    rt_hw_interrupt_enable(level);
+    return active;
+}
+
+void portal_set_active(bool active)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool changed = page_active != active;
+    page_active = active;
+    if (changed)
+    {
+        if (active)
+        {
+            polled = false;
+            retry_after = 0;
+        }
+        epd_service_wake(worker_service);
+    }
+    rt_hw_interrupt_enable(level);
 }
 
 static bool begin_work(epd_service_t *service)
@@ -154,7 +249,15 @@ static void publish(portal_phase_t phase, rt_err_t error)
     if (changed && phase == PORTAL_ERROR) rt_kprintf("portal: failed rc=%d\n", error);
 }
 
-static void http_ready(void) { publish(PORTAL_ON, RT_EOK); }
+static void http_ready(void)
+{
+    char url[96];
+    rt_base_t level = rt_hw_interrupt_disable();
+    strcpy(url, published.url);
+    rt_hw_interrupt_enable(level);
+    publish(PORTAL_ON, RT_EOK);
+    rt_kprintf("portal: ready %s\n", url);
+}
 
 static bool interface_ready(network_source_t source, network_interface_snapshot_t *state)
 {
@@ -175,18 +278,14 @@ static void refresh_lan(void)
 {
     network_interface_snapshot_t state;
     bool ready = interface_ready(NETWORK_WIFI, &state);
-    char address[48] = "", url[96] = "";
-    if (ready)
-    {
-        address_text(state.address, address, sizeof(address));
-        snprintf(url, sizeof(url), "http://%s/", address);
-    }
+    char address[48] = "";
+    if (ready) address_text(state.address, address, sizeof(address));
     rt_base_t level = rt_hw_interrupt_disable();
     if (published.lan_available != ready || strcmp(published.lan_address, address))
     {
         published.lan_available = ready;
         strcpy(published.lan_address, address);
-        strcpy(published.lan_url, url);
+        if (!ready) published.lan_url[0] = 0;
         ++published.revision;
     }
     rt_hw_interrupt_enable(level);
@@ -194,7 +293,9 @@ static void refresh_lan(void)
 
 static bool http_current(void)
 {
-    if (hotspot_requested() != (bound_source == NETWORK_WIFI_AP)) return false;
+    bool ap_wanted = hotspot_requested();
+    if (ap_wanted != (bound_source == NETWORK_WIFI_AP)) return false;
+    if (!ap_wanted && !demand_active()) return false;
     network_interface_snapshot_t state;
     return interface_ready(bound_source, &state) &&
            state.address == bound_address && state.netmask == bound_mask;
@@ -203,13 +304,13 @@ static bool http_current(void)
 static bool credentials(char ssid[33], char password[17])
 {
     uint32_t words[2] = {0};
-    bool good = portal_auth_random_bytes(words, sizeof(words));
+    bool good = portal_random_bytes(words, sizeof(words));
     if (good)
     {
         snprintf(ssid, 33, "EPD-%04lx", (unsigned long)(words[0] & 0xffff));
         snprintf(password, 17, "%08lu", (unsigned long)(words[1] % 100000000U));
     }
-    memset(words, 0, sizeof(words));
+    erase_bytes(words, sizeof(words));
     return good;
 }
 
@@ -290,7 +391,7 @@ static rt_err_t start_hotspot(epd_service_t *service, wlan_network_id_t *previou
     if (epd_service_cancelled(service) || !hotspot_requested() ||
         board_power_pending() || system_reset_busy())
     {
-        memset(password, 0, sizeof(password));
+        erase_bytes(password, sizeof(password));
         return -RT_EBUSY;
     }
     wlan_capabilities_t caps;
@@ -308,7 +409,7 @@ static rt_err_t start_hotspot(epd_service_t *service, wlan_network_id_t *previou
     rt_err_t error = *concurrent ?
         wlan_service_concurrent_start(ssid, password, (unsigned)channel, false, SECURITY_WPA2_AES_PSK) :
         wlan_service_hotspot_start_security(ssid, password, (unsigned)channel, false, SECURITY_WPA2_AES_PSK);
-    memset(password, 0, sizeof(password));
+    erase_bytes(password, sizeof(password));
     if (error != RT_EOK) return error;
     *accepted = true;
     return wait_wlan(service, true, false, 30000);
@@ -343,7 +444,7 @@ static void stop_hotspot(epd_service_t *service, const wlan_network_id_t *previo
         if (error != RT_EOK) publish(PORTAL_ERROR, error);
     }
     rt_base_t level = rt_hw_interrupt_disable();
-    memset(published.password, 0, sizeof(published.password));
+    erase_bytes(published.password, sizeof(published.password));
     published.ssid[0] = 0;
     published.clients = 0;
     ++published.revision;
@@ -352,7 +453,7 @@ static void stop_hotspot(epd_service_t *service, const wlan_network_id_t *previo
 
 static void run(epd_service_t *service)
 {
-    bool owns_ap = false, concurrent = false, auth_ready = false;
+    bool owns_ap = false, concurrent = false;
     wlan_network_id_t previous = {0};
     rt_err_t error = RT_EOK;
     rt_base_t level = rt_hw_interrupt_disable();
@@ -360,42 +461,22 @@ static void run(epd_service_t *service)
     rt_hw_interrupt_enable(level);
     while (!epd_service_cancelled(service) && !board_power_pending() && !system_reset_busy())
     {
+        if (!owns_ap && !hotspot_requested() && !demand_active()) break;
         if (!owns_ap && !begin_work(service))
         {
             /* The HTTP loop has closed every socket and freed its buffers.
-             * Stay registered so preparation does not see a stopping service. */
-            portal_auth_invalidate_sessions();
+             * Stay registered while demanded so preparation sees idle state. */
             level = rt_hw_interrupt_disable();
-            published.address[0] = published.url[0] = 0;
+            published.address[0] = published.url[0] = published.lan_url[0] = 0;
+            published.port = 0;
             ++published.revision;
             worker_active = false;
             rt_hw_interrupt_enable(level);
             publish(PORTAL_OFF, RT_EOK);
             epd_service_sleep_release(service);
+            if (!hotspot_requested() && !demand_active()) break;
             epd_service_wait(service, RT_WAITING_FOREVER);
             continue;
-        }
-        if (!auth_ready)
-        {
-            /* The account store is read on a worker while sleep is excluded. */
-            level = rt_hw_interrupt_disable();
-            uint32_t auth_generation = hotspot_generation;
-            rt_hw_interrupt_enable(level);
-            rt_tick_t auth_started = rt_tick_get();
-            while ((error = portal_auth_init()) == -RT_EBUSY)
-            {
-                if (epd_service_cancelled(service) || board_power_pending() || system_reset_busy())
-                { error = RT_EOK; goto done; }
-                if ((rt_tick_t)(rt_tick_get() - auth_started) >= rt_tick_from_millisecond(5000))
-                    goto done;
-                rt_thread_mdelay(100);
-            }
-            if (error != RT_EOK)
-            {
-                if (portal_auth_init_failed()) stop_failed_request(auth_generation);
-                goto done;
-            }
-            auth_ready = true;
         }
         level = rt_hw_interrupt_disable();
         bool wanted = published.hotspot_requested;
@@ -420,6 +501,7 @@ static void run(epd_service_t *service)
                 break;
             }
         }
+        if (!owns_ap && !demand_active()) break;
         if (epd_service_cancelled(service)) break;
         network_interface_snapshot_t state;
         bound_source = owns_ap ? NETWORK_WIFI_AP : NETWORK_WIFI;
@@ -432,37 +514,50 @@ static void run(epd_service_t *service)
         }
         bound_address = state.address;
         bound_mask = state.netmask;
-        char address[48], url[96];
+        char address[48];
         address_text(state.address, address, sizeof(address));
-        snprintf(url, sizeof(url), "http://%s/", address);
-        level = rt_hw_interrupt_disable();
-        published.lan = !owns_ap;
-        strcpy(published.address, address);
-        strcpy(published.url, url);
-        ++published.revision;
-        rt_hw_interrupt_enable(level);
-        publish(PORTAL_STARTING, RT_EOK);
-        portal_http_config_t config = {
-            .address = address, .netmask = state.netmask, .service = service,
-            .ready = http_ready, .keep_running = http_current,
-            .accepting = accepting_work, .keep_awake = owns_ap
-        };
+        uint16_t port = owns_ap ? PORTAL_AP_PORT : pick_lan_port();
         /* AP mode keeps the lifetime hold through radio teardown. LAN holds
          * only initialization and accepted requests, not idle listening. */
         if (!owns_ap) epd_service_sleep_release(service);
-        error = portal_http_run(&config);
+        for (unsigned attempt = 0; attempt < (owns_ap ? 1u : 4u); ++attempt)
+        {
+            char url[96];
+            format_url(address, port, url, sizeof(url));
+            level = rt_hw_interrupt_disable();
+            published.lan = !owns_ap;
+            published.port = port;
+            strcpy(published.address, address);
+            strcpy(published.url, url);
+            if (!owns_ap) strcpy(published.lan_url, url);
+            ++published.revision;
+            rt_hw_interrupt_enable(level);
+            publish(PORTAL_STARTING, RT_EOK);
+            portal_http_config_t config = {
+                .address = address, .port = port, .netmask = state.netmask, .service = service,
+                .ready = http_ready, .keep_running = http_current,
+                .accepting = accepting_work, .keep_awake = owns_ap
+            };
+            error = portal_http_run(&config);
+            if (error == -RT_EBUSY && !owns_ap && http_current() && !epd_service_cancelled(service))
+            {
+                port = pick_lan_port();
+                continue;
+            }
+            break;
+        }
         if (error != RT_EOK) break;
     }
-done:
     if (owns_ap) stop_hotspot(service, &previous, concurrent);
-    portal_auth_invalidate_sessions();
     level = rt_hw_interrupt_disable();
-    published.address[0] = published.url[0] = 0;
-    memset(published.password, 0, sizeof(published.password));
+    published.address[0] = published.url[0] = published.lan_url[0] = 0;
+    published.port = 0;
+    erase_bytes(published.password, sizeof(published.password));
     published.ssid[0] = 0;
     ++published.revision;
     rt_hw_interrupt_enable(level);
     publish(error == RT_EOK ? PORTAL_OFF : PORTAL_ERROR, error);
+    if (error == RT_EOK) rt_kprintf("portal: stopped\n");
     epd_service_sleep_release(service);
     level = rt_hw_interrupt_disable();
     worker_active = false;
@@ -487,7 +582,6 @@ static bool ui_process(epd_service_t *service, bool stopping)
     {
         storage_hold = false;
         portal_http_storage_block(false);
-        portal_auth_storage_block(false);
     }
     if (accepting_work()) epd_service_ui_request(service, 100);
     return false;
@@ -501,17 +595,11 @@ static const epd_background_t definition = {
 static rt_err_t ensure_service(void)
 {
     if (!accepting_work()) return -RT_EBUSY;
-    if (portal_auth_init_failed())
-    {
-        publish(PORTAL_ERROR, -RT_EIO);
-        return -RT_EIO;
-    }
     if (app_service_running("portal")) return RT_EOK;
     portal_settings_deinit();
     if (!portal_settings_init()) return -RT_ENOMEM;
     storage_hold = storage_changing() || storage_release_requested();
     portal_http_storage_block(storage_hold);
-    portal_auth_storage_block(storage_hold);
     publish(PORTAL_STARTING, RT_EOK);
     if (!app_service_start("portal", &definition, NULL))
     {
@@ -526,19 +614,20 @@ void portal_process(void)
 {
     portal_package_process();
     if (!accepting_work() || board_power_pending() || system_reset_blocks_apps()) return;
+    bool running = app_service_running("portal");
+    bool wanted = demand_active() || hotspot_requested();
     uint32_t now = (uint32_t)rt_tick_get();
-    if (polled && (uint32_t)(now - last_poll) < rt_tick_from_millisecond(1000)) return;
+    uint32_t poll_ms = (!running && wanted && published.phase == PORTAL_OFF) ? 200u : 1000u;
+    if (polled && (uint32_t)(now - last_poll) < rt_tick_from_millisecond(poll_ms)) return;
     polled = true;
     last_poll = now;
     if (!storage_changing() && !storage_release_requested())
     {
         storage_hold = false;
         portal_http_storage_block(false);
-        portal_auth_storage_block(false);
-        portal_auth_start();
     }
     refresh_lan();
-    if (app_service_running("portal"))
+    if (running)
     {
         if (published.hotspot_requested)
         {
@@ -555,18 +644,14 @@ void portal_process(void)
         return;
     }
     portal_settings_deinit();
-    if (portal_auth_init_failed())
-    {
-        request_hotspot(false);
-        publish(PORTAL_ERROR, -RT_EIO);
-        return;
-    }
     /* A retiring worker may have cleared the request after power_cancel().
      * Reassert it only after retirement, before the one restored start. */
     rt_base_t level = rt_hw_interrupt_disable();
     if (power_restore.restart && !power_restore.prepared) request_hotspot(true);
     rt_hw_interrupt_enable(level);
-    if (!published.lan_available && !hotspot_requested()) return;
+    bool ap_wanted = hotspot_requested();
+    bool lan_wanted = demand_active() && published.lan_available;
+    if (!lan_wanted && !ap_wanted) return;
     if (retry_after && (int32_t)(now - retry_after) < 0) return;
     retry_after = now + rt_tick_from_millisecond(5000);
     (void)ensure_service();
@@ -590,20 +675,18 @@ void portal_stop(void)
     ++hotspot_generation;
     request_hotspot(false);
     rt_hw_interrupt_enable(level);
-    /* A station listener remains available independently of the hotspot. */
+    /* A LAN listener resumes automatically only while a portal UI page is open. */
 }
 
 bool portal_release_storage(void)
 {
     storage_hold = true;
     portal_http_storage_block(true);
-    portal_auth_storage_block(true);
     bool shutdown = board_power_pending() || system_reset_busy();
     if (shutdown)
     {
         request_hotspot(false);
         if (app_service_running("portal")) app_service_stop("portal");
     }
-    return portal_auth_storage_idle() && portal_http_storage_idle() &&
-           (!shutdown || !app_service_running("portal"));
+    return portal_http_storage_idle() && (!shutdown || !app_service_running("portal"));
 }

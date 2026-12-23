@@ -20,7 +20,6 @@
     "oobe_qr_title": {"zh_cn": "手机扫码配置", "en_us": "Scan with phone"},
     "oobe_qr_nowifi": {"zh_cn": "连接 Wi-Fi 后扫码配置", "en_us": "Connect Wi-Fi to scan"},
     "oobe_connect_wifi": {"zh_cn": "连接 Wi-Fi", "en_us": "Connect Wi-Fi"},
-    "oobe_pair_code": {"zh_cn": "配对码", "en_us": "Code"},
     "oobe_guide_title": {"zh_cn": "快速上手", "en_us": "Quick guide"},
     "oobe_guide_keys": {"zh_cn": "实体按键", "en_us": "Hardware keys"},
     "oobe_guide_keys_1": {"zh_cn": "电源键：短按锁屏 · 长按开关机", "en_us": "Power: lock · hold for power menu"},
