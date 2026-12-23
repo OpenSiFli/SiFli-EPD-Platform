@@ -9,7 +9,6 @@
 #include "epd_resource_runtime.h"
 #include "app_service_internal.h"
 #include "platform/epd_app.h"
-#include "icons/ui_icons.h"
 #include "raster.h"
 #define jd_prepare wallpaper_jd_prepare
 #define jd_decomp wallpaper_jd_decomp
@@ -47,6 +46,7 @@ static owner_slot_t owners[MAX_OWNERS];
 static epd_memory_owner_t current_owner = EPD_MEMORY_OWNER_SYSTEM;
 static alloc_slot_t allocs[MAX_ALLOCS];
 static epd_memory_owner_t last_scope_parent = EPD_MEMORY_OWNER_INVALID;
+static size_t fail_alloc_above = 0;
 
 static epd_memory_owner_t owner_account_of(epd_memory_owner_t tok)
 {
@@ -107,6 +107,7 @@ void *epd_app_alloc(size_t size, epd_app_memory_t region)
 {
     (void)region;
     if (!size) return NULL;
+    if (fail_alloc_above && size >= fail_alloc_above) return NULL;
     void *p = malloc(size);
     if (!p) return NULL;
     for (unsigned i = 0; i < MAX_ALLOCS; ++i) {
@@ -423,7 +424,6 @@ static void pump_wallpaper_service(void)
 }
 
 static lv_display_t host_disp = { DISP_W, DISP_H };
-const lv_image_dsc_t ui_icon_bookshelf = {0};
 
 lv_display_t *lv_display_get_default(void) { return &host_disp; }
 int32_t lv_display_get_horizontal_resolution(lv_display_t *disp) { return disp ? disp->w : 0; }
@@ -743,6 +743,59 @@ static void test_failed_import_notifies_and_preserves(void)
     assert(count_non_system_live_allocs() == 0);
 }
 
+static bool host_allow_cover(const char *app_id)
+{
+    return app_id && (!strcmp(app_id, "calendr") || !strcmp(app_id, "music"));
+}
+
+static void test_cover_validator_blocks_books_and_purges_stale(void)
+{
+    /* Seed a stale "books" cover before validator is active (simulates legacy flash). */
+    uint8_t pixels[DISP_W * DISP_H];
+    memset(pixels, 0x22u, sizeof(pixels));
+    wallpaper_set_cover_validator(NULL);
+    current_owner = APP_GALLERY_OWNER;
+    assert(wallpaper_publish_app_cover_l8("books", pixels, DISP_W, DISP_H) == RT_EOK);
+    char src[32];
+    wallpaper_get_cover_source(src, sizeof(src));
+    assert(!strcmp(src, "books"));
+    assert(vfs_find("/flash/system/covers/books.elz4") >= 0);
+
+    /* Enabling the validator immediately purges disallowed "books" from RAM and disk. */
+    wallpaper_set_cover_validator(host_allow_cover);
+    wallpaper_get_cover_source(src, sizeof(src));
+    assert(src[0] == '\0');
+    assert(vfs_find("/flash/system/covers/books.elz4") < 0);
+
+    /* Disallowed apps cannot publish or activate covers. */
+    assert(wallpaper_publish_app_cover("books", "/sdcard/pic/a.png") == -RT_EINVAL);
+    assert(wallpaper_publish_app_cover_l8("books", pixels, DISP_W, DISP_H) == -RT_EINVAL);
+    assert(wallpaper_set_cover_source("books") == -RT_EINVAL);
+
+    /* Allowed apps ("calendr") still work normally. */
+    assert(wallpaper_publish_app_cover_l8("calendr", pixels, DISP_W, DISP_H) == RT_EOK);
+    wallpaper_get_cover_source(src, sizeof(src));
+    assert(!strcmp(src, "calendr"));
+    wallpaper_set_cover_validator(NULL);
+}
+
+static void test_oom_returns_null_no_bookshelf_fallback(void)
+{
+    /* Switch back to default built-in wallpaper. */
+    assert(wallpaper_use_default() == RT_EOK);
+    pump_wallpaper_service();
+
+    /* Simulate contiguous PSRAM allocation failure for the full-screen L8 bitmap:
+     * wallpaper_view_create MUST return NULL so epd_power triggers memory reclaim
+     * instead of displaying a fake bookshelf icon. */
+    lv_obj_t root = {0};
+    fail_alloc_above = 100000u;
+    lv_obj_t *view = wallpaper_view_create(&root);
+    fail_alloc_above = 0;
+    assert(view == NULL);
+    assert(count_non_system_live_allocs() == 0);
+}
+
 int main(void)
 {
     vfs_reset();
@@ -751,6 +804,8 @@ int main(void)
     test_use_default_and_clear_cover();
     test_tight_flash_space_fallback();
     test_failed_import_notifies_and_preserves();
+    test_cover_validator_blocks_books_and_purges_stale();
+    test_oom_returns_null_no_bookshelf_fallback();
     /* Release cached wallpaper allocations so LeakSanitizer sees zero live heap. */
     assert(wallpaper_use_default() == RT_EOK);
     pump_wallpaper_service();

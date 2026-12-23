@@ -13,6 +13,9 @@
 #include "reading_font.h"
 #include "frontlight.h"
 #include "wallpaper.h"
+#include "platform/app_catalog.h"
+#include "platform/epd_power.h"
+#include "storage.h"
 #include "epd_lock.h"
 #include "epd_locale.h"
 #include "oobe_store.h"
@@ -343,8 +346,33 @@ static void wallpaper_result_toast(bool is_cover, bool success, rt_err_t error)
     epd_app_toast(msg, 2200);
 }
 
+bool epd_app_sleep_cover_allowed(const char *app_id)
+{
+    if (!app_id || !app_id[0]) return false;
+    bool seen = false;
+    for (unsigned i = 0; i < app_catalog_count(); ++i)
+    {
+        const epd_app_entry_t *entry = app_catalog_get(i);
+        if (!entry || strcmp(entry->id, app_id) != 0) continue;
+        seen = true;
+        if (entry->sleep_cover) return true;
+        return false;
+    }
+    if (!seen && !storage_changing() && !epd_power_transitioning() && app_catalog_refresh())
+    {
+        for (unsigned i = 0; i < app_catalog_count(); ++i)
+        {
+            const epd_app_entry_t *entry = app_catalog_get(i);
+            if (entry && entry->sleep_cover && !strcmp(entry->id, app_id))
+                return true;
+        }
+    }
+    return false;
+}
+
 bool epd_app_publish_cover_file(const char *app_id, const char *path)
 {
+    if (!epd_app_sleep_cover_allowed(app_id)) return false;
     wallpaper_set_result_observer(wallpaper_result_toast);
     if (wallpaper_publish_app_cover(app_id, path) != RT_EOK) return false;
     cover_toast_pending = true;
@@ -355,6 +383,7 @@ RTM_EXPORT(epd_app_publish_cover_file);
 bool epd_app_publish_cover_l8(const char *app_id, const uint8_t *pixels,
                               uint16_t width, uint16_t height)
 {
+    if (!epd_app_sleep_cover_allowed(app_id)) return false;
     return wallpaper_publish_app_cover_l8(app_id, pixels, width, height) == RT_EOK;
 }
 RTM_EXPORT(epd_app_publish_cover_l8);
@@ -471,6 +500,7 @@ bool epd_app_publish_cover_poster(const char *app_id, const char *eyebrow,
                                   const char *footer)
 {
     if (!app_id || !app_id[0] || !headline || !headline[0]) return false;
+    if (!epd_app_sleep_cover_allowed(app_id)) return false;
     const int pw = WIDTH, ph = HEIGHT;
     size_t bytes = (size_t)pw * (size_t)ph;
     epd_memory_owner_t previous = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);

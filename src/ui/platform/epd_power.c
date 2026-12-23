@@ -20,6 +20,8 @@
 #include "frontlight.h"
 #include "reading_font.h"
 #include "wallpaper.h"
+#include "app_memory_pressure.h"
+#include "epd_resource_runtime.h"
 #include "storage.h"
 #include "platform/app_module.h"
 #include "system_reset_guard.h"
@@ -103,6 +105,8 @@ static bool standby_backoff_active(uint32_t *remaining_out)
 static epd_power_policy_t policy;
 static lv_obj_t *wallpaper;
 static uint32_t wallpaper_submission;
+static uint32_t wallpaper_reclaim_gen;
+extern bool epd_app_sleep_cover_allowed(const char *app_id);
 typedef enum { SHUTDOWN_IDLE, SHUTDOWN_WAIT, SHUTDOWN_DRAW, SHUTDOWN_DRAIN,
                SHUTDOWN_PERIPHERALS, SHUTDOWN_RETRY, SHUTDOWN_READY } shutdown_state_t;
 static shutdown_state_t shutdown_state;
@@ -152,6 +156,7 @@ rt_err_t epd_power_init(void)
     rt_err_t result = rt_event_init(&wake_event, "ui_wake", RT_IPC_FLAG_FIFO);
     if (result == RT_EOK)
     {
+        wallpaper_set_cover_validator(epd_app_sleep_cover_allowed);
         ui_run_active(true);
         initialized = true;
     }
@@ -387,6 +392,7 @@ static void resume_locked(bool user_wakeup)
         lv_obj_delete(wallpaper);
         wallpaper = NULL;
     }
+    wallpaper_reclaim_gen = 0;
     rt_base_t level = rt_hw_interrupt_disable();
     user_wakeup = resume_user_wakeup || key_wakeup;
     resume_user_wakeup = false;
@@ -592,6 +598,7 @@ rt_err_t epd_power_shutdown_prepare(void)
         if (state != POWER_ACTIVE) return -RT_EBUSY;
         files_release_storage();
         reading_fonts_release_storage();
+        wallpaper_reclaim_gen = 0;
         shutdown_started = lv_tick_get();
         shutdown_state = SHUTDOWN_WAIT;
         epd_refresh_set_maintenance(true);
@@ -687,9 +694,37 @@ rt_err_t epd_power_shutdown_prepare(void)
         wallpaper = wallpaper_view_create(lv_layer_sys());
         if (!wallpaper)
         {
-            shutdown_state = SHUTDOWN_DRAIN;
-            return -RT_EBUSY;
+            size_t need = wallpaper_view_required_bytes();
+            size_t total_need = need + 32u * 1024u;
+            size_t span = app_memory_pressure_allocation_span(need);
+            if (!wallpaper_reclaim_gen)
+            {
+                wallpaper_reclaim_gen = app_memory_pressure_allocation_failed_block(total_need, span);
+                if (wallpaper_reclaim_gen)
+                {
+                    app_memory_pressure_process("Main", false);
+                    epd_resource_runtime_ui(8);
+                    return -RT_EBUSY;
+                }
+            }
+            else
+            {
+                app_memory_pressure_process("Main", false);
+                epd_resource_runtime_ui(8);
+                app_memory_pressure_status_t ps;
+                if (app_memory_pressure_query_generation(wallpaper_reclaim_gen, &ps) && ps.pending)
+                    return -RT_EBUSY;
+                wallpaper_reclaim_gen = 0;
+                wallpaper = wallpaper_view_create(lv_layer_sys());
+            }
+            if (!wallpaper)
+            {
+                wallpaper_reclaim_gen = 0;
+                shutdown_state = SHUTDOWN_DRAIN;
+                return -RT_EBUSY;
+            }
         }
+        wallpaper_reclaim_gen = 0;
         /* Cover both application pages and the shell's power menu. */
         lv_obj_add_flag(wallpaper, LV_OBJ_FLAG_CLICKABLE);
         wallpaper_submission = epd_refresh_submission();
@@ -713,6 +748,7 @@ bool epd_power_shutdown_cancel(void)
         lv_obj_delete(wallpaper);
         wallpaper = NULL;
     }
+    wallpaper_reclaim_gen = 0;
     shutdown_state = SHUTDOWN_IDLE;
     ui_run_active(true);
     reading_font_storage_changed();
@@ -843,6 +879,7 @@ void epd_power_process(void)
             return;
         }
         manual_sleep = requested;
+        wallpaper_reclaim_gen = 0;
         state = POWER_PREPARING;
         prepare_started = lv_tick_get();
         time_parked = true;
@@ -881,12 +918,36 @@ void epd_power_process(void)
             return;
         }
         if (!epd_refresh_idle() || !board_pm_display_idle()) return;
+        wallpaper_status_t wp_status;
+        wallpaper_get_status(&wp_status);
+        if (!wp_status.ready || wp_status.busy) return;
         wallpaper = wallpaper_view_create(lv_layer_sys());
         if (!wallpaper)
         {
-            prepare_failed("wallpaper", -RT_ENOMEM);
-            return;
+            size_t need = wallpaper_view_required_bytes();
+            size_t total_need = need + 32u * 1024u;
+            size_t span = app_memory_pressure_allocation_span(need);
+            if (!wallpaper_reclaim_gen)
+            {
+                wallpaper_reclaim_gen = app_memory_pressure_allocation_failed_block(total_need, span);
+                if (wallpaper_reclaim_gen) return;
+            }
+            else
+            {
+                app_memory_pressure_status_t ps;
+                if (app_memory_pressure_query_generation(wallpaper_reclaim_gen, &ps) && ps.pending)
+                    return;
+                wallpaper_reclaim_gen = 0;
+                wallpaper = wallpaper_view_create(lv_layer_sys());
+            }
+            if (!wallpaper)
+            {
+                wallpaper_reclaim_gen = 0;
+                prepare_failed("wallpaper", -RT_ENOMEM);
+                return;
+            }
         }
+        wallpaper_reclaim_gen = 0;
         wallpaper_submission = epd_refresh_submission();
         state = POWER_DRAWING;
         epd_refresh_set_maintenance(false);

@@ -9,7 +9,6 @@
 #include "mem_section.h"
 #include "epd_activity_work.h"
 #include "epd_resource_runtime.h"
-#include "icons/ui_icons.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "src/misc/cache/instance/lv_image_header_cache.h"
 #include "../../modules/common/image/raster.h"
@@ -58,6 +57,7 @@ static unsigned display_height L2_RET_BSS_SECT(wallpaper_state);
 L2_RET_BSS_SECT_END
 static bool wallpaper_initialized;
 static wallpaper_result_cb_t result_observer;
+static wallpaper_cover_allowed_cb_t cover_validator;
 static struct
 {
     job_kind_t kind;
@@ -200,6 +200,21 @@ static bool cover_auto_activates(const char *id)
 {
     /* Apps publish sleep covers only on explicit user action. */
     return id && id[0];
+}
+
+static bool cover_source_allowed(const char *id)
+{
+    if (!cover_id_valid(id)) return false;
+    return !cover_validator || cover_validator(id);
+}
+
+static void sanitize_cover_source(void)
+{
+    if (!wallpaper_initialized || !cover_source[0] || !cover_validator) return;
+    if (cover_validator(cover_source)) return;
+    char stale[sizeof(cover_source)];
+    strcpy(stale, cover_source);
+    (void)wallpaper_clear_app_cover(stale);
 }
 
 static bool wallpaper_file_write(const char *path, const void *data, size_t size,
@@ -462,8 +477,8 @@ static bool decode_builtin_wallpaper(uint8_t *data, unsigned width, unsigned hei
 {
     size_t scratch_need = (size_t)(width + 2u) * 2u * sizeof(int16_t);
     size_t pool_bytes = BUILTIN_JPEG_POOL_BYTES >= scratch_need ? BUILTIN_JPEG_POOL_BYTES : scratch_need;
-    JDEC *jdec = epd_app_alloc(sizeof(*jdec), EPD_APP_PSRAM);
-    void *pool = jdec ? epd_app_alloc(pool_bytes, EPD_APP_PSRAM) : NULL;
+    JDEC *jdec = system_alloc(sizeof(*jdec));
+    void *pool = jdec ? system_alloc(pool_bytes) : NULL;
     if (!pool)
     {
         epd_app_free(jdec);
@@ -570,7 +585,7 @@ static bool decode_builtin_wallpaper(uint8_t *data, unsigned width, unsigned hei
  * so EPIC can overwrite the display buffer with zero alpha blending. */
 static wallpaper_bitmap_t *bitmap_create(const wallpaper_image_t *image)
 {
-    wallpaper_bitmap_t *bitmap = epd_app_alloc(sizeof(*bitmap), EPD_APP_PSRAM);
+    wallpaper_bitmap_t *bitmap = system_alloc(sizeof(*bitmap));
     if (!bitmap) return NULL;
     memset(bitmap, 0, sizeof(*bitmap));
     unsigned width = image ? display_width : DEFAULT_WALLPAPER_WIDTH;
@@ -578,7 +593,7 @@ static wallpaper_bitmap_t *bitmap_create(const wallpaper_image_t *image)
     unsigned stride = RT_ALIGN(width, 4);
     size_t bytes = (size_t)stride * height;
     size_t capacity = RT_ALIGN(bytes, 32);
-    bitmap->allocation = epd_app_alloc(capacity + 31u, EPD_APP_PSRAM);
+    bitmap->allocation = system_alloc(capacity + 31u);
     if (!bitmap->allocation) { epd_app_free(bitmap); return NULL; }
     uint8_t *data = (uint8_t *)RT_ALIGN((uintptr_t)bitmap->allocation, 32);
     memset(data, 0xFF, bytes);
@@ -1025,6 +1040,7 @@ static bool publish(epd_service_t *service, bool stopping)
     }
     state.error = job.success ? 0 : job.error;
     state.busy = false;
+    if (finished_kind == JOB_LOAD) sanitize_cover_source();
     ++state.revision;
     app_service_ui_signal(EPD_SERVICE_UI_WALLPAPER);
     image_release(job.image);
@@ -1136,6 +1152,21 @@ void wallpaper_set_result_observer(wallpaper_result_cb_t cb)
     result_observer = cb;
 }
 
+void wallpaper_set_cover_validator(wallpaper_cover_allowed_cb_t cb)
+{
+    cover_validator = cb;
+    if (wallpaper_initialized && state.ready) sanitize_cover_source();
+}
+
+size_t wallpaper_view_required_bytes(void)
+{
+    unsigned width = display_width ? display_width : DEFAULT_WALLPAPER_WIDTH;
+    unsigned height = display_height ? display_height : DEFAULT_WALLPAPER_HEIGHT;
+    unsigned stride = RT_ALIGN(width, 4);
+    size_t bytes = (size_t)stride * height;
+    return RT_ALIGN(bytes, 32) + 31u;
+}
+
 rt_err_t wallpaper_import(const char *path)
 {
     if (!path || !*path) return -RT_EINVAL;
@@ -1186,7 +1217,7 @@ rt_err_t wallpaper_set_cover_source(const char *app_id)
     if (!wallpaper_initialized || !state.ready) return -RT_EBUSY;
     if (storage_changing() || system_reset_blocks_apps()) return -RT_EBUSY;
     const char *id = (app_id && *app_id) ? app_id : "";
-    if (id[0] && !cover_id_valid(id)) return -RT_EINVAL;
+    if (id[0] && !cover_source_allowed(id)) return -RT_EINVAL;
     if (!wallpaper_file_write(COVER_SOURCE_PATH, id, strlen(id), false))
         return -RT_EIO;
     strcpy(cover_source, id);
@@ -1206,7 +1237,7 @@ rt_err_t wallpaper_set_cover_source(const char *app_id)
 
 rt_err_t wallpaper_publish_app_cover(const char *app_id, const char *image_path)
 {
-    if (!cover_id_valid(app_id) || !wallpaper_path_valid(image_path)) return -RT_EINVAL;
+    if (!cover_source_allowed(app_id) || !wallpaper_path_valid(image_path)) return -RT_EINVAL;
     if (!ensure_display_initialized()) return -RT_EBUSY;
     if (!state.ready) { if (!state.busy) (void)start(JOB_LOAD, NULL, NULL); return -RT_EBUSY; }
     return start(JOB_PUBLISH_COVER, image_path, app_id);
@@ -1215,7 +1246,7 @@ rt_err_t wallpaper_publish_app_cover(const char *app_id, const char *image_path)
 rt_err_t wallpaper_publish_app_cover_l8(const char *app_id, const uint8_t *l8_pixels,
                                         uint16_t width, uint16_t height)
 {
-    if (!cover_id_valid(app_id) || !l8_pixels || !width || !height) return -RT_EINVAL;
+    if (!cover_source_allowed(app_id) || !l8_pixels || !width || !height) return -RT_EINVAL;
     if (!ensure_display_initialized()) return -RT_EBUSY;
     if (storage_changing() || system_reset_blocks_apps()) return -RT_EBUSY;
 
@@ -1379,19 +1410,20 @@ lv_obj_t *wallpaper_view_create(lv_obj_t *parent)
     lv_obj_set_style_bg_opa(view, LV_OPA_COVER, 0);
     lv_obj_t *image = lv_image_create(view);
     if (!image) { lv_obj_delete(view); return NULL; }
+    sanitize_cover_source();
     const wallpaper_image_t *active = (cover_source[0] && selected_cover) ? selected_cover : selected;
     wallpaper_bitmap_t *bitmap = bitmap_create(active);
     if (!bitmap && active == selected_cover) bitmap = bitmap_create(selected);
-    if (bitmap)
+    if (!bitmap)
     {
-        if (!lv_obj_add_event_cb(image, view_deleted, LV_EVENT_DELETE, bitmap))
-        { epd_app_free(bitmap->allocation); epd_app_free(bitmap); lv_obj_delete(view); return NULL; }
-        lv_image_set_src(image, &bitmap->image);
-        lv_obj_set_size(image, display_width, display_height);
-        lv_image_set_inner_align(image, LV_IMAGE_ALIGN_CONTAIN);
+        lv_obj_delete(view);
+        return NULL;
     }
-    else if (selected) { lv_obj_delete(view); return NULL; }
-    else lv_image_set_src(image, &ui_icon_bookshelf);
+    if (!lv_obj_add_event_cb(image, view_deleted, LV_EVENT_DELETE, bitmap))
+    { epd_app_free(bitmap->allocation); epd_app_free(bitmap); lv_obj_delete(view); return NULL; }
+    lv_image_set_src(image, &bitmap->image);
+    lv_obj_set_size(image, display_width, display_height);
+    lv_image_set_inner_align(image, LV_IMAGE_ALIGN_CONTAIN);
     lv_obj_center(image);
     return view;
 }

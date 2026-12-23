@@ -104,10 +104,6 @@ void lv_image_cache_drop(const void *src);
     "src/misc/cache/instance/lv_image_header_cache.h": """#pragma once
 void lv_image_header_cache_drop(const void *src);
 """,
-    "icons/ui_icons.h": """#pragma once
-#include "lvgl.h"
-extern const lv_image_dsc_t ui_icon_bookshelf;
-""",
     "mem_section.h": """#pragma once
 #define L2_RET_BSS_SECT_BEGIN(x)
 #define L2_RET_BSS_SECT(x)
