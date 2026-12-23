@@ -651,6 +651,70 @@
     "books_reader_ai_speech_failed": {
       "zh_cn": "语音已中断，请重试",
       "en_us": "Speech interrupted. Try again."
+    },
+    "books_reader_ai_latest": {
+      "zh_cn": "回到底部",
+      "en_us": "Latest"
+    },
+    "books_reader_aloud_title": {
+      "zh_cn": "自动朗读",
+      "en_us": "Read Aloud"
+    },
+    "books_reader_aloud_playing": {
+      "zh_cn": "朗读中",
+      "en_us": "Reading"
+    },
+    "books_reader_aloud_buffering": {
+      "zh_cn": "缓冲中…",
+      "en_us": "Buffering..."
+    },
+    "books_reader_aloud_paused": {
+      "zh_cn": "已暂停",
+      "en_us": "Paused"
+    },
+    "books_reader_aloud_turning": {
+      "zh_cn": "自动翻页…",
+      "en_us": "Next page..."
+    },
+    "books_reader_aloud_skipping": {
+      "zh_cn": "跳过图片页…",
+      "en_us": "Skipping image..."
+    },
+    "books_reader_aloud_pause": {
+      "zh_cn": "暂停",
+      "en_us": "Pause"
+    },
+    "books_reader_aloud_resume": {
+      "zh_cn": "继续",
+      "en_us": "Resume"
+    },
+    "books_reader_aloud_timer": {
+      "zh_cn": "定时",
+      "en_us": "Timer"
+    },
+    "books_reader_aloud_timer_page": {
+      "zh_cn": "本页",
+      "en_us": "1 pg"
+    },
+    "books_reader_aloud_stopped": {
+      "zh_cn": "已停止朗读",
+      "en_us": "Read aloud stopped"
+    },
+    "books_reader_aloud_done_page": {
+      "zh_cn": "本页朗读完成",
+      "en_us": "Stopped after page"
+    },
+    "books_reader_aloud_done_timer": {
+      "zh_cn": "定时朗读已结束",
+      "en_us": "Sleep timer ended"
+    },
+    "books_reader_aloud_end_of_book": {
+      "zh_cn": "已读完本书",
+      "en_us": "End of book"
+    },
+    "books_reader_aloud_no_text": {
+      "zh_cn": "当前页无可朗读文字",
+      "en_us": "No readable text found"
     }
   }
 }

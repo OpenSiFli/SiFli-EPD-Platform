@@ -6,6 +6,7 @@
 #include "books_ui.h"
 #include "books_prefs.h"
 #include "reader_controls.h"
+#include "reader_aloud.h"
 #include "reader_marks.h"
 #include "reader_ai.h"
 #include "../common/reader/reader_ui_layout.h"
@@ -221,7 +222,9 @@ static bool page_input_move(const epd_input_event_t *events, unsigned count)
             if (movement < -(int64_t)UI_READER_PAGE_MAX) movement = -(int64_t)UI_READER_PAGE_MAX;
             if (movement > UI_READER_PAGE_MAX) movement = UI_READER_PAGE_MAX;
         }
-        if (movement) ui_reader_turn((int)movement);
+        if (movement) {
+            if (!books_aloud_turn((int)movement)) ui_reader_turn((int)movement);
+        }
         return true;
     }
 
@@ -617,7 +620,7 @@ static bool service_process(epd_service_t *service, bool stopping)
         cover_drain_waiting = false;
         open_trace_stop();
         books_command_ui_process(true);
-        if ((live_pages && !idle_stopping) || !lv_refreshing_done() || !books_ai_shutdown()) return false;
+        if ((live_pages && !idle_stopping) || !lv_refreshing_done() || !books_ai_shutdown() || !books_aloud_shutdown()) return false;
         ui_reader_shutdown();
         books_marks_close();
         document_service_shutdown();
@@ -652,10 +655,11 @@ static bool service_process(epd_service_t *service, bool stopping)
             }
         }
         cover_drain_waiting = false;
+        books_aloud_process();
         bool saved = books_flush();
         /* Completed errors allow navigation, but their RAM snapshots must not
          * be discarded by automatic idle retirement. The worker stays asleep. */
-        if (saved && !ui_bookshelf_history_failed() && books_ai_idle()) {
+        if (saved && !ui_bookshelf_history_failed() && books_ai_idle() && books_aloud_idle()) {
             idle_stopping = true;
             app_service_stop("books");
         } else if (!saved) {
@@ -670,6 +674,7 @@ static bool service_process(epd_service_t *service, bool stopping)
     process_navigation();
     books_menu_process();
     books_process();
+    books_aloud_process();
     open_trace_mark(OPEN_UI_DONE);
     return false;
 }
@@ -815,7 +820,6 @@ static void books_page_build(books_page_t *page)
 static void books_page_resume(books_page_t *page)
 {
     current = page;
-    if (lv_refreshing_done()) books_scale_refresh();
     if (page->id == UI_PAGE_READER) {
         open_trace.screen = page->screen;
         reader_foreground();
@@ -823,6 +827,7 @@ static void books_page_resume(books_page_t *page)
     }
     else
     {
+        if (lv_refreshing_done()) books_scale_refresh();
         epd_app_header_refresh(page->screen);
         bookshelf_resume();
     }

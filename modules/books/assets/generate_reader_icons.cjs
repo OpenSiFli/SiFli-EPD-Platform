@@ -19,6 +19,7 @@ const shapes = [
  '<path d="m9 4 8 8-8 8"/>',
  '<path d="M21 4v6h-6M3 20v-6h6M3.5 9a9 9 0 0 1 15-5L21 7M3 17l2.5 3a9 9 0 0 0 15-5"/>'
 ];
+const invertedIndices = new Set([1, 12, 14]);
 (async()=>{
  let c='#include "reader_icons.h"\n';
  for(let n=0;n<shapes.length;n++){
@@ -30,7 +31,15 @@ const shapes = [
   c+=`static const uint8_t pixels_${n}[]={\n`;
   for(let i=0;i<data.length;i+=24)c+=' '+[...data.subarray(i,i+24)].join(',')+',\n';
   c+=`};\nstatic const lv_image_dsc_t icon_${n}={.header={.magic=LV_IMAGE_HEADER_MAGIC,.cf=LV_COLOR_FORMAT_I4,.w=48,.h=48,.stride=24},.data_size=sizeof(pixels_${n}),.data=pixels_${n}};\n`;
+  if(invertedIndices.has(n)){
+   const inv=Buffer.from(data);
+   for(let i=0;i<16;i++){inv[i*4]=255;inv[i*4+1]=255;inv[i*4+2]=255;inv[i*4+3]=i*17;}
+   c+=`static const uint8_t pixels_${n}_inv[]={\n`;
+   for(let i=0;i<inv.length;i+=24)c+=' '+[...inv.subarray(i,i+24)].join(',')+',\n';
+   c+=`};\nstatic const lv_image_dsc_t icon_${n}_inv={.header={.magic=LV_IMAGE_HEADER_MAGIC,.cf=LV_COLOR_FORMAT_I4,.w=48,.h=48,.stride=24},.data_size=sizeof(pixels_${n}_inv),.data=pixels_${n}_inv};\n`;
+  }
  }
  c+='const lv_image_dsc_t *book_icon_source(book_icon_t icon){\n static const lv_image_dsc_t *const icons[]={'+shapes.map((_,i)=>'&icon_'+i).join(',')+'};\n return (unsigned)icon<BOOK_ICON_COUNT?icons[icon]:NULL;\n}\n';
+ c+='const lv_image_dsc_t *book_icon_source_inverted(book_icon_t icon, bool inverted){\n static const lv_image_dsc_t *const inv[]={'+shapes.map((_,i)=>invertedIndices.has(i)?'&icon_'+i+'_inv':'NULL').join(',')+'};\n if(inverted && (unsigned)icon<BOOK_ICON_COUNT && inv[icon]) return inv[icon];\n return book_icon_source(icon);\n}\n';
  fs.writeFileSync(path.join(__dirname,'../reader_icons.c'),c);
 })();

@@ -10,11 +10,13 @@ cwd = GetCurrentDir()
 GetCurrentEnv().Append(CCFLAGS=' -O2 -ffunction-sections -fdata-sections',
     LINKFLAGS=' -Wl,--gc-sections')
 objects = DefineGroup('books', Glob('*.c'), depend=[''],
-                      CPPPATH=[cwd], CPPDEFINES=['BUILD_DLMODULE', 'HAVE_CCONFIG_H'])
+                      CPPPATH=[cwd, os.path.join(cwd, '..', 'ai_demo', 'src')],
+                      CPPDEFINES=['BUILD_DLMODULE', 'HAVE_CCONFIG_H'])
 objects += DefineGroup('book_document', Glob('document/document_view.c'), depend=[''], CPPPATH=[cwd])
 speech_env = GetCurrentEnv().Clone()
 speech_env.Append(CPPPATH=[cwd + '/../common/markdown'])
 objects += speech_env.Object('reader_speech.o', os.path.join(cwd, '..', 'ai_demo', 'src', 'chat_speech.c'))
+objects += speech_env.Object('reader_markdown.o', os.path.join(cwd, '..', 'ai_demo', 'src', 'chat_markdown.c'))
 objects += SConscript(os.path.join(cwd, '..', 'common', 'markdown', 'SConscript'),
                       variant_dir=os.path.join(cwd, 'output', 'markdown'), duplicate=0)
 objects += SConscript(os.path.join(cwd, '..', 'common', 'reader', 'SConscript'),

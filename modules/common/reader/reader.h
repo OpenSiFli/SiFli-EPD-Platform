@@ -62,6 +62,16 @@ bool epd_reader_open(const reader_options_t *options);
 const reader_view_t *epd_reader_get(void);
 /* Copy the bound page's text; never includes a prepared but unpublished page. */
 bool epd_reader_page_text(char *text, size_t capacity);
+typedef struct {
+    bool ready;         /* true if the immediately-next page is laid out (or EOF confirmed) */
+    bool eof;           /* true if the bound page is the end of the book */
+    bool full_picture;  /* true if the next page is a full-screen image page */
+    bool pixels_ready;  /* true if the next page's bitmap is already pre-rendered */
+} epd_reader_next_page_t;
+/* Nonblocking UI-thread query for the immediately-following page's text
+ * (same chapter or preloaded next chapter). Returns true when ready for the
+ * currently bound page; copies raw text when !out->eof && !out->full_picture. */
+bool epd_reader_next_page_text(char *text, size_t capacity, epd_reader_next_page_t *out);
 bool epd_reader_page_excerpt(char *text, size_t capacity);
 bool epd_reader_active(void);
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
@@ -72,6 +82,14 @@ reader_work_t epd_reader_step(uint32_t budget_ms, bool foreground, bool commit);
 /* Pause optional preparation without cancelling submitted work or clearing
  * caches. First-page/seek preparation and explicit save remain available. */
 void epd_reader_background_pause(bool paused);
+/* Prioritize text-only layout of the single immediately-next page (same chapter
+ * or next chapter) without allocating speculative pixel frames, so continuous
+ * TTS playback can prefetch across pages even under active audio/TTS memory load. */
+void epd_reader_aloud_prefetch(bool active);
+/* Keep reader memory lean during active auto-read aloud: retain only the
+ * displayed page plus a single reusable spare pixel buffer, trimming idle
+ * cached frames and retired backward chapter contexts promptly. */
+void epd_reader_aloud_active(bool active);
 void epd_reader_pagination_request(bool active);
 /* Application lifecycle. Suspend all preparation while preserving the bound
  * bitmap and latest queued intent. Resume/close wakes the independent worker. */

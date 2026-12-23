@@ -3,6 +3,7 @@
 #include "books_ui.h"
 #include "books_prefs.h"
 #include "reader_controls.h"
+#include "reader_aloud.h"
 #include "src/widgets/image/lv_image_private.h"
 #include "reader_ai.h"
 #include "../common/reader/reader.h"
@@ -440,6 +441,7 @@ void reader_start(lv_obj_t *screen)
     reader_view_touch_reset(&reader_gesture);
     reader_page_live = true;
     reader_resume_pending = false;
+    current->reader_landscape = books_prefs_get()->reader_landscape != 0;
     const ui_reader_view_t *reading = ui_reader_view();
     if (!reading->ready && !reading->error[0]) {
         /* Loading feedback is part of the first screen submission. */
@@ -459,13 +461,21 @@ void reader_start(lv_obj_t *screen)
 
 void reader_foreground(void)
 {
-    if (current->reader_landscape) epd_app_reader_landscape(current->screen, true);
+    if (current->reader_landscape && !epd_app_reader_landscape(current->screen, true)) {
+        current->reader_landscape = false;
+        books_prefs_set_landscape(false);
+    }
+    lv_obj_update_layout(current->screen);
+    if (reader_viewport_matches() &&
+        (lv_refreshing_done() || current->content_area.x2 <= 0))
+        books_scale_refresh();
     reader_resume();
 }
 
 void reader_pause(void)
 {
     epd_app_defer_first_frame(current->screen, false);
+    books_aloud_stop();
     books_menu_pause();
     epd_reader_suspend(true);
     ui_reader_background_pause(true);
@@ -488,6 +498,7 @@ void reader_stop(void)
     epd_app_reader_landscape(current->screen, false);
     reader_entry_unwatch();
     epd_app_defer_first_frame(current->screen, false);
+    books_aloud_stop();
     books_menu_close();
     epd_reader_suspend(true);
     ui_reader_background_pause(true);
@@ -505,9 +516,13 @@ bool reader_action(int *request, bool *opened)
     if (launcher_current_page() != UI_PAGE_READER) return false;
     if ((current->reader_rotating || current->reader_rotate_pending) &&
         *request != NAV_BACK && *request != POPUP_CLOSE) return true;
+    if (books_aloud_action(*request)) return true;
     if (books_menu_action(*request)) return true;
     if (*request == READER_PREVIOUS || *request == READER_NEXT) {
-        if (!current->reader_panel) ui_reader_turn(*request == READER_PREVIOUS ? -1 : 1);
+        if (!current->reader_panel) {
+            int dir = *request == READER_PREVIOUS ? -1 : 1;
+            if (!books_aloud_turn(dir)) ui_reader_turn(dir);
+        }
         return true;
     }
     return false;
@@ -756,7 +771,10 @@ bool books_reader_request_rotation(bool landscape)
         !reader_viewport_matches() || !ui_reader_view()->ready || ui_reader_view()->error_code ||
         ui_reader_waiting() || ui_reader_settings_changed() || books_menu_font_pending()) return false;
     current->reader_rotate_pending = landscape != current->reader_landscape;
-    if (current->reader_rotate_pending) epd_service_ui_request(books_service, 0);
+    if (current->reader_rotate_pending) {
+        books_aloud_suspend_for_rotation();
+        epd_service_ui_request(books_service, 0);
+    }
     return true;
 }
 
@@ -777,6 +795,7 @@ static void reader_rotate(void)
         books_menu_close(); popup_show(BOOKS_NOTICE_PAGE, READER_ERROR_NONE, RT_EOK);
         return;
     }
+    books_prefs_set_landscape(wide);
     current->reader_rotating = true;
     current->reader_has_content = false;
     reader_view_touch_reset(&reader_gesture);
@@ -795,7 +814,13 @@ void books_process(void)
             ui_reader_step(0, false, false);
             return;
         }
-        if (idle && pending_page == NAV_IDLE) reader_rotate();
+        if (idle && pending_page == NAV_IDLE) {
+            if (current->reader_rotate_pending && !books_aloud_rotation_ready()) {
+                if (books_service) epd_service_ui_request(books_service, 40);
+            } else {
+                reader_rotate();
+            }
+        }
     }
     if (idle) ui_bookshelf_resources_refresh();
     bool can_render = idle || epd_app_refresh_can_prepare();
@@ -808,8 +833,13 @@ void books_process(void)
     bool other_modal = epd_reader_note_visible() || (current && current->foreground &&
         current->popup && !lv_obj_has_flag(current->popup, LV_OBJ_FLAG_HIDDEN));
     bool modal = menu_active || other_modal;
-    ui_reader_background_pause(!current || !current->foreground || other_modal ||
-        (menu_active && !books_menu_pagination_active()) || books_menu_font_pending());
+    bool aloud_paused = books_aloud_speaking();
+    bool bg_paused = !current || !current->foreground || other_modal ||
+        (menu_active && !books_menu_pagination_active()) || books_menu_font_pending() ||
+        aloud_paused;
+    ui_reader_aloud_active(books_aloud_lean_mode());
+    ui_reader_aloud_prefetch(!bg_paused && books_aloud_need_next());
+    ui_reader_background_pause(bg_paused);
     if (!reader_session || !reader_page_live) {
         refresh_pending = refresh_busy = false; refresh_page = 0;
         submit_trace.active = false;
@@ -1780,7 +1810,7 @@ void books_scale_refresh(void)
     {
         reader_geometry_t area = reader_geometry();
         int width = area.width;
-        reader_resume_prepare();
+        if (lv_refreshing_done()) reader_resume_prepare();
         const ui_reader_view_t *reading = ui_reader_view();
         epd_app_back_button_layout(current->back, epd_ui_px(24), area.top / 2);
         reader_view_touch_controls(current->back);
@@ -1791,7 +1821,7 @@ void books_scale_refresh(void)
         int chapter_x = width / 2 + 22;
         reader_ui_label(current->reader_chapter, chapter_x, header_y, width - chapter_x - 24, EPD_FONT_CAPTION);
         lv_label_set_long_mode(current->reader_chapter, LV_LABEL_LONG_DOT);
-        if (!epd_reader_full_picture() || current->reader_rotating)
+        if ((!epd_reader_full_picture() && !ui_reader_preview_active()) || current->reader_rotating)
             reader_ui_rect(current->reader_body, reading->margin, area.top,
                            width - 2 * reading->margin, area.bottom - area.top);
         lv_obj_t *track = lv_obj_get_parent(current->reader_progress);

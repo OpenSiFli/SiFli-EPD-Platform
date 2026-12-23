@@ -3,11 +3,14 @@
 #include "storage.h"
 #include "storage_file.h"
 #include <fcntl.h>
+#include <stddef.h>
 #include <unistd.h>
 #include <string.h>
 
 #define BOOKS_PREFS_MAGIC   0x42505246u /* "BPRF" */
-#define BOOKS_PREFS_VERSION 2u
+#define BOOKS_PREFS_VERSION 3u
+
+_Static_assert(offsetof(books_prefs_t, pinned_hashes) == 16u, "books_prefs_t v2 layout compatibility");
 
 static books_prefs_t g_prefs;
 static bool g_prefs_loaded;
@@ -56,7 +59,8 @@ static void books_prefs_load(void)
     if (fd >= 0)
     {
         if (read(fd, &tmp, sizeof(tmp)) == (int)sizeof(tmp) &&
-            tmp.magic == BOOKS_PREFS_MAGIC && tmp.version == BOOKS_PREFS_VERSION)
+            tmp.magic == BOOKS_PREFS_MAGIC &&
+            (tmp.version == BOOKS_PREFS_VERSION || tmp.version == 2u))
         {
             if (tmp.shelf_view <= BOOKS_VIEW_LIST) g_prefs.shelf_view = tmp.shelf_view;
             if (tmp.shelf_sort < BOOKS_SORT_COUNT) g_prefs.shelf_sort = tmp.shelf_sort;
@@ -64,6 +68,7 @@ static void books_prefs_load(void)
             g_prefs.key_swap = tmp.key_swap ? 1u : 0u;
             if (tmp.chrome_mode <= BOOKS_CHROME_PURE) g_prefs.chrome_mode = tmp.chrome_mode;
             g_prefs.pinned_count = tmp.pinned_count <= BOOKS_PIN_MAX ? tmp.pinned_count : BOOKS_PIN_MAX;
+            if (tmp.version >= 3u) g_prefs.reader_landscape = tmp.reader_landscape ? 1u : 0u;
             memcpy(g_prefs.pinned_hashes, tmp.pinned_hashes, sizeof(g_prefs.pinned_hashes));
         }
         close(fd);
@@ -129,6 +134,15 @@ void books_prefs_set_chrome(uint8_t mode)
     books_prefs_load();
     if (mode > BOOKS_CHROME_PURE || g_prefs.chrome_mode == mode) return;
     g_prefs.chrome_mode = mode;
+    g_prefs_dirty = true;
+}
+
+void books_prefs_set_landscape(bool landscape)
+{
+    books_prefs_load();
+    uint8_t v = landscape ? 1u : 0u;
+    if (g_prefs.reader_landscape == v) return;
+    g_prefs.reader_landscape = v;
     g_prefs_dirty = true;
 }
 

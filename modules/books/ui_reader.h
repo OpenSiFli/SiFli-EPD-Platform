@@ -52,6 +52,8 @@ ui_reader_work_t ui_reader_step(uint32_t budget_ms, bool foreground, bool commit
 /* Keep the visible page/cache and submitted work while suspending optional
  * layout, glyph/image preparation and automatic index checkpoints. */
 void ui_reader_background_pause(bool paused);
+void ui_reader_aloud_prefetch(bool active);
+void ui_reader_aloud_active(bool active);
 /* Cancel a queued seek while retaining the last visible page or restore anchor. */
 void ui_reader_cancel_pending(void);
 void ui_reader_seek(unsigned page);

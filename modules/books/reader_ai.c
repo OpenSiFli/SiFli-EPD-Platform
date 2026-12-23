@@ -29,7 +29,7 @@ static struct {
 } *chat;
 static void lock(void) { rt_mutex_take(chat->mutex, RT_WAITING_FOREVER); }
 static void unlock(void) { rt_mutex_release(chat->mutex); }
-static void changed(void) { ++chat->view.revision; epd_service_ui_request(chat->parent, 300); }
+static void changed(void) { ++chat->view.revision; epd_service_ui_request(chat->parent, 0); }
 static bool text_ends_sentence(const char *s, size_t n)
 {
     if (!s || !n) return false;
@@ -48,7 +48,7 @@ static bool text_ends_sentence(const char *s, size_t n)
 static void changed_stream(const char *chunk, size_t size)
 {
     ++chat->view.revision;
-    epd_service_ui_request(chat->parent, text_ends_sentence(chunk, size) ? 250 : 550);
+    epd_service_ui_request(chat->parent, text_ends_sentence(chunk, size) ? 200 : 350);
 }
 static void network_settle_locked(epd_service_t *owner)
 {
@@ -360,7 +360,8 @@ bool books_ai_send(const char *question)
     if(!chat || !question || !*question || strlen(question)>=BOOK_AI_DRAFT)return false;
     lock();
     if(chat->view.busy){unlock();return false;}
-    if(!chat->view.authorized || !app_work_acquire(&chat->network_work,chat->network)){
+    bool work_held = chat->network_work.service == chat->network;
+    if(!chat->view.authorized || (!work_held && !app_work_acquire(&chat->network_work,chat->network))){
         chat->view.error=chat->view.authorized?EPD_AI_BUSY:EPD_AI_UNAUTHORIZED;
         chat->view.status=BOOK_AI_FAILED;changed();unlock();return false;
     }
@@ -394,7 +395,7 @@ bool books_ai_retry(void)
     lock();
     if(chat->view.busy || !chat->view.count || !chat->view.authorized || !chat->network ||
        (chat->view.status!=BOOK_AI_FAILED && chat->view.status!=BOOK_AI_STOPPED) ||
-       !app_work_acquire(&chat->network_work,chat->network)){unlock();return false;}
+       (chat->network_work.service!=chat->network && !app_work_acquire(&chat->network_work,chat->network))){unlock();return false;}
     book_ai_turn_t *t=&chat->turns[chat->view.count-1];
     t->id=++chat->next_id;t->bytes=0;t->answer[0]=0;t->finished=false;
     chat->view.busy=true;chat->view.status=BOOK_AI_WAITING;

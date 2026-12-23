@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "ui_reader.h"
+#include "books_prefs.h"
 #include "ui_bookshelf_data.h"
 #include "document/document_view.h"
 #include "../common/reader/reader.h"
@@ -127,6 +128,10 @@ static bool entry_source_valid(const bookshelf_item_t *file, const book_file_ver
     return file->format != DOCUMENT_SPLIT_EPUB ||
         book_file_version(file->path).storage == version->storage;
 }
+static reader_geometry_t entry_geometry(void)
+{
+    return reader_geometry_for(books_prefs_get()->reader_landscape != 0);
+}
 static bool entry_matches(const reader_entry_t *entry, const ui_bookshelf_book_t *book)
 {
     if (!entry->bitmap.memory || strcmp(entry->file.path, book->file.path) ||
@@ -140,7 +145,7 @@ static bool entry_matches(const reader_entry_t *entry, const ui_bookshelf_book_t
         entry->font_revision != epd_app_reading_font_revision()) return false;
     uint32_t fingerprint;
     if (!epd_reader_font_fingerprint(entry->font_id, &fingerprint) || fingerprint != entry->font_fingerprint) return false;
-    reader_geometry_t area = reader_geometry();
+    reader_geometry_t area = entry_geometry();
     if (area.width != entry->area.width || area.top != entry->area.top || area.bottom != entry->area.bottom)
         return false;
     for (unsigned i = UI_SETTING_FONT_SIZE; i <= UI_SETTING_ENCODING; ++i)
@@ -261,7 +266,7 @@ bool ui_reader_open(unsigned book)
     entry_store_allow_write(false);
     opening = true;
     first_frame = false;
-    reader_geometry_t area = reader_geometry();
+    reader_geometry_t area = entry_geometry();
     snprintf(loading_title, sizeof(loading_title), "%s", item->file.name);
     loading = (ui_reader_view_t){0};
     loading.title = loading_title; loading.text = "";
@@ -370,6 +375,8 @@ ui_reader_work_t ui_reader_step(uint32_t budget, bool foreground, bool commit)
     return document_view_step(budget, foreground, commit);
 }
 void ui_reader_background_pause(bool paused) { epd_reader_background_pause(paused); }
+void ui_reader_aloud_prefetch(bool active) { epd_reader_aloud_prefetch(active); }
+void ui_reader_aloud_active(bool active) { epd_reader_aloud_active(active); }
 void ui_reader_cancel_pending(void) { if (!opening) document_view_cancel_pending(); }
 void ui_reader_seek(unsigned page) { entry_store_allow_write(false); if (!opening) document_view_seek(page); }
 void ui_reader_turn(int direction) { entry_store_allow_write(false); if (!opening) epd_reader_turn(direction); }

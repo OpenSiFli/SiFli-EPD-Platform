@@ -142,7 +142,7 @@ void ui_reader_cache_preload(unsigned first, unsigned count)
         for (unsigned i = 0; i < ENTRY_SLOTS; ++i) if (entry_matches(&entries[i], book)) { resident = true; break; }
         if (resident) continue;
         reader_entry_t entry = {0}; entry.file = book->file; entry.source = book->position.source;
-        entry.font_id = epd_app_reading_font_id(); entry.area = reader_geometry();
+        entry.font_id = epd_app_reading_font_id(); entry.area = entry_geometry();
         for (unsigned i = UI_SETTING_FONT_SIZE; i <= UI_SETTING_ENCODING; ++i)
             entry.settings[i - UI_SETTING_FONT_SIZE] = ui_settings_index(i);
         int width = entry.area.width - 2 * (int)ui_reading_margin_px(entry.settings[UI_SETTING_MARGIN - UI_SETTING_FONT_SIZE]);

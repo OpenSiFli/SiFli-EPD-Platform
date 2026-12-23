@@ -41,6 +41,7 @@ typedef struct {
     uint8_t key_swap;
     uint8_t chrome_mode;
     uint8_t pinned_count;
+    uint8_t reader_landscape;
     uint64_t pinned_hashes[BOOKS_PIN_MAX];
 } books_prefs_t;
 
@@ -50,6 +51,7 @@ void books_prefs_set_sort(uint8_t sort);
 void books_prefs_set_tap_zone(uint8_t zone);
 void books_prefs_set_key_swap(bool swap);
 void books_prefs_set_chrome(uint8_t mode);
+void books_prefs_set_landscape(bool landscape);
 void books_prefs_flush(void);
 int books_prefs_pin_rank(const char *path);
 bool books_prefs_is_pinned(const char *path);

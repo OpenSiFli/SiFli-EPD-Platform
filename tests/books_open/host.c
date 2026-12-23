@@ -153,6 +153,10 @@ typedef struct { bool pending; } app_memory_pressure_status_t;
 static app_memory_pressure_status_t app_memory_pressure_query(void) { return (app_memory_pressure_status_t){memory_pressure}; }
 static bool fail_open, waiting, settings_changed;
 static reader_geometry_t host_area = {684, 54, 1168};
+static reader_geometry_t host_landscape_area = {1216, 56, 636};
+typedef struct { uint8_t reader_landscape; } books_prefs_t;
+static books_prefs_t host_prefs;
+static const books_prefs_t *books_prefs_get(void) { return &host_prefs; }
 static uint8_t frame_pixels[16384];
 static lv_image_dsc_t frame = {{LV_IMAGE_HEADER_MAGIC,LV_COLOR_FORMAT_L8,128,128,128},16384,frame_pixels};
 void ui_reader_close(void);
@@ -186,6 +190,7 @@ static unsigned epd_app_reading_font_id(void) { return font_id; }
 static unsigned epd_app_reading_font_revision(void) { return font_revision; }
 static unsigned ui_settings_index(unsigned index) { return settings[index]; }
 static reader_geometry_t reader_geometry(void) { return host_area; }
+static reader_geometry_t reader_geometry_for(bool landscape) { return landscape ? host_landscape_area : host_area; }
 static const lv_font_t *epd_app_font_role(int role) { (void)role; return &font; }
 static lv_obj_t *lv_obj_get_child(lv_obj_t *obj, unsigned index) { return index < obj->count ? obj->children[index] : NULL; }
 static bool lv_obj_check_type(lv_obj_t *obj, const int *type) { (void)type; return obj->image; }
@@ -233,6 +238,8 @@ static bool document_view_save(void) { return true; }
 static bool document_view_reflow(void) { return true; }
 static ui_reader_work_t document_view_step(uint32_t budget,bool foreground,bool commit) { (void)budget;(void)foreground;(void)commit;return UI_READER_WORK_IDLE; }
 static void epd_reader_background_pause(bool paused) { (void)paused; }
+static void epd_reader_aloud_prefetch(bool active) { (void)active; }
+static void epd_reader_aloud_active(bool active) { (void)active; }
 static void document_view_cancel_pending(void) {}
 static void document_view_seek(unsigned page) { (void)page; ++turns; }
 static void epd_reader_turn(int direction) { (void)direction; ++turns; }
@@ -762,6 +769,31 @@ static void disk_budget_entry_test(void) {
     CHECK(!after.active && !after.reserved && !after.deferred);
     puts("PASS real entry read lease survives common-budget eviction; preview completes and disk obligations drain");
 }
+static void landscape_reopen_entry_test(void) {
+    reader_geometry_t saved_area = host_area;
+    ui_reader_shutdown();
+    host_area = host_landscape_area;
+    host_prefs.reader_landscape = 1;
+    publish(0);
+    /* Returning to portrait bookshelf/home keeps landscape preference active. */
+    host_area = saved_area;
+    CHECK(ui_reader_open(0) && ui_reader_preview_active());
+    CHECK(ui_reader_view()->top == host_landscape_area.top &&
+          ui_reader_view()->bottom == host_landscape_area.bottom);
+    CHECK(ui_reader_bind(&host_body));
+    /* Cold restart (RAM cleared): disk preload from portrait screen restores landscape preview. */
+    ui_reader_shutdown();
+    CHECK(!live_allocations);
+    ui_reader_cache_preload(0, 1); drain();
+    CHECK(ui_reader_open(0) && ui_reader_preview_active());
+    CHECK(ui_reader_bind(&host_body));
+    /* Switching preference back to portrait rejects the landscape cache entry. */
+    host_prefs.reader_landscape = 0;
+    CHECK(ui_reader_open(0) && !ui_reader_preview_active());
+    ui_reader_shutdown();
+    host_area = saved_area;
+    puts("PASS landscape preference matches resident and durable landscape previews from portrait screen");
+}
 int main(void) {
     CHECK(storage_mkdirs(STORAGE_FLASH_ROOT "/system") && cold_budget_init()==RT_EOK);
     manager_setup();
@@ -838,5 +870,6 @@ int main(void) {
     activity_admission=1;
     puts("PASS queued entry admission waits without I/O; cancellation bypasses admission and drains TASKS exactly once");
     disk_budget_entry_test();
+    landscape_reopen_entry_test();
     return 0;
 }
