@@ -9,7 +9,7 @@
 /* SDK local-name limit in UTF-8 bytes, excluding the terminating NUL. */
 #define DEVICE_IDENTITY_NAME_MAX MAX_FRIENDLY_NAME_LEN
 #define DEVICE_IDENTITY_NAME_CAPACITY (DEVICE_IDENTITY_NAME_MAX + 1)
-#define DEVICE_IDENTITY_DEFAULT_NAME "RT-EPD-Reader"
+#define DEVICE_IDENTITY_DEFAULT_NAME "SiFli Bloom E-Ink"
 
 #ifdef __cplusplus
 extern "C" {

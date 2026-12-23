@@ -465,9 +465,9 @@ static const char *frontlight_mode_name(frontlight_mode_t mode);
 static void hero_settings_update(settings_page_t *view)
 {
     if (!view || !view->hero_card) return;
-    char dev_name[DEVICE_IDENTITY_NAME_CAPACITY] = "Bloom E-Ink";
+    char dev_name[DEVICE_IDENTITY_NAME_CAPACITY] = DEVICE_IDENTITY_DEFAULT_NAME;
     device_identity_get_name(dev_name, sizeof(dev_name));
-    if (!dev_name[0]) strcpy(dev_name, "Bloom E-Ink");
+    if (!dev_name[0]) strcpy(dev_name, DEVICE_IDENTITY_DEFAULT_NAME);
     text_update(view->hero_name, dev_name);
 
     storage_info_t sinfo = {0};
