@@ -44,8 +44,16 @@
 #else
 static inline bool wlan_radio_bus_active(void) { return false; }
 #endif
+#include "../../battery/battery.h"
+static inline bool epd_thermal_load_active(void)
+{
+    return battery_is_charging() || wlan_radio_bus_active();
+}
 #define EPD_SCAN_DVFS 1
 #endif
+#endif
+#ifndef EPD_SCAN_DVFS
+static inline bool epd_thermal_load_active(void) { return false; }
 #endif
 
 #define DBG_LEVEL DBG_ERROR
@@ -62,6 +70,8 @@ static inline bool wlan_radio_bus_active(void) { return false; }
 #define PIPE_IDLE_SUBFRAMES 90u /* < PIPE_EPOCHS so idle watchdog always retires before epoch wrap */
 #define EPD_DEPOL_THRESHOLD_DEFAULT 16u
 #define EPD_POLISH_HALF_DEFAULT 0u /* 0 = auto vendor GC16 0xFF zero-DC polish (18B/18W @ 21-38C) */
+#define EPD_AUTO_GL16_UI_ERASE_MIN 4096u     /* ~0.5% screen: UI page switch / modal close -> Mode 5 GL16 */
+#define EPD_AUTO_GL16_READER_ERASE_MIN 16384u /* Truly sparse chapter-end / post-cover page exposing large blank white */
 #define PIPE_SHADOW_BANDS (PANEL_WIDTH / 32u)
 #define PIPE_TILE_COLS ((PANEL_HEIGHT + 31u) / 32u)
 #define PIPE_TILE_COUNT (PIPE_SHADOW_BANDS * PIPE_TILE_COLS)
@@ -195,9 +205,10 @@ static void dvfs_restore_high(void)
 #endif
 static bool direct_active;
 static int32_t direct_changed;
-static int tsen_last_raw_c = 28;
-static int tsen_ambient_c = 28;
-static bool tsen_valid, temp_manual_override;
+static int tsen_last_raw_c = 22;
+static int tsen_ambient_c = 22;
+static bool tsen_valid, tsen_attempted, temp_manual_override;
+static volatile bool tsen_sampling;
 static rt_tick_t tsen_sampled_at;
 static uint32_t lut[HAL_LCDC_LOOKUP_TABLE_SIZE >> 2];
 static struct rt_semaphore finished;
@@ -235,6 +246,9 @@ static uint8_t polish_active_half;
 static uint32_t polish_phase_start;
 static uint32_t fast_depol_budget;
 static uint32_t fast_depol_threshold = EPD_DEPOL_THRESHOLD_DEFAULT;
+static bool auto_gl16_enabled = true;
+static uint32_t auto_gl16_hits;
+static uint32_t last_erased_white, last_drawn_dark;
 static EpdDrawMode prepared_mode;
 static struct { const void *pixels; uint32_t stride; bool first, last; } chunk;
 extern void BSP_EPD_BusIdle(void);
@@ -288,36 +302,62 @@ static void stats_finish_request(bool success)
     rt_hw_interrupt_enable(level);
 }
 
+static int epd_estimate_ambient_temp(int raw, bool post_deep_sleep, bool thermal_load)
+{
+    /* Bias ~half a 3 C temp zone cooler so SoC/Wi-Fi/charging self-heating never
+     * selects a shorter warm-zone waveform and under-drives black-to-white erase. */
+    int boot_off = thermal_load ? 7 : 4;
+    int cool_off = thermal_load ? 9 : 6;
+    int warm_off = thermal_load ? 12 : 10;
+    if (!tsen_valid)
+    {
+        tsen_ambient_c = raw - boot_off;
+        tsen_valid = true;
+    }
+    else if (post_deep_sleep)
+    {
+        if (raw - boot_off < tsen_ambient_c)
+            tsen_ambient_c = raw - boot_off;
+        else if (raw - warm_off > tsen_ambient_c)
+            tsen_ambient_c = raw - warm_off;
+    }
+    else
+    {
+        if (raw - cool_off < tsen_ambient_c)
+            tsen_ambient_c = raw - cool_off;
+        else if (raw - warm_off > tsen_ambient_c)
+            tsen_ambient_c = raw - warm_off;
+    }
+    return tsen_ambient_c;
+}
+
 static void epd_sample_ambient_temp(bool post_deep_sleep)
 {
 #ifdef HAL_TSEN_MODULE_ENABLED
     rt_tick_t now = rt_tick_get();
-    if (tsen_valid &&
-        (rt_tick_t)(now - tsen_sampled_at) < rt_tick_from_millisecond(60000u))
+    uint32_t retry_ms = tsen_valid ? 60000u : 300000u;
+    if ((tsen_valid || tsen_attempted) &&
+        (rt_tick_t)(now - tsen_sampled_at) < rt_tick_from_millisecond(retry_ms))
         return;
+    if (tsen_sampling) return;
+    tsen_sampling = true;
+    tsen_attempted = true;
+    tsen_sampled_at = now;
     TSEN_HandleTypeDef htsen;
     memset(&htsen, 0, sizeof(htsen));
     htsen.Instance = hwp_tsen;
-    if (HAL_TSEN_Init(&htsen) != HAL_OK) return;
+    if (HAL_TSEN_Init(&htsen) != HAL_OK)
+    {
+        tsen_sampling = false;
+        return;
+    }
     int raw = HAL_TSEN_Read(&htsen);
     HAL_TSEN_DeInit(&htsen);
-    if (raw <= -30 || raw >= 85) return;
+    tsen_sampling = false;
     tsen_last_raw_c = raw;
-    tsen_sampled_at = now;
-    if (!tsen_valid || post_deep_sleep)
-    {
-        /* Right after boot or DEEP sleep SoC die sits ~2 C above panel ambient. */
-        tsen_ambient_c = raw - 2;
-        tsen_valid = true;
-    }
-    else
-    {
-        /* Active SoC/Wi-Fi self-heating raises die temp by 4..10 C: follow cooling
-         * promptly, and only raise ambient estimate conservatively. */
-        if (raw - 4 < tsen_ambient_c) tsen_ambient_c = raw - 4;
-        else if (raw - 8 > tsen_ambient_c) tsen_ambient_c = raw - 8;
-    }
-    if (!temp_manual_override) epd_wave_set_temperature(tsen_ambient_c);
+    if (raw <= -30 || raw >= 85) return;
+    int est = epd_estimate_ambient_temp(raw, post_deep_sleep, epd_thermal_load_active());
+    if (!temp_manual_override) epd_wave_set_temperature(est);
 #else
     (void)post_deep_sleep;
 #endif
@@ -402,7 +442,9 @@ static void epd_wave_tune(int argc, char **argv)
     {
         temp_manual_override = false;
         tsen_valid = false;
-        epd_sample_ambient_temp(true);
+        tsen_attempted = false;
+        if (!drawing) epd_sample_ambient_temp(true);
+        if (!tsen_valid) epd_wave_set_temperature(22);
     }
 #ifdef EPD_SCAN_DVFS
     else if (argc >= 2 && !strcmp(argv[1], "dvfs"))
@@ -445,6 +487,10 @@ static void epd_wave_tune(int argc, char **argv)
         return;
     }
 #endif
+    else if (argc >= 2 && !strcmp(argv[1], "auto_gl16"))
+    {
+        if (argc == 3) auto_gl16_enabled = atoi(argv[2]) != 0;
+    }
     else if (argc >= 2 && !strcmp(argv[1], "standby"))
     {
         if (argc == 3) standby_hot_enabled = atoi(argv[2]) != 0;
@@ -537,10 +583,12 @@ static void epd_wave_tune(int argc, char **argv)
     ref57_wave_get_full_boost(&full_w, &full_b);
     unsigned eff_pol = polish_half_phases ? polish_half_phases : ref57_wave_polish_half_phases();
     unsigned fhz = full_refresh_hz_x10();
-    rt_kprintf("epd_wave du=%u/%u+%u a2=%u/%u+%u gl_bw_preshake=%u polish=%u(%uB%uW%s) depol=%lu/%lu mode_override=%d temp_c=%d zone=%d tsen_raw=%d vcom_mv=%u full_hz=%u.%u(lel=%u) wboost=%u/%u standby_hot=%u vcom_ka_ms=%lu skipped=%lu\n",
+    rt_kprintf("epd_wave du=%u/%u+%u a2=%u/%u+%u gl_bw_preshake=%u auto_gl16=%u(%lu ew=%lu dd=%lu) polish=%u(%uB%uW%s) depol=%lu/%lu mode_override=%d temp_c=%d zone=%d tsen_raw=%d vcom_mv=%u full_hz=%u.%u(lel=%u) wboost=%u/%u standby_hot=%u vcom_ka_ms=%lu skipped=%lu\n",
                (unsigned)du_b, (unsigned)du_w, (unsigned)du_pre,
                (unsigned)a2_b, (unsigned)a2_w, (unsigned)a2_pre,
-               (unsigned)bw_preshake, (unsigned)fast_polish_enabled,
+               (unsigned)bw_preshake, (unsigned)auto_gl16_enabled,
+               (unsigned long)auto_gl16_hits, (unsigned long)last_erased_white,
+               (unsigned long)last_drawn_dark, (unsigned)fast_polish_enabled,
                eff_pol, eff_pol, polish_half_phases ? "" : ":auto",
                (unsigned long)fast_depol_budget, (unsigned long)fast_depol_threshold,
                epd_wave_get_mode(), epd_wave_get_temperature(), epd_wave_get_tempzone(),
@@ -557,7 +605,7 @@ static void epd_wave_tune(int argc, char **argv)
 #endif
     return;
 usage:
-    rt_kprintf("usage: epd_wave_tune [du <b> <w> [pre] | a2 <b> <w> [pre] | preshake <0|1> | polish <0|1> | polish_half <0|3..36> | depol <0..500>]\n");
+    rt_kprintf("usage: epd_wave_tune [du <b> <w> [pre] | a2 <b> <w> [pre] | preshake <0|1> | auto_gl16 <0|1> | polish <0|1> | polish_half <0|3..36> | depol <0..500>]\n");
     rt_kprintf("       epd_wave_tune [temp <C> | auto_temp | vcom <1500..2500> | full_hz <54..85> | wboost <0..24> [bboost] | rescan [clear] | standby <0|1> | mode <-1|0|1|4|5|17|18>]\n");
 }
 MSH_CMD_EXPORT(epd_wave_tune, inspect or tune fast EPD waveform and standby settings);
@@ -772,7 +820,9 @@ fail:
 }
 
 static void launch_scan(LCDC_HandleTypeDef *lcdc, int frames);
-static EPD_GRAY_HOT void epd_active_pairs_collect(bool partial_diag_zero);
+static EPD_GRAY_HOT void epd_active_pairs_collect(bool partial_diag_zero,
+                                                  uint32_t *erased_white_out,
+                                                  uint32_t *drawn_dark_out);
 
 static void clear_fast_polish(void)
 {
@@ -1907,6 +1957,9 @@ static void LCD_Init(LCDC_HandleTypeDef *lcdc)
     polish_phase_start = 0u;
     fast_depol_budget = 0u;
     fast_depol_threshold = EPD_DEPOL_THRESHOLD_DEFAULT;
+    auto_gl16_enabled = true;
+    auto_gl16_hits = 0u;
+    last_erased_white = last_drawn_dark = 0u;
     memset(&chunk, 0, sizeof(chunk));
     collecting = drawing = pending = finishing = false;
     frame_succeeded = false;
@@ -2027,10 +2080,13 @@ static void LCD_WriteMultiplePixels(LCDC_HandleTypeDef *lcdc, const uint8_t *pix
     if (app_lut_active) frames = (int)staged_lut_count;
     staged_lut_count = 0;
     bool clear_first = frame_transition == EPD_FRAME_CLEAR_FIRST;
-    if (frame_transition != EPD_FRAME_APP_SWITCH || !shadow_known || mode != 0 || frames != 44 || !app_erase_fits())
+    if (frame_transition == EPD_FRAME_CLEAR_FIRST ||
+        (frame_transition == EPD_FRAME_APP_SWITCH &&
+         (!shadow_known || mode != 0 || frames != 44 || !app_erase_fits())))
         frame_transition = EPD_FRAME_NORMAL;
     if (frames == 0)
     {
+        frame_transition = EPD_FRAME_NORMAL;
         collecting = false;
         commit_pixels();
         frame_succeeded = true;
@@ -2063,7 +2119,7 @@ static void LCD_WriteMultiplePixels(LCDC_HandleTypeDef *lcdc, const uint8_t *pix
         }
         else
         {
-            epd_active_pairs_collect(true);
+            epd_active_pairs_collect(true, NULL, NULL);
             pairs_ready = true;
             for (int g = 14; g >= 0; --g)
             {
@@ -2090,6 +2146,7 @@ static void LCD_WriteMultiplePixels(LCDC_HandleTypeDef *lcdc, const uint8_t *pix
             }
             else if (!changed)
             {
+                frame_transition = EPD_FRAME_NORMAL;
                 collecting = false;
                 commit_pixels();
                 frame_succeeded = true;
@@ -2119,35 +2176,82 @@ static void LCD_WriteMultiplePixels(LCDC_HandleTypeDef *lcdc, const uint8_t *pix
  * pairs (scanning only frame_dirty for partial modes where diagonal pairs are
  * always HOLD), then trim both leading HOLDs and redundant trailing HOLDs while
  * strictly preserving one mandatory trailing 0 V capacitor-discharge HOLD phase. */
-static EPD_GRAY_HOT void epd_collect_pairs_span(const uint8_t *buf, size_t len)
+static EPD_GRAY_HOT void epd_collect_pairs_span(const uint8_t *buf, size_t len,
+                                                uint32_t *erased_white_out,
+                                                uint32_t *drawn_dark_out)
 {
     const uint32_t *words = (const uint32_t *)buf;
     size_t nwords = len >> 2;
     if (!nwords) return;
+    if (!erased_white_out)
+    {
+        uint32_t prev = ~words[0];
+        for (size_t i = 0; i < nwords; ++i)
+        {
+            uint32_t w = words[i];
+            if (w == prev) continue;
+            prev = w;
+            present_pairs[w & 0xffu] = 1;
+            present_pairs[(w >> 8) & 0xffu] = 1;
+            present_pairs[(w >> 16) & 0xffu] = 1;
+            present_pairs[w >> 24] = 1;
+        }
+        return;
+    }
     uint32_t prev = ~words[0];
+    uint32_t prev_ew = 0u, prev_dd = 0u;
+    uint32_t ew_sum = *erased_white_out;
+    uint32_t dd_sum = drawn_dark_out ? *drawn_dark_out : 0u;
     for (size_t i = 0; i < nwords; ++i)
     {
         uint32_t w = words[i];
-        if (w == prev) continue;
+        if (w == prev)
+        {
+            ew_sum += prev_ew;
+            dd_sum += prev_dd;
+            continue;
+        }
         prev = w;
         present_pairs[w & 0xffu] = 1;
         present_pairs[(w >> 8) & 0xffu] = 1;
         present_pairs[(w >> 16) & 0xffu] = 1;
         present_pairs[w >> 24] = 1;
+        if (w == 0xffffffffu || w == 0x00000000u)
+        {
+            prev_ew = 0u;
+            prev_dd = 0u;
+            continue;
+        }
+        /* SWAR count of dark/mid-gray -> pure white (old < 12 && new == 15)
+         * and pure white -> dark/mid-gray (old == 15 && new < 12) per 4 pixels. */
+        uint32_t lo = w & 0x0f0f0f0fu;
+        uint32_t hi = (w >> 4) & 0x0f0f0f0fu;
+        uint32_t ew_bits = ((((lo + 0x01010101u) & ~(hi + 0x04040404u)) & 0x10101010u) >> 4);
+        uint32_t dd_bits = ((((hi + 0x01010101u) & ~(lo + 0x04040404u)) & 0x10101010u) >> 4);
+        prev_ew = (ew_bits * 0x01010101u) >> 24;
+        prev_dd = (dd_bits * 0x01010101u) >> 24;
+        ew_sum += prev_ew;
+        dd_sum += prev_dd;
     }
+    *erased_white_out = ew_sum;
+    if (drawn_dark_out) *drawn_dark_out = dd_sum;
 }
 
-static EPD_GRAY_HOT void epd_active_pairs_collect(bool partial_diag_zero)
+static EPD_GRAY_HOT void epd_active_pairs_collect(bool partial_diag_zero,
+                                                  uint32_t *erased_white_out,
+                                                  uint32_t *drawn_dark_out)
 {
     memset(present_pairs, 0, sizeof(present_pairs));
+    if (erased_white_out) *erased_white_out = 0u;
+    if (drawn_dark_out) *drawn_dark_out = 0u;
     if (partial_diag_zero)
     {
         unsigned next = 0, offset, length;
         while (epd_gray_next_span(&frame_dirty, &next, &offset, &length))
-            epd_collect_pairs_span(mixed + offset, length);
+            epd_collect_pairs_span(mixed + offset, length, erased_white_out, drawn_dark_out);
         return;
     }
-    epd_collect_pairs_span(mixed, sizeof(mixed));
+    epd_collect_pairs_span(mixed, sizeof(mixed), erased_white_out, drawn_dark_out);
 }
 
 static EPD_GRAY_HOT void epd_active_phase_range(uint32_t total_frames,
@@ -2228,14 +2332,41 @@ static void launch_scan(LCDC_HandleTypeDef *lcdc, int frames)
     uint32_t start_idx = 0u, end_idx = total_frames;
     if (!indices)
     {
-        /* Write back ordinary transition bytes, collect present pairs and scan
-         * active LUT phase range while PWRUP is ramping. */
+        /* Write back ordinary transition bytes, collect present pairs (plus
+         * zero-extra-read erase pixel counts) and scan active LUT phase range
+         * while PWRUP is ramping. */
         started = rt_tick_get();
-        if (skip_eligible && !(pairs_ready && partial_diag_zero))
-            epd_active_pairs_collect(partial_diag_zero);
+        bool check_auto_gl16 = auto_gl16_enabled && !bench_active && !app_lut_active &&
+                               !polish_slot && shadow_known && skip_eligible &&
+                               epd_wave_get_mode() < 0 &&
+                               ref57_wave_get_selected_mode() == EPD_WAVE_GL16_FAST;
+        uint32_t erased_white = 0u, drawn_dark = 0u;
+        if (skip_eligible && (!(pairs_ready && partial_diag_zero) || check_auto_gl16))
+            epd_active_pairs_collect(partial_diag_zero,
+                                     check_auto_gl16 ? &erased_white : NULL,
+                                     check_auto_gl16 ? &drawn_dark : NULL);
         pairs_ready = false;
-        if (skip_eligible) epd_active_phase_range(total_frames, &start_idx, &end_idx);
-        sync_pixels();
+        if (check_auto_gl16)
+        {
+            last_erased_white = erased_white;
+            last_drawn_dark = drawn_dark;
+            bool promote = (frame_transition == EPD_FRAME_READER_TURN)
+                ? (erased_white >= EPD_AUTO_GL16_READER_ERASE_MIN &&
+                   erased_white >= drawn_dark * 4u)
+                : (erased_white >= EPD_AUTO_GL16_UI_ERASE_MIN);
+            if (promote && ref57_wave_prepare_mode(5) == 0)
+            {
+                ++auto_gl16_hits;
+                total_frames = ref57_wave_get_frames();
+                end_idx = total_frames;
+                indices = epd_wave_gray_repaint_indices();
+            }
+        }
+        if (!indices)
+        {
+            if (skip_eligible) epd_active_phase_range(total_frames, &start_idx, &end_idx);
+            sync_pixels();
+        }
         request_timing.prepare += rt_tick_get() - started;
     }
     if (cold)
@@ -2256,7 +2387,7 @@ static void launch_scan(LCDC_HandleTypeDef *lcdc, int frames)
         unsigned next = 0, offset, length;
         while (epd_gray_next_span(&coverage_dirty, &next, &offset, &length))
             epd_gray_repaint_span(mixed, &frame_dirty, frame_coverage, indices, offset, length);
-        if (skip_eligible) epd_active_pairs_collect(partial_diag_zero);
+        if (skip_eligible) epd_active_pairs_collect(partial_diag_zero, NULL, NULL);
         sync_pixels();
         if (skip_eligible) epd_active_phase_range(total_frames, &start_idx, &end_idx);
     }

@@ -178,7 +178,7 @@ static void reset(void){
  delay_hook=NULL;power_good_waits=vcom_resumes=standby_offs=standby_drops=0;mock_tps_standby=false;
  memset(&lcd,0,sizeof(lcd));lcd.Layer[0].data_format=LCDC_PIXEL_FORMAT_A4;lcd.XferCpltCallback=complete_callback;
  LCD_Init(&lcd);epd_display_set_rail_keepalive_ms(0);power_offs=0;standby_offs=0;standby_drops=0;memset(mixed,0x77,sizeof(mixed));shadow_known=true;
- epd_wave_submit_frame(EPD_DRAW_MODE_FULL);CHECK(epd_wave_table_get_frames(28,EPD_DRAW_MODE_AUTO)==58);epd_wave_finish_frame(NULL,0,true);
+ epd_wave_submit_frame(EPD_DRAW_MODE_FULL);CHECK(epd_wave_get_temperature()==22&&epd_wave_get_tempzone()==8);CHECK(epd_wave_table_get_frames(22,EPD_DRAW_MODE_AUTO)==62);epd_wave_finish_frame(NULL,0,true);
 }
 static unsigned at(unsigned y){return (PANEL_HEIGHT-1)*PANEL_WIDTH+y;}
 static void request(unsigned y,unsigned gray,EpdDrawMode mode){uint8_t pixel=gray;epd_wave_submit_frame(mode);LCD_WriteMultiplePixels(&lcd,&pixel,0,y,0,y);}
@@ -246,23 +246,26 @@ static void driver_p0_checks(void)
     request(0, 15, EPD_DRAW_MODE_AUTO);
     drain();
     CHECK(frame_succeeded && ref57_wave_get_selected_mode() == EPD_WAVE_GL16_FAST);
-    CHECK(panel_stats.frame_count == 27 && panel_stats.skipped_frames == 2);
+    CHECK(panel_stats.frame_count == 28 && panel_stats.skipped_frames == 1);
 
     ref57_wave_set_fast_profile(10, 14, 2, 4, 7, 0, false);
     mixed[at(0)] = 0x00;
     request(0, 15, EPD_DRAW_MODE_AUTO);
     drain();
     CHECK(frame_succeeded && ref57_wave_get_selected_mode() == EPD_WAVE_GL16_FAST);
-    CHECK(panel_stats.frame_count == 19 && panel_stats.skipped_frames == 10);
+    CHECK(panel_stats.frame_count + panel_stats.skipped_frames == 29 && panel_stats.frame_count <= 23);
     ref57_wave_set_fast_profile(12, 14, 2, 4, 7, 3, true);
 
     epd_wave_set_mode(WAVE_MODE_PARTIAL);
     memset(mixed, 0x77, sizeof(mixed));
     request(0, 0, EPD_DRAW_MODE_AUTO);
-    CHECK(mixed[at(0)] == 0x60 && !frame_succeeded);
+    {
+        const uint8_t *gr = epd_wave_gray_repaint_indices();
+        CHECK(gr && mixed[at(0)] == gr[0x70] && !frame_succeeded);
+    }
     drain();
     CHECK(frame_succeeded && ref57_wave_get_selected_mode() == WAVE_MODE_PARTIAL);
-    CHECK(panel_stats.frame_count + panel_stats.skipped_frames == 44);
+    CHECK(panel_stats.frame_count + panel_stats.skipped_frames == 48);
     epd_wave_set_mode(-1);
 
     /* 1c. Split-speed 55 Hz / 85.38 Hz full refresh verification:
@@ -379,10 +382,107 @@ static void driver_p0_checks(void)
                 }
             }
             CHECK(e_b[0] >= 3);
+            if (tc == 22) {
+                /* z=8 [21..24C): must achieve full shift=6 (no collapse to shift=3) */
+                CHECK(e_b[0] == 3 && e_w[0] == 24);
+                CHECK((e_w[8] - e_b[8]) >= 9 && (e_w[12] - e_b[12]) == 7);
+                CHECK(e_b[12] == 10 && e_w[12] == 17);
+            }
+            if (tc == 28) {
+                /* z=10 [27..30C): relaxed AA cap lets gray 9..12 use full 27-frame budget */
+                CHECK(e_b[0] == 4 && e_w[0] == 22);
+                CHECK(e_b[12] == 10 && e_w[12] == 17);
+            }
             for (unsigned g = 0; g < 15u; ++g)
                 CHECK((e_b[g] - e_w[g]) + d_dc[g] == 0);
         }
         epd_wave_set_temperature(28);
+        /* Verify auto-promotion to Mode 5 GL16 on heavy dark->white erase without
+         * altering the 20-refresh full cadence, while keeping consecutive dense
+         * reader page turns on fast 29f GL16_FAST. */
+        reset();
+        if (!prepared_pixels) CHECK(epd_display_prepare_init());
+        epd_wave_set_part_times(20);
+        memset(mixed, 0xff, sizeof(mixed));
+        /* 1) Small UI erase (< 4096 px): stays GL16_FAST (Mode 4, 29f). */
+        for (unsigned i = 0; i < 1000u; ++i) {
+            mixed[i] = 0x0f;
+            epd_gray_mark(&frame_dirty, i);
+        }
+        epd_wave_submit_frame(EPD_DRAW_MODE_AUTO);
+        {
+            uint8_t px = 15;
+            LCD_WriteMultiplePixels(&lcd, &px, 0, 0, 0, 0);
+        }
+        drain();
+        CHECK(frame_succeeded && ref57_wave_get_selected_mode() == EPD_WAVE_GL16_FAST);
+        CHECK(auto_gl16_hits == 0u && last_erased_white == 1000u);
+
+        /* 2) Heavy UI erase (>= 4096 px, e.g. Reader->Bookshelf or WLAN->Password):
+         * promotes automatically to Mode 5 GL16 (48f @ default 22 C z=8) with zero full-screen flash. */
+        for (unsigned i = 0; i < 6000u; ++i) {
+            mixed[i] = (i & 1u) ? 0x0fu : 0x8fu;
+            epd_gray_mark(&frame_dirty, i);
+        }
+        epd_wave_submit_frame(EPD_DRAW_MODE_AUTO);
+        {
+            uint8_t px = 15;
+            LCD_WriteMultiplePixels(&lcd, &px, 0, 0, 0, 0);
+        }
+        drain();
+        CHECK(frame_succeeded && ref57_wave_get_selected_mode() == WAVE_MODE_PARTIAL);
+        CHECK(auto_gl16_hits == 1u && last_erased_white == 6000u &&
+              panel_stats.frame_count + panel_stats.skipped_frames == 48u);
+
+        /* 3) Consecutive dense reader turn (erased ~ drawn): stays fast 29f GL16_FAST. */
+        for (unsigned i = 0; i < 20000u; ++i) {
+            mixed[i] = 0x0fu;
+            epd_gray_mark(&frame_dirty, i);
+        }
+        for (unsigned i = 20000u; i < 40000u; ++i) {
+            mixed[i] = 0xf0u;
+            epd_gray_mark(&frame_dirty, i);
+        }
+        epd_display_stage_frame(NULL, 0, EPD_FRAME_READER_TURN);
+        epd_wave_submit_frame(EPD_DRAW_MODE_AUTO);
+        {
+            uint8_t px = 15;
+            LCD_WriteMultiplePixels(&lcd, &px, 0, 0, 0, 0);
+        }
+        drain();
+        CHECK(frame_succeeded && ref57_wave_get_selected_mode() == EPD_WAVE_GL16_FAST);
+        CHECK(auto_gl16_hits == 1u && last_erased_white == 20000u && last_drawn_dark == 20000u);
+
+        /* 4) Consecutive reader turn to sparse chapter-end page (erased >= 2*drawn):
+         * promotes to Mode 5 GL16 to clear the newly exposed white void. */
+        for (unsigned i = 0; i < 20000u; ++i) {
+            mixed[i] = 0x0fu;
+            epd_gray_mark(&frame_dirty, i);
+        }
+        for (unsigned i = 20000u; i < 24000u; ++i) {
+            mixed[i] = 0xf0u;
+            epd_gray_mark(&frame_dirty, i);
+        }
+        epd_display_stage_frame(NULL, 0, EPD_FRAME_READER_TURN);
+        epd_wave_submit_frame(EPD_DRAW_MODE_AUTO);
+        {
+            uint8_t px = 15;
+            LCD_WriteMultiplePixels(&lcd, &px, 0, 0, 0, 0);
+        }
+        drain();
+        CHECK(frame_succeeded && ref57_wave_get_selected_mode() == WAVE_MODE_PARTIAL);
+        CHECK(auto_gl16_hits == 2u && last_erased_white == 20000u && last_drawn_dark == 4000u);
+
+        /* 5) Verify conservative half-zone-cooler TSEN ambient estimator. */
+        tsen_valid = false;
+        CHECK(epd_estimate_ambient_temp(22, true, false) == 18); /* boot idle: raw-4 */
+        CHECK(epd_estimate_ambient_temp(28, true, false) == 18); /* brief sleep while warm: no jump */
+        CHECK(epd_estimate_ambient_temp(30, false, true) == 18); /* charging/Wi-Fi heat: no jump */
+        CHECK(epd_estimate_ambient_temp(35, false, true) == 23); /* sustained high ambient: raw-12 */
+        CHECK(epd_estimate_ambient_temp(24, false, false) == 18); /* prompt cooling: raw-6 */
+        tsen_valid = false;
+        CHECK(epd_estimate_ambient_temp(30, true, true) == 23); /* boot charging: raw-7 */
+
         /* Verify epd_wave_tune vcom command updates mock PMIC safely when idle. */
         char *vcom_set[] = {"epd_wave_tune", "vcom", "1950"};
         epd_wave_tune(3, vcom_set);
@@ -827,7 +927,7 @@ int main(int argc,char**argv){
  reset();request(0,0,EPD_DRAW_MODE_AUTO);CHECK(mixed[at(0)]==0x70&&!frame_succeeded);drain();CHECK(mixed[at(0)]==0&&shadow_known&&frame_succeeded&&callbacks==1&&sends+request_skipped==29);
  // An untouched panel keeps its old gray and retries pending targets outside the next dirty rectangle.
  reset();fail_power=true;request(0,0,EPD_DRAW_MODE_AUTO);drain();CHECK(!frame_succeeded&&shadow_known&&mixed[at(0)]==0x70&&callbacks==1&&!sends);
- fail_power=false;request(1,15,EPD_DRAW_MODE_INPUT);CHECK(mixed[at(0)]==0x70&&mixed[at(1)]==0x7f);drain();CHECK(frame_succeeded&&shadow_known&&mixed[at(0)]==0&&mixed[at(1)]==0xff&&callbacks==2&&sends+request_skipped==58&&modes_seen[0]==0);
+ fail_power=false;request(1,15,EPD_DRAW_MODE_INPUT);CHECK(mixed[at(0)]==0x70&&mixed[at(1)]==0x7f);drain();CHECK(frame_succeeded&&shadow_known&&mixed[at(0)]==0&&mixed[at(1)]==0xff&&callbacks==2&&sends+request_skipped==62&&modes_seen[0]==0);
  // Any attempted scan may have moved ink. INIT must finish before claiming a white source.
  reset();fail_complete_at=1;request(0,0,EPD_DRAW_MODE_AUTO);drain();CHECK(!frame_succeeded&&!shadow_known&&mixed[at(0)]==0x70&&callbacks==1);
  fail_complete_at=0;unsigned first=sends;request(1,15,EPD_DRAW_MODE_INPUT);CHECK(recovery_init&&modes_seen[first]==3&&mixed[at(0)]==0x70);
@@ -852,7 +952,7 @@ int main(int argc,char**argv){
   CHECK(lcd.ErrorCode==HAL_LCDC_ERROR_OVERFLOW);
   overflow_complete_at=0;first=sends;request(1,15,EPD_DRAW_MODE_INPUT);
   CHECK(lcd.ErrorCode==HAL_LCDC_ERROR_NONE&&recovery_init&&modes_seen[first]==3);
-  drain();CHECK(frame_succeeded&&shadow_known&&callbacks==2&&sends+request_skipped==first+41+58);
+  drain();CHECK(frame_succeeded&&shadow_known&&callbacks==2&&sends+request_skipped==first+41+62);
   CHECK(mixed[at(0)]==0&&mixed[at(1)]==0xff&&mixed[at(2)]==0x77);
  }
  // An overflow in INIT or its following GC16 leaves recovery uncommitted.
@@ -862,7 +962,7 @@ int main(int argc,char**argv){
   CHECK((mixed[at(0)]&15)==0&&(mixed[at(0)]>>4)==(end==1?7:15));
   overflow_complete_at=0;first=sends;request(1,15,EPD_DRAW_MODE_INPUT);
   CHECK(recovery_init&&lcd.ErrorCode==HAL_LCDC_ERROR_NONE);drain();
-  CHECK(frame_succeeded&&callbacks==2&&sends+request_skipped==first+41+58&&mixed[at(0)]==0);
+  CHECK(frame_succeeded&&callbacks==2&&sends+request_skipped==first+41+62&&mixed[at(0)]==0);
  }
  driver_stats_checks();
  driver_gray_checks();

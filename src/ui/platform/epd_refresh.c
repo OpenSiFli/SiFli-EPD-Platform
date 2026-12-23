@@ -156,6 +156,7 @@ static uint32_t l8_last_input_at;
 static uint32_t l8_last_turn_at;
 static bool l8_last_turn_valid;
 static uint8_t l8_frame_flags, l8_prepared_flags, l8_submitted_flags;
+static lv_obj_t *l8_last_completed_turn_screen;
 static bool l8_pending_crisp, l8_crisp_settling, l8_crisp_armed;
 static uint32_t l8_stat_du_turns, l8_stat_gl_turns;
 static uint32_t l8_stat_crisp_armed, l8_stat_crisp_fired, l8_stat_crisp_done;
@@ -536,6 +537,7 @@ static void l8_burst_reset(void)
 {
     l8_burst_pause_crisp();
     l8_burst_screen = NULL;
+    l8_last_completed_turn_screen = NULL;
     l8_frame_flags = l8_prepared_flags = l8_submitted_flags = 0;
     l8_last_turn_valid = false;
 }
@@ -578,6 +580,7 @@ static void forget_screen(lv_obj_t *screen)
 #ifdef EPD_DISPLAY_CHUNKS
     if (landscape_screen == screen) landscape_screen = NULL;
     if (l8_burst_screen == screen) l8_burst_reset();
+    if (l8_last_completed_turn_screen == screen) l8_last_completed_turn_screen = NULL;
 #endif
     if (unlock_settle_screen == screen || current_screen == screen)
         unlock_settle_cancel();
@@ -963,14 +966,21 @@ static void observe_completion(void)
 #ifdef EPD_DISPLAY_CHUNKS
             if (l8_flags & L8_FLAG_TURN)
             {
+                l8_last_completed_turn_screen = current_screen;
                 l8_pending_crisp = (l8_flags & L8_FLAG_DU) != 0;
                 if (l8_flags & L8_FLAG_DU) ++l8_stat_du_turns;
                 else ++l8_stat_gl_turns;
             }
             else if (l8_flags & L8_FLAG_CRISP)
             {
+                l8_last_completed_turn_screen = current_screen;
                 l8_pending_crisp = false;
                 ++l8_stat_crisp_done;
+            }
+            else if (submitted_change < CHANGE_FULL ||
+                     current_screen != l8_last_completed_turn_screen)
+            {
+                l8_last_completed_turn_screen = NULL;
             }
             if (l8_pending_crisp && !prepared && l8_crisp_timer && !locked && !maintenance &&
                 current_screen == l8_burst_screen && ((l8_flags & L8_FLAG_DU) || !l8_crisp_armed))
@@ -1088,7 +1098,8 @@ static EpdDrawMode draw_mode(change_t change)
            EPD_DRAW_MODE_PARTIAL : EPD_DRAW_MODE_AUTO;
 }
 
-static void record_submission(bool used_interaction, uint32_t generation, change_t change)
+static void record_submission(bool used_interaction, uint32_t generation,
+                              change_t change, bool reader_turn)
 {
     submitted_change = change;
 #ifdef EPD_DISPLAY_CHUNKS
@@ -1101,8 +1112,11 @@ static void record_submission(bool used_interaction, uint32_t generation, change
     if (submitted_lut) ++submitted_lut->references;
     epd_frame_transition_t transition = EPD_FRAME_NORMAL;
     if (change == CHANGE_CLEAN_FULL) transition = EPD_FRAME_CLEAR_FIRST;
+    else if (reader_turn) transition = EPD_FRAME_READER_TURN;
     epd_display_stage_frame(submitted_lut ? submitted_lut->phases : NULL,
                             submitted_lut ? submitted_lut->count : 0, transition);
+#else
+    (void)reader_turn;
 #endif
     if (current_screen == foreground_screen && foreground_app[0])
         memcpy(submitted_app, foreground_app, sizeof(submitted_app));
@@ -1160,7 +1174,12 @@ static void submit_prepared(void)
     uint32_t vcom_keepalive_ms = (fast_burst || reader_burst) && !locked && !maintenance ? 150u : 0u;
     epd_display_set_rail_keepalive_ms(keepalive_ms);
     epd_display_set_vcom_keepalive_ms(vcom_keepalive_ms);
-    record_submission(prepared_interaction, prepared_generation, prepared_change);
+    bool prev_was_reader = (l8_submitted_flags & L8_FLAG_TURN) != 0 ||
+                           (current_screen && current_screen == l8_last_completed_turn_screen);
+    bool consecutive_reader_turn = reader_turn && prev_was_reader &&
+                                   prepared_change == CHANGE_CONTENT;
+    record_submission(prepared_interaction, prepared_generation, prepared_change,
+                      consecutive_reader_turn);
     l8_submitted_flags = flags;
     unlock_submitted_fast = is_unlock_fast;
     epd_display_submit_prepared(draw_mode(prepared_change));
@@ -2182,7 +2201,7 @@ static void display_flush(lv_display_t *display, const lv_area_t *area, uint8_t 
     if (last)
     {
         epd_wave_submit_frame(draw_mode(frame.change));
-        record_submission(frame.interaction, frame.dirty_generation, frame.change);
+        record_submission(frame.interaction, frame.dirty_generation, frame.change, false);
         unlock_submitted_fast = unlock_frame_fast;
         unlock_frame_fast = false;
         unlock_frame_settle = false;

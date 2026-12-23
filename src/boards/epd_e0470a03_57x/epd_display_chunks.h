@@ -13,7 +13,8 @@
 #define EPD_LUT_PHASE_BYTES 64u
 typedef enum
 {
-    EPD_FRAME_NORMAL, EPD_FRAME_APP_SWITCH, EPD_FRAME_CLEAR_FIRST
+    EPD_FRAME_NORMAL, EPD_FRAME_APP_SWITCH, EPD_FRAME_CLEAR_FIRST,
+    EPD_FRAME_READER_TURN
 } epd_frame_transition_t;
 /* Options for the next submitted frame. The UI validates and retains any LUT. */
 void epd_display_stage_frame(const uint8_t *phases, uint8_t count, epd_frame_transition_t transition);

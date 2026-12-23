@@ -38,9 +38,14 @@ typedef struct
     uint8_t white_start;
 } erase_pulse_t;
 
+/* Conservative indoor default (22 C, zone 8 [21..24 C)): keeps GL16_FAST at
+ * 29 frames (zero speed penalty) with stronger black-to-white erase and 48-frame
+ * Mode 5/Mode 0 clearing when on-chip TSEN is unavailable or uncalibrated. */
+#define EPD_DEFAULT_TEMP_C 22
+
 static int ready;
 static int selected_mode = 3;
-static int wave_temp_c = 28;
+static int wave_temp_c = EPD_DEFAULT_TEMP_C;
 static uint8_t du_b_cfg = FAST_DU_B_DEFAULT;
 static uint8_t du_w_cfg = FAST_DU_W_DEFAULT;
 static uint8_t du_pre_cfg = FAST_DU_PRE_DEFAULT;
@@ -68,6 +73,7 @@ static uint64_t fast_draw_dark[15] L2_RET_BSS_SECT(epd_gl16);
 static uint32_t wave_raw_scratch[256] L2_RET_BSS_SECT(epd_gl16);
 static uint16_t wave_eq_mask[15][15] L2_RET_BSS_SECT(epd_gl16);
 static uint64_t fast_prewhite_scratch[15] L2_RET_BSS_SECT(epd_gl16);
+static uint64_t fast_preblack_scratch[15] L2_RET_BSS_SECT(epd_gl16);
 static uint64_t fast_cand_hold[15] L2_RET_BSS_SECT(epd_gl16);
 static uint64_t fast_cand_draw[15] L2_RET_BSS_SECT(epd_gl16);
 static erase_pulse_t fast_cand_erase[15] L2_RET_BSS_SECT(epd_gl16);
@@ -93,6 +99,8 @@ static void update_fast_erase_bw(void)
     if (gl_fast_bw_preshake)
     {
         unsigned white_count = (fast_white_end - 1u + net) / 2u;
+        if (white_count < net + 3u)
+            white_count = (fast_white_end + net) / 2u;
         fast_erase[0].white_start = (uint8_t)(fast_white_end - white_count);
         fast_erase[0].start = (uint8_t)(fast_erase[0].white_start - (white_count - net));
     }
@@ -243,12 +251,15 @@ static bool prepare_fast_erase(int temp_c)
     if (frames < 8u || frames > FAST_ERASE_MAX_FRAMES) return false;
 
     uint8_t dark[15] = {0}, white[15] = {0};
-    uint8_t draw_start[15];
+    uint8_t draw_start[15], first_b[15], b_run[15];
     uint32_t last_e = 0u;
     for (unsigned gray = 0; gray < 15u; ++gray)
     {
         draw_start[gray] = (uint8_t)frames;
+        first_b[gray] = (uint8_t)frames;
+        b_run[gray] = 0u;
         fast_prewhite_scratch[gray] = 0u;
+        fast_preblack_scratch[gray] = 0u;
     }
     for (uint32_t frame = 0; frame < frames; ++frame)
     {
@@ -262,11 +273,28 @@ static bool prepare_fast_erase(int temp_c)
             white[gray] += (uint8_t)(code == 2u);
 
             code = (wave_raw_scratch[0xf0u | gray] >> 3) & 3u;
+            if (code == 3u) return false;
             if (draw_start[gray] != frames) continue;
-            if (code == 1u) draw_start[gray] = (uint8_t)frame;
-            else if (code == 2u) fast_prewhite_scratch[gray] |= 1ull << frame;
-            else if (code == 3u) return false;
+            if (code == 1u)
+            {
+                if (first_b[gray] == frames) first_b[gray] = (uint8_t)frame;
+                fast_preblack_scratch[gray] |= 1ull << frame;
+                if (++b_run[gray] >= 4u)
+                    draw_start[gray] = (uint8_t)(frame - 3u);
+            }
+            else
+            {
+                b_run[gray] = 0u;
+                if (code == 2u) fast_prewhite_scratch[gray] |= 1ull << frame;
+            }
         }
+    }
+    for (unsigned gray = 0; gray < 15u; ++gray)
+    {
+        if (draw_start[gray] == frames) draw_start[gray] = first_b[gray];
+        uint64_t prefix_mask = draw_start[gray] < 64u ? ((1ull << draw_start[gray]) - 1ull) : ~0ull;
+        fast_prewhite_scratch[gray] &= prefix_mask;
+        fast_preblack_scratch[gray] &= prefix_mask;
     }
     uint32_t white_end = (last_e + 2u < frames) ? (frames - 2u) : (frames - 1u);
     if (last_e >= white_end) return false;
@@ -284,7 +312,9 @@ static bool prepare_fast_erase(int temp_c)
             unsigned net = (unsigned)(white[gray] - dark[gray]) + (unsigned)shift;
             unsigned lead_hold = gray < 7u ? 1u : 0u;
             unsigned white_count = (white_end - lead_hold + net) / 2u;
-            unsigned cap = net + 8u;
+            if (gray == 0u && white_count < net + 3u)
+                white_count = (white_end + net) / 2u;
+            unsigned cap = gray >= 13u ? (net + 9u) : (net + 11u);
             if (cap < white[gray]) cap = white[gray];
             if (gray >= 9u && white_count > cap) white_count = cap;
             if (white_count < white[gray])
@@ -316,8 +346,16 @@ static bool prepare_fast_erase(int temp_c)
                 for (unsigned frame = draw_start[gray]; frame-- > 1 && remaining;)
                 {
                     uint64_t bit = 1ull << frame;
+                    if (fast_preblack_scratch[gray] & bit) continue;
                     if ((fast_prewhite_scratch[gray] & bit) && !(hold & bit)) continue;
                     draw |= bit;
+                    --remaining;
+                }
+                if (remaining && draw_start[gray] > 0u &&
+                    !(fast_preblack_scratch[gray] & 1ull) &&
+                    (!(fast_prewhite_scratch[gray] & 1ull) || (hold & 1ull)))
+                {
+                    draw |= 1ull;
                     --remaining;
                 }
                 if (remaining) { ok = false; break; }
@@ -438,7 +476,7 @@ void ref57_wave_init(void)
 {
     text_frames = 0;
     selected_mode = 3;
-    wave_temp_c = 28;
+    wave_temp_c = EPD_DEFAULT_TEMP_C;
     du_b_cfg = FAST_DU_B_DEFAULT;
     du_w_cfg = FAST_DU_W_DEFAULT;
     du_pre_cfg = FAST_DU_PRE_DEFAULT;

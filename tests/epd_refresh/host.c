@@ -67,7 +67,7 @@ void epd_wave_submit_frame(EpdDrawMode mode) { last_mode = mode; }
 void epd_display_stage_frame(const uint8_t *phases, uint8_t count, epd_frame_transition_t transition)
 {
     CHECK(!phases && !count);
-    CHECK(transition >= EPD_FRAME_NORMAL && transition <= EPD_FRAME_CLEAR_FIRST);
+    CHECK(transition >= EPD_FRAME_NORMAL && transition <= EPD_FRAME_READER_TURN);
     last_transition = transition;
 }
 #endif
@@ -1090,22 +1090,44 @@ int main(int argc, char **argv)
         tick(2);
         unsigned base_frames = frames;
         CHECK(base_frames >= 2 && last_mode == EPD_DRAW_MODE_AUTO);
+        CHECK(last_transition == EPD_FRAME_NORMAL);
         complete();
 
-        /* Consecutive rapid reader page turns (<1150 ms apart) must stay on
-         * crisp 16-gray AUTO/GL16_FAST and never arm a delayed crisp settle
-         * that would flash fast_polish (18B/18W) over the previous page. */
+        /* Consecutive reader page turns (after the prior turn completed) must stay
+         * on crisp 16-gray AUTO/GL16_FAST with EPD_FRAME_READER_TURN so normal text
+         * flips never promote to 48-frame UI Mode 5 GL16. */
         const lv_area_t body = {0, 40, 499, 439};
         for (unsigned turn = 1; turn <= 3; ++turn) {
             tick(200);
             lv_obj_invalidate_area(reader_scr, &body);
             tick(2);
             CHECK(frames == base_frames + turn && last_mode == EPD_DRAW_MODE_AUTO);
+            CHECK(last_transition == EPD_FRAME_READER_TURN);
             complete();
         }
+        /* Opening a reader menu overlay (non-L8 frame) and closing it resets the
+         * consecutive-turn streak so the frame dismissing the menu gets UI clearing,
+         * while the very next page turn resumes EPD_FRAME_READER_TURN. */
+        lv_obj_t *overlay = lv_obj_create(reader_scr);
+        lv_obj_set_style_bg_opa(overlay, LV_OPA_COVER, 0);
+        lv_obj_set_pos(overlay, 0, 200);
+        lv_obj_set_size(overlay, 500, 240);
+        lv_obj_update_layout(reader_scr);
+        tick(2);
+        CHECK(frames == base_frames + 4 && last_transition == EPD_FRAME_NORMAL);
+        complete();
+        lv_obj_delete(overlay);
+        lv_obj_invalidate_area(reader_scr, &body);
+        tick(2);
+        CHECK(frames == base_frames + 5 && last_transition == EPD_FRAME_NORMAL);
+        complete();
+        lv_obj_invalidate_area(reader_scr, &body);
+        tick(2);
+        CHECK(frames == base_frames + 6 && last_transition == EPD_FRAME_READER_TURN);
+        complete();
         /* No delayed second refresh may fire after 1.5 s of idle reading. */
         tick(1500);
-        CHECK(frames == base_frames + 3);
+        CHECK(frames == base_frames + 6);
         lv_screen_load(screen);
         lv_obj_delete(reader_scr);
         lv_display_set_resolution(display, WIDTH, HEIGHT);
