@@ -158,6 +158,50 @@ bool speech_session_text(void *session, uint32_t sentence, bool final, const cha
     return !speech_session_cancelled(s);
 }
 
+#ifdef RT_USING_THREAD_MEM_CONTEXT
+static bool reserve_pcm_block(speech_session_t *s, size_t need)
+{
+    if (epd_resource_context_reserve(EPD_MEMORY_REGION_HCPU_PSRAM, need) == EPD_RESOURCE_OK)
+        return true;
+    /* A fast TTS burst can temporarily exceed the initial PCM credit while
+     * tts_supply is actively playing and freeing 32 KiB blocks every 1 s.
+     * Wake playback and wait briefly for blocks to drain before failing. */
+    speech_output_wake(s);
+    uint32_t started = speech_now_ms();
+    while (!speech_session_cancelled(s) && (uint32_t)(speech_now_ms() - started) < 4000u) {
+        speech_lock();
+        bool can_drain = !s->pause && !s->owner_stopping && s->output_error == EPD_SPEECH_OK &&
+                         (s->slots[0].produced > s->slots[0].consumed ||
+                          s->slots[1].produced > s->slots[1].consumed);
+        speech_unlock();
+        if (!can_drain) break;
+        rt_thread_mdelay(20);
+        if (epd_resource_context_reserve(EPD_MEMORY_REGION_HCPU_PSRAM, need) == EPD_RESOURCE_OK)
+            return true;
+    }
+    return false;
+}
+#endif
+
+void speech_tts_trim_credit(void)
+{
+#ifdef RT_USING_THREAD_MEM_CONTEXT
+    epd_memory_credit_t credit = epd_memory_credit_current();
+    epd_memory_backend_t backend;
+    epd_memory_credit_snapshot_t snap;
+    if (credit == EPD_MEMORY_OWNER_INVALID ||
+        !epd_memory_app_backend(EPD_MEMORY_REGION_HCPU_PSRAM, &backend) ||
+        !epd_memory_credit_get(credit, &snap) ||
+        snap.state != EPD_MEMORY_CREDIT_LIVE)
+        return;
+    size_t budget = 256u * 1024u + SPEECH_TTS_INITIAL_PCM_BYTES;
+    size_t keep = budget > snap.physical[backend] ? budget - snap.physical[backend] : 0u;
+    if (keep < 128u * 1024u) keep = 128u * 1024u;
+    if (snap.unused[backend] > keep)
+        (void)epd_memory_credit_trim(credit, backend, snap.unused[backend] - keep);
+#endif
+}
+
 bool speech_session_pcm(void *session, const void *pcm, size_t bytes)
 {
     speech_session_t *s = session;
@@ -173,6 +217,13 @@ bool speech_session_pcm(void *session, const void *pcm, size_t bytes)
         size_t offset = slot->produced % SPEECH_PCM_BLOCK_BYTES;
         if (!offset) {
             speech_unlock();
+#ifdef RT_USING_THREAD_MEM_CONTEXT
+            if (!reserve_pcm_block(s, epd_app_allocation_peak(sizeof(speech_pcm_block_t)))) {
+                if (!speech_session_cancelled(s))
+                    speech_session_error(s, EPD_SPEECH_NO_MEMORY, "pcm-reserve");
+                return false;
+            }
+#endif
             speech_pcm_block_t *block = speech_alloc(sizeof(*block));
             if (!block) {
                 speech_session_error(s, EPD_SPEECH_NO_MEMORY, "pcm-block");
@@ -180,6 +231,11 @@ bool speech_session_pcm(void *session, const void *pcm, size_t bytes)
             }
             block->next = NULL;
             speech_lock();
+            if (s->cancelled || s->owner_stopping || !slot->busy) {
+                speech_unlock();
+                speech_free(block);
+                return false;
+            }
             if (slot->tail) slot->tail->next = block;
             else slot->head = block;
             slot->tail = block;
@@ -280,8 +336,11 @@ static void run_kind(epd_service_t *service, unsigned kind)
             if (previous != EPD_MEMORY_OWNER_INVALID) {
                 epd_memory_owner_set_class(s->memory_owner, EPD_MEMORY_INFLIGHT);
                 size_t working_bytes = 256u * 1024u;
-                if (kind == EPD_SPEECH_TTS) working_bytes += 2u * EPD_SPEECH_PCM_SLOT_BYTES;
-                /* mbedTLS, lwIP data pools, and speech_alloc reside in PSRAM;
+                if (kind == EPD_SPEECH_TTS) working_bytes += SPEECH_TTS_INITIAL_PCM_BYTES;
+                /* TTS expands PCM block credit on demand via epd_resource_context_reserve
+                 * instead of reserving 2 * EPD_SPEECH_PCM_SLOT_BYTES (4 MiB) upfront,
+                 * allowing heavy foreground apps (e.g. Books AI companion) to start TTS.
+                 * mbedTLS, lwIP data pools, and speech_alloc reside in PSRAM;
                  * internal SRAM holds only lwIP socket IPC objects (~1.3 KiB
                  * measured peak), so 4 KiB gives >3x headroom without hoarding
                  * unused SRAM against Wi-Fi SDIO burst DMA and system_reserve. */
@@ -293,7 +352,10 @@ static void run_kind(epd_service_t *service, unsigned kind)
             if (kind == EPD_SPEECH_ASR) speech_asr_run(s); else speech_tts_run(s);
 #ifdef RT_USING_THREAD_MEM_CONTEXT
                     epd_activity_work_leave(&guard);
-                } else speech_session_complete(s, EPD_SPEECH_NO_MEMORY);
+                } else {
+                    speech_session_error(s, EPD_SPEECH_NO_MEMORY, "work-admit");
+                    speech_session_complete(s, EPD_SPEECH_NO_MEMORY);
+                }
                 epd_activity_work_close(work);
                 epd_memory_owner_set_class(s->memory_owner, EPD_MEMORY_ACTIVE);
                 epd_memory_owner_leave_trusted(previous);

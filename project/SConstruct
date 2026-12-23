@@ -317,7 +317,7 @@ if GetDepend('AUDIO_LOCAL_MUSIC'):
     if len(selected_sources) != 1:
         raise ValueError('Expected exactly one SDK audio_server.c source')
     DefineGroup('audio_client_psram', selected_sources, depend=[],
-                LOCAL_CPPDEFINES=[],
+                LOCAL_CPPDEFINES=['EPD_AUDIO_SERVER_SLAB=1'],
                 LOCAL_CCFLAGS=' -include "' + control_allocator + '"')
 
 # Component objects capture the completed HCPU environment, with private options

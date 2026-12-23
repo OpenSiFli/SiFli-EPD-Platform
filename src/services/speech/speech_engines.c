@@ -304,7 +304,10 @@ static void tts_supply(void *parameter)
                 error = EPD_SPEECH_OUTPUT_INTERRUPTED; break;
             }
             error = speech_audio_output_open(speech_session_cancelled, s, &output);
-            if (error) { speech_lock(); s->output_busy = false; speech_unlock(); break; }
+            if (error) {
+                if (error != EPD_SPEECH_CANCELLED) speech_session_error(s, error, "audio-open");
+                speech_lock(); s->output_busy = false; speech_unlock(); break;
+            }
             bool first_play = !started;
             started = true; buffering = false;
             if (first_play)
@@ -338,10 +341,12 @@ static void tts_supply(void *parameter)
                 slot->head = released->next;
                 if (!slot->head) slot->tail = NULL;
             }
+            bool unit_changed = s->view.unit != slot->unit;
             s->view.submitted_samples += (unsigned)written / 2;
             s->view.unit = slot->unit;
-            if (queued_audio(s) <= 4u * PCM_SECOND_BYTES) epd_service_wake(s->worker);
+            if (queued_audio(s) <= 6u * PCM_SECOND_BYTES) epd_service_wake(s->worker);
             speech_unlock();
+            if (unit_changed) speech_session_wake(s);
             speech_free(released);
             pending = NULL; pending_bytes = 0;
         } else rt_thread_mdelay(5);
@@ -364,7 +369,7 @@ void speech_tts_run(speech_session_t *s)
      * currently submitted unit inside the single 16 KiB text budget. */
     char *unit = s->text + 12u * 1024u;
     s->output_stack = speech_alloc(OUTPUT_STACK_BYTES);
-    if (!s->output_stack) { error = EPD_SPEECH_NO_MEMORY; goto cleanup; }
+    if (!s->output_stack) { speech_session_error(s, EPD_SPEECH_NO_MEMORY, "output-stack"); error = EPD_SPEECH_NO_MEMORY; goto cleanup; }
     error = speech_media_acquire(EPD_SPEECH_TTS, tts_network_cancelled, s);
     if (error) goto cleanup;
     lease = true;
@@ -394,8 +399,8 @@ void speech_tts_run(speech_session_t *s)
         bool pause = s->pause;
         speech_slot_t *slot = &s->slots[s->write_slot];
         size_t audio = queued_audio(s);
-        if (audio >= 12u * PCM_SECOND_BYTES) high_water = true;
-        else if (audio <= 4u * PCM_SECOND_BYTES) high_water = false;
+        if (audio >= 8u * PCM_SECOND_BYTES) high_water = true;
+        else if (audio <= 6u * PCM_SECOND_BYTES) high_water = false;
         bool free_slot = !slot->busy;
         size_t count = 0;
         speech_text_result_t text_result = speech_text_unit_ex(
@@ -435,6 +440,7 @@ void speech_tts_run(speech_session_t *s)
         } else offline_waiting = false;
         if (!count) {
             low_latency_set(&low_latency, false);
+            speech_tts_trim_credit();
             epd_service_wait(s->worker, offline_waiting ? rt_tick_from_millisecond(100) : RT_WAITING_FOREVER);
             continue;
         }
@@ -546,6 +552,7 @@ void speech_tts_run(speech_session_t *s)
             speech_unlock();
             speech_output_wake(s);
         }
+        speech_tts_trim_credit();
     }
 cleanup:
     if (connection) {

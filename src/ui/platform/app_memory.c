@@ -124,6 +124,12 @@ epd_memory_result_t app_memory_init(void)
         }
     }
 #endif
+#if !defined(EPD_MEMORY_HOST) && defined(AUDIO_USING_MANAGER)
+    {
+        extern void epd_audio_srv_pool_init(void);
+        epd_audio_srv_pool_init();
+    }
+#endif
 #ifdef TINY_TTF_CACHE_IN_APP_PSRAM
     /* Preserve the display port's alignment and cache writeback callbacks. */
     font_cache_handlers = *lv_draw_buf_get_font_handlers();

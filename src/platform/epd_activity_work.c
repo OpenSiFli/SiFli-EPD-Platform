@@ -376,6 +376,10 @@ bool epd_activity_work_settle(epd_activity_work_t *work)
 {
     if (!work || work->closing || work->kind != EPD_RESOURCE_INTERACTIVE) return false;
     if (work->settled) return true;
+    /* Synchronously release unused credit before queuing the async zero-target
+     * update so concurrent CONTINUOUS/SYSTEM allocations (e.g. TTS PCM blocks
+     * and Wi-Fi SDIO buffers) are not starved by lingering settled reserves. */
+    (void)epd_activity_work_trim(work);
     epd_memory_owner_t previous = epd_memory_owner_enter_trusted(work->owner);
     if (previous == EPD_MEMORY_OWNER_INVALID) return false;
     epd_resource_context_request_t request = {EPD_RESOURCE_INTERACTIVE, work->psram, 0, 0, 0, 0, {0}};

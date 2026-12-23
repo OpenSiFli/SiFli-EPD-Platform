@@ -8,6 +8,7 @@
 
 typedef struct speech_event_node speech_event_node_t;
 #define SPEECH_PCM_BLOCK_BYTES (32u * 1024u)
+#define SPEECH_TTS_INITIAL_PCM_BYTES (512u * 1024u)
 typedef struct speech_pcm_block {
     struct speech_pcm_block *next;
     unsigned char data[SPEECH_PCM_BLOCK_BYTES];
@@ -69,4 +70,5 @@ bool speech_tts_asr_pending(void);
 void speech_tts_resume_finish(speech_session_t *s, uint32_t intent, epd_speech_error_t error);
 void speech_asr_run(speech_session_t *s);
 void speech_tts_run(speech_session_t *s);
+void speech_tts_trim_credit(void);
 #endif
