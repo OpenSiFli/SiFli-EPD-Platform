@@ -45,7 +45,8 @@ enum {
     PORTRAIT_SHEET_SUBLIST  = 644, /* y0 = 464 */
     PORTRAIT_SHEET_FONTS    = 668, /* y0 = 440 */
     PORTRAIT_SHEET_TOC      = 860, /* y0 = 248 */
-    PROGRESS_PAGINATE_DELAY_MS = 250u
+    PROGRESS_PAGINATE_DELAY_MS = 250u,
+    MENU_RESTYLE_DEBOUNCE_MS   = 850u
 };
 typedef enum {
     PANE_NONE = -1,
@@ -72,6 +73,8 @@ static struct {
     bool displayed_light_enabled, displayed_light_mode_available;
     bool appearance_queued, rotate_queued, queued_landscape;
     unsigned queued_appearance;
+    bool restyle_armed;
+    uint32_t restyle_idle_since;
     unsigned first, font_first, jump, light_restore;
     unsigned mark_first, mark_index, note_first;
     books_mark_t editing;
@@ -119,6 +122,32 @@ static bool menu_landscape(void){return current->reader_landscape;}
 static unsigned menu_appearance(void)
 {
     return menu.appearance_queued ? menu.queued_appearance : epd_reader_appearance();
+}
+static bool menu_preview_tab(void)
+{
+    return !menu_landscape() &&
+        (menu.tab==READER_MENU || menu.tab==DISPLAY || menu.tab==TYPE);
+}
+static bool menu_has_pending_restyle(void)
+{
+    return ui_reader_settings_changed() || menu.appearance_queued;
+}
+static void menu_restyle_touch(void)
+{
+    menu.restyle_armed=true;
+    menu.restyle_idle_since=0u;
+}
+static void menu_restyle_reset(void)
+{
+    menu.restyle_armed=false;
+    menu.restyle_idle_since=0u;
+}
+static bool menu_interactive_busy(void)
+{
+    if(menu.keyboard && !lv_obj_has_flag(menu.keyboard,LV_OBJ_FLAG_HIDDEN))return true;
+    if(menu.slider && lv_obj_has_state(menu.slider,LV_STATE_PRESSED))return true;
+    if(menu.disp_light_slider && lv_obj_has_state(menu.disp_light_slider,LV_STATE_PRESSED))return true;
+    return false;
 }
 static int menu_width(void){return menu_landscape()?WIDE_CONTENT_WIDTH:CONTENT_WIDTH;}
 static int portrait_bottom(void)
@@ -583,6 +612,33 @@ bool books_menu_pagination_active(void)
     return books_menu_active() && menu.tab == PROGRESS && menu.built_tab == PROGRESS && menu.progress_paginating;
 }
 bool books_menu_font_pending(void){return menu.font_ticket!=0;}
+bool books_menu_reflow_deferred(void)
+{
+    if(!books_menu_active())return false;
+    if(!menu_has_pending_restyle())return false;
+    if(menu.rotate_queued)return false;
+    if(menu.tab==PROGRESS && menu.built_tab==PROGRESS &&
+       menu.progress_paginating && ui_reader_settings_changed())
+        return false;
+    if(!menu_preview_tab())return true;
+    if(menu.dirty || menu.font_ticket || menu_interactive_busy() ||
+       !epd_app_refresh_done())
+        return true;
+    if(!menu.restyle_armed)return false;
+    if(!menu.restyle_idle_since)return true;
+    return lv_tick_elaps(menu.restyle_idle_since)<MENU_RESTYLE_DEBOUNCE_MS;
+}
+void books_menu_commit_appearance_for_reflow(void)
+{
+    if(!menu.appearance_queued)return;
+    unsigned target=menu.queued_appearance;
+    if(target==epd_reader_appearance()){
+        menu.appearance_queued=false;
+        return;
+    }
+    if(ui_settings_set(UI_SETTING_READER_APPEARANCE,target))
+        menu.appearance_queued=false;
+}
 void books_menu_close(void)
 {
     epd_reader_pagination_request(false);
@@ -591,7 +647,10 @@ void books_menu_close(void)
     destroy_panel();
     menu.tab=0;menu.navigation=0;menu.mark_edit_pending=false;menu.progress_paginating=false;
     menu.quick_mark_pending=false;menu.rotate_queued=false;
+    menu_restyle_reset();
     epd_app_free(menu.collapsed);menu.collapsed=NULL;menu.collapsed_bytes=0;menu.first=0;menu.toc_locate=false;
+    if(current && current->id==UI_PAGE_READER)reader_apply_chrome_mode();
+    if(books_service && menu_has_pending_restyle())epd_service_ui_request(books_service,0);
     ui_reader_background_pause(menu.font_ticket ||
         (current && current->foreground && current->popup && !lv_obj_has_flag(current->popup,LV_OBJ_FLAG_HIDDEN)));
 }
@@ -1654,10 +1713,12 @@ void books_menu_pause(void)
 {
     epd_reader_pagination_request(false);
     epd_reader_toc_prepare(false);
+    books_menu_commit_appearance_for_reflow();
     books_prefs_flush();
     books_ai_cancel();
     close_ai_host();
     menu.navigation=0;menu.progress_paginating=false;
+    menu_restyle_reset();
     if(menu.tab)menu.dirty=true;
     ui_reader_background_pause(menu.font_ticket!=0);
 }
@@ -1714,28 +1775,56 @@ void books_menu_process(void)
             menu.font_ticket=0;menu.dirty=true;
             menu.font_failed=!found || status.phase==READING_FONT_FAILED;
             if(!menu.font_failed && menu.tab==FONTS)menu.tab=TYPE;
+            if(menu_has_pending_restyle())menu_restyle_touch();
         }
     }
     if(!current || current->id!=UI_PAGE_READER){
-        menu.appearance_queued=false;
+        books_menu_commit_appearance_for_reflow();
+        menu_restyle_reset();
         menu.rotate_queued=false;
         return;
     }
     if(!current->foreground)return;
+    if(!books_menu_active() || !menu_has_pending_restyle()){
+        menu_restyle_reset();
+    }else if(menu.restyle_armed){
+        if(menu.rotate_queued ||
+           (menu.tab==PROGRESS && menu.built_tab==PROGRESS &&
+            menu.progress_paginating && ui_reader_settings_changed())){
+            menu_restyle_reset();
+        }else if(menu_preview_tab() && !menu.dirty && !menu.font_ticket &&
+                 !menu_interactive_busy() && epd_app_refresh_done()){
+            if(!menu.restyle_idle_since){
+                uint32_t now=lv_tick_get();
+                menu.restyle_idle_since=now?now:1u;
+            }
+            uint32_t elapsed=lv_tick_elaps(menu.restyle_idle_since);
+            if(elapsed>=MENU_RESTYLE_DEBOUNCE_MS){
+                menu_restyle_reset();
+            }else if(books_service){
+                uint32_t remain=MENU_RESTYLE_DEBOUNCE_MS-elapsed;
+                epd_service_ui_request(books_service,remain<20u?20u:remain);
+            }
+        }else{
+            menu.restyle_idle_since=0u;
+            if(books_service && menu_preview_tab() && !menu.font_ticket)
+                epd_service_ui_request(books_service,50u);
+        }
+    }
     if(menu.appearance_queued){
         const ui_reader_view_t *v=ui_reader_view();
         if(v->error[0]){
             menu.appearance_queued=false;
             if(menu.tab)menu.dirty=true;
-        }else if(!ui_reader_settings_changed() && !menu.font_ticket &&
+        }else if(!books_menu_reflow_deferred() && !ui_reader_settings_changed() &&
+                 !ui_reader_waiting() && !menu.font_ticket &&
                  !current->reader_reflow_pending && v->ready){
             unsigned target=menu.queued_appearance;
             menu.appearance_queued=false;
-            if(!epd_reader_request_appearance(target)){
-                if(menu.tab){notice(BR(save_failed));menu.dirty=true;}
-            }else if(menu.tab){
-                menu.dirty=true;
-                if(menu.head)lv_obj_invalidate(menu.head);
+            if(target!=epd_reader_appearance()){
+                if(!epd_reader_request_appearance(target)){
+                    if(menu.tab){notice(BR(save_failed));menu.dirty=true;}
+                }
             }
         }else if(!menu.tab && books_service){
             epd_service_ui_request(books_service,40);
@@ -1746,7 +1835,8 @@ void books_menu_process(void)
         if(v->error[0] || menu.tab!=DISPLAY){
             menu.rotate_queued=false;
         }else if(!ui_reader_settings_changed() && !ui_reader_waiting() &&
-                 !menu.font_ticket && !current->reader_reflow_pending && v->ready){
+                 !menu.appearance_queued && !menu.font_ticket &&
+                 !current->reader_reflow_pending && v->ready){
             bool want_landscape=menu.queued_landscape;
             menu.rotate_queued=false;
             if(!books_reader_request_rotation(want_landscape))notice(BR(open_failed));
@@ -1846,12 +1936,15 @@ static bool navigate(int target,unsigned value)
 }
 static void request_navigation(int target,unsigned value)
 {
+    if(menu.appearance_queued && menu.queued_appearance==epd_reader_appearance())
+        menu.appearance_queued=false;
     if(menu_aloud_busy()){
         menu_aloud_suspend_for_nav();
         books_menu_close();menu.navigation=target;menu.target=value;
         if(books_service)epd_service_ui_request(books_service,40);
     }
-    else if(ui_reader_settings_changed() || menu.font_ticket || current->reader_reflow_pending){
+    else if(ui_reader_settings_changed() || menu.font_ticket ||
+            current->reader_reflow_pending || menu.appearance_queued){
         books_menu_close();menu.navigation=target;menu.target=value;
     }
     else if(navigate(target,value))books_menu_close();
@@ -1860,7 +1953,7 @@ static void request_navigation(int target,unsigned value)
 void books_menu_navigate(void)
 {
     if(!menu.navigation || books_menu_active() || current->popup || menu.font_ticket ||
-        ui_reader_settings_changed())return;
+        ui_reader_settings_changed() || menu.appearance_queued || ui_reader_waiting())return;
     if(!menu_aloud_nav_ready()){
         if(books_service)epd_service_ui_request(books_service,40);
         return;
@@ -1883,20 +1976,27 @@ void books_menu_navigate(void)
 }
 bool books_menu_action(int target)
 {
-    if(target==NAV_BACK){books_menu_close();return false;}
+    if(target==NAV_BACK){books_menu_commit_appearance_for_reflow();books_menu_close();return false;}
     if(target==READER_MENU){books_menu_open();return true;}
     if(target==BOOKS_MENU_AI && !current->reader_panel){menu.tab=AI;menu.dirty=true;ui_reader_background_pause(true);books_menu_process();return true;}
+    if(target!=CLOSE && target!=ROTATE && menu.restyle_armed)
+        menu.restyle_idle_since=0u;
     if(target<=TOC && target>=SLEEP && (current->reader_panel || menu.tab)){
         if(menu.tab==target && menu.built_tab==target && current->reader_panel && !menu.dirty)return true;
         if(target==TOC && menu.tab!=TOC)menu.toc_locate=true;
-        menu.tab=target;menu.dirty=true;return true;
+        menu.tab=target;menu.dirty=true;
+        if(menu_has_pending_restyle())menu_restyle_touch();
+        return true;
     }
     if(!current->reader_panel)return false;
     if(books_ai_ui_action(target))return true;
     if(target==BOOKS_MENU_BACK || target==SHEET_BACK){
         if(menu.tab==AI && books_ai_ui_back())return true;
         if(menu.keyboard && !lv_obj_has_flag(menu.keyboard,LV_OBJ_FLAG_HIDDEN)){keyboard_hide();return true;}
-        int parent=parent_tab();if(parent){menu.tab=parent;menu.dirty=true;}else books_menu_close();return true;
+        int parent=parent_tab();
+        if(parent){menu.tab=parent;menu.dirty=true;if(menu_has_pending_restyle())menu_restyle_touch();}
+        else books_menu_close();
+        return true;
     }
     if(target==CLOSE){books_menu_close();return true;}
     if(notes_action(target) || mark_action(target))return true;
@@ -1936,29 +2036,31 @@ bool books_menu_action(int target)
         unsigned code=(unsigned)(OPTION_BASE-target);ui_setting_id_t setting=(ui_setting_id_t)(code/16);
         if(!ui_settings_set(setting,code%16)){notice(BR(save_failed));return true;}
         if(menu.tab==WEIGHT)menu.tab=TYPE;else if(menu.tab==REFRESH)menu.tab=DISPLAY;
+        if(setting>=UI_SETTING_FONT_SIZE && setting<=UI_SETTING_ENCODING && menu_has_pending_restyle())
+            menu_restyle_touch();
         menu.dirty=true;return true;
     }
     if(target==SIZE_DOWN || target==SIZE_UP){
         int size=(int)ui_settings_index(UI_SETTING_FONT_SIZE)+(target==SIZE_UP?1:-1);
-        if(size>=0 && size<8 && !ui_settings_set(UI_SETTING_FONT_SIZE,(unsigned)size))notice(BR(save_failed));else menu.dirty=true;return true;
+        if(size>=0 && size<8 && !ui_settings_set(UI_SETTING_FONT_SIZE,(unsigned)size))notice(BR(save_failed));
+        else{
+            if(menu_has_pending_restyle())menu_restyle_touch();
+            menu.dirty=true;
+        }
+        return true;
     }
     if(target==NEGATIVE || target==ANTIALIAS || (target<=GUIDE_OFF && target>=GUIDE_DOTTED)){
         unsigned appearance=menu_appearance();
         if(target==NEGATIVE)appearance^=UI_READER_NEGATIVE;
         else if(target==ANTIALIAS)appearance^=UI_READER_ANTIALIAS;
         else appearance=(appearance & ~(unsigned)UI_READER_GUIDE_MASK) | (unsigned)(GUIDE_OFF-target)*2u;
-        if(ui_reader_settings_changed() || menu.font_ticket || current->reader_reflow_pending || !ui_reader_view()->ready){
-            menu.appearance_queued=true;
-            menu.queued_appearance=appearance;
-            notice("");
-            menu.dirty=true;
-            if(menu.head)lv_obj_invalidate(menu.head);
-            if(books_service)epd_service_ui_request(books_service,16);
-            return true;
-        }
-        menu.appearance_queued=false;
-        if(!epd_reader_request_appearance(appearance))notice(BR(save_failed));
-        else { notice(""); menu.dirty=true; if(menu.head)lv_obj_invalidate(menu.head); }
+        menu.appearance_queued=true;
+        menu.queued_appearance=appearance;
+        notice("");
+        menu.dirty=true;
+        if(menu.head)lv_obj_invalidate(menu.head);
+        menu_restyle_touch();
+        if(books_service)epd_service_ui_request(books_service,40);
         return true;
     }
     if(target==QUICK_ALOUD){
@@ -1995,7 +2097,6 @@ bool books_menu_action(int target)
     }
     if(target==CHROME_CYCLE){
         books_prefs_set_chrome((uint8_t)((books_prefs_get()->chrome_mode+1u)%3u));
-        reader_apply_chrome_mode();
         menu.dirty=true;
         return true;
     }
@@ -2003,7 +2104,8 @@ bool books_menu_action(int target)
         if(menu.tab==DISPLAY){
             bool want_landscape=!menu_landscape();
             if(ui_reader_settings_changed() || ui_reader_waiting() ||
-               menu.font_ticket || current->reader_reflow_pending || !ui_reader_view()->ready){
+               menu.appearance_queued || menu.font_ticket ||
+               current->reader_reflow_pending || !ui_reader_view()->ready){
                 menu.rotate_queued=true;
                 menu.queued_landscape=want_landscape;
                 notice("");
@@ -2015,7 +2117,7 @@ bool books_menu_action(int target)
         return true;
     }
     if(target==FULL_REFRESH){epd_app_request_full_refresh();return true;}
-    if(target==TOUCH){menu.touch=!menu.touch;reader_apply_chrome_mode();menu.dirty=true;return true;}
+    if(target==TOUCH){menu.touch=!menu.touch;menu.dirty=true;return true;}
     if(target==LIGHT || target==LIGHT_TOGGLE){
         frontlight_snapshot_t light;frontlight_get(&light);
         unsigned value=target==LIGHT?(unsigned)lv_slider_get_value(menu.light):(light.committed_percent?0:menu.light_restore);

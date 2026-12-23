@@ -69,6 +69,9 @@ def main():
         ]
         ctrl_fns = (
             "sheet_height_for",
+            "books_menu_active",
+            "books_menu_reflow_deferred",
+            "books_menu_commit_appearance_for_reflow",
             "books_menu_close",
             "books_menu_pause",
             "keyboard_hide",

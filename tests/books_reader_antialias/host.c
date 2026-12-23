@@ -145,6 +145,7 @@ static char g_marks_last_submit_file[64];
 static document_anchor_t g_cur_pos = {.unit = 2, .chapter = 1, .offset = 100, .skip_utf8 = 0};
 
 #define BR(x) (#x)
+static uint32_t lv_tick_get(void) { return g_tick; }
 static uint32_t lv_tick_elaps(uint32_t prev) { return g_tick - prev; }
 static bool epd_app_refresh_done(void) { return g_refresh_done; }
 static bool epd_app_refresh_can_prepare(void) { return g_can_prepare; }
@@ -343,14 +344,28 @@ static void test_portrait_type_aa_instant_update(void)
     CHECK(!g_aa_btn.selected && strstr(g_aa_btn.text, "off") != NULL);
     CHECK(g_guides[2].selected && !g_guides[0].selected && !g_guides[1].selected);
 
+    /* Tap AA: button updates on first frame without triggering immediate background repaint. */
     CHECK(books_menu_action(ANTIALIAS));
-    CHECK(g_repaint_requests == 1);
-    CHECK(g_last_repaint_appearance == (UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS));
+    CHECK(g_repaint_requests == 0);
+    CHECK(menu.appearance_queued);
     CHECK(ui_settings_index(UI_SETTING_READER_APPEARANCE) == UI_READER_GUIDE_DOTTED);
-    CHECK(epd_reader_appearance() == (UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS));
     books_menu_process();
     CHECK(g_aa_btn.selected && strstr(g_aa_btn.text, "on") != NULL);
     CHECK(menu.displayed_appearance == (UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS));
+    CHECK(g_repaint_requests == 0 && books_menu_reflow_deferred());
+
+    /* Arm post-refresh idle timer once display finishes, then flush after debounce window. */
+    books_menu_process();
+    CHECK(g_repaint_requests == 0 && books_menu_reflow_deferred());
+    g_tick += MENU_RESTYLE_DEBOUNCE_MS - 1u;
+    books_menu_process();
+    CHECK(g_repaint_requests == 0 && books_menu_reflow_deferred());
+    g_tick += 1u;
+    books_menu_process();
+    CHECK(!menu.appearance_queued && !books_menu_reflow_deferred());
+    CHECK(g_repaint_requests == 1);
+    CHECK(g_last_repaint_appearance == (UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS));
+    CHECK(epd_reader_appearance() == (UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS));
 
     g_settings[UI_SETTING_READER_APPEARANCE] = (uint8_t)(UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS);
     ui.appearance_pending = false;
@@ -368,16 +383,22 @@ static void test_rapid_double_toggle_no_inversion(void)
 
     CHECK(books_menu_action(ANTIALIAS));
     books_menu_process();
-    CHECK(g_aa_btn.selected && epd_reader_appearance() == (UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS));
+    CHECK(g_aa_btn.selected && menu_appearance() == (UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS));
+    CHECK(g_repaint_requests == 0);
 
+    /* Toggling back to original within debounce window cancels repaint completely (0 repaints!). */
+    g_tick += 200u;
     CHECK(books_menu_action(ANTIALIAS));
-    CHECK(g_repaint_requests == 2);
-    CHECK(g_last_repaint_appearance == UI_READER_GUIDE_DOTTED);
     books_menu_process();
     CHECK(!g_aa_btn.selected && strstr(g_aa_btn.text, "off") != NULL);
-    CHECK(epd_reader_appearance() == UI_READER_GUIDE_DOTTED);
-    ui.appearance_pending = false;
+    CHECK(menu_appearance() == UI_READER_GUIDE_DOTTED);
+    CHECK(g_repaint_requests == 0);
+
+    /* Even after debounce expires, no redundant INTENT_REPAINT is issued. */
     books_menu_process();
+    g_tick += MENU_RESTYLE_DEBOUNCE_MS;
+    books_menu_process();
+    CHECK(!menu.appearance_queued && g_repaint_requests == 0);
     CHECK(!g_aa_btn.selected && epd_reader_appearance() == UI_READER_GUIDE_DOTTED);
     books_menu_close();
 }
@@ -392,6 +413,10 @@ static void test_guide_night_and_rollback_sync(void)
     CHECK(books_menu_action(GUIDE_SOLID));
     books_menu_process();
     CHECK(g_guides[1].selected && !g_guides[2].selected);
+    books_menu_process();
+    g_tick += MENU_RESTYLE_DEBOUNCE_MS;
+    books_menu_process();
+    CHECK(g_repaint_requests == 1);
 
     ui.appearance_pending = false;
     books_menu_process();
@@ -410,12 +435,15 @@ static void test_guide_night_and_rollback_sync(void)
     books_menu_process();
     CHECK(g_head.invalidations > inv_before);
     CHECK(menu.displayed_appearance == (UI_READER_GUIDE_SOLID | UI_READER_ANTIALIAS | UI_READER_NEGATIVE));
-    inv_before = g_head.invalidations;
-    ui.appearance_pending = false;
+    /* On PROGRESS tab (non-preview), appearance stays deferred until menu close / pause. */
+    g_tick += 2000u;
     books_menu_process();
-    CHECK(g_head.invalidations > inv_before);
-    CHECK(menu.displayed_appearance == (UI_READER_GUIDE_SOLID | UI_READER_ANTIALIAS));
+    CHECK(menu.appearance_queued && g_repaint_requests == 1);
+    /* Pause persists queued appearance so it is never lost on sleep/exit. */
     books_menu_pause();
+    CHECK(!menu.appearance_queued);
+    CHECK(ui_settings_index(UI_SETTING_READER_APPEARANCE) ==
+          (UI_READER_GUIDE_SOLID | UI_READER_ANTIALIAS | UI_READER_NEGATIVE));
 }
 
 static void test_issue1_quick_mark_cross_book_and_limit(void)
@@ -489,23 +517,91 @@ static void test_issue3_queued_appearance_and_rotate_during_reflow(void)
     books_menu_process();
     CHECK(g_aa_btn.selected && strstr(g_aa_btn.text, "on") != NULL);
 
-    /* Reflow finishes -> queued appearance submits automatically */
+    /* Reflow finishes -> queued appearance submits after debounce window (or immediately on close). */
     g_settings_changed = false;
+    books_menu_process();
+    CHECK(menu.appearance_queued && g_repaint_requests == 0);
+    g_tick += MENU_RESTYLE_DEBOUNCE_MS;
     books_menu_process();
     CHECK(!menu.appearance_queued);
     CHECK(g_repaint_requests == 1);
     CHECK(g_last_repaint_appearance == (UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS));
 
-    /* Rotation during reflow queues cleanly without open_failed */
+    /* Rotation during deferred appearance flushes appearance immediately without deadlock. */
     menu.tab = DISPLAY;
     menu.dirty = true;
     books_menu_process();
-    g_settings_changed = true;
+    g_settings[UI_SETTING_READER_APPEARANCE] = (uint8_t)(UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS);
+    ui.appearance_pending = false;
+    CHECK(books_menu_action(NEGATIVE));
+    books_menu_process();
+    CHECK(menu.appearance_queued && books_menu_reflow_deferred());
     CHECK(books_menu_action(ROTATE));
     CHECK(g_notice_calls == 0 && g_rotate_calls == 0 && menu.rotate_queued);
+    CHECK(!books_menu_reflow_deferred());
+    books_menu_process();
+    CHECK(!menu.appearance_queued && g_repaint_requests == 2 && g_rotate_calls == 1 && g_last_rotate_landscape);
+
+    /* Rotation during reflow queues cleanly without open_failed */
+    g_settings_changed = true;
+    CHECK(books_menu_action(ROTATE));
+    CHECK(g_notice_calls == 0 && g_rotate_calls == 1 && menu.rotate_queued);
+    CHECK(!books_menu_reflow_deferred());
     g_settings_changed = false;
     books_menu_process();
-    CHECK(!menu.rotate_queued && g_rotate_calls == 1 && g_last_rotate_landscape);
+    CHECK(!menu.rotate_queued && g_rotate_calls == 2 && g_last_rotate_landscape);
+    books_menu_close();
+}
+
+static void test_restyle_debounce_landscape_defer_and_coalesce(void)
+{
+    /* 1. Portrait rapid layout + appearance burst stays deferred, then merges on close. */
+    reset_env(false, UI_READER_GUIDE_DOTTED);
+    menu.tab = TYPE;
+    menu.dirty = true;
+    books_menu_process();
+
+    g_settings_changed = true;
+    CHECK(books_menu_action(SIZE_UP));
+    books_menu_process();
+    CHECK(books_menu_reflow_deferred());
+    books_menu_process(); /* idle timer armed */
+    g_tick += 400u;
+    CHECK(books_menu_action(ANTIALIAS)); /* resets debounce window */
+    books_menu_process();
+    CHECK(books_menu_reflow_deferred() && menu.appearance_queued && g_repaint_requests == 0);
+    books_menu_process();
+    g_tick += 600u;
+    books_menu_process();
+    CHECK(books_menu_reflow_deferred()); /* still within 850ms of second tap */
+
+    /* Closing menu immediately lifts defer and coalesces appearance into the single reflow. */
+    books_menu_close();
+    CHECK(!books_menu_reflow_deferred());
+    books_menu_commit_appearance_for_reflow();
+    CHECK(!menu.appearance_queued && g_repaint_requests == 0);
+    CHECK(ui_settings_index(UI_SETTING_READER_APPEARANCE) == (UI_READER_GUIDE_DOTTED | UI_READER_ANTIALIAS));
+
+    /* 2. Landscape (opaque full-screen menu) defers indefinitely until close or PROGRESS pagination. */
+    reset_env(true, UI_READER_GUIDE_DOTTED);
+    menu.tab = TYPE;
+    menu.dirty = true;
+    books_menu_process();
+    g_settings_changed = true;
+    CHECK(books_menu_action(SIZE_UP));
+    CHECK(books_menu_action(ANTIALIAS));
+    books_menu_process();
+    g_tick += 5000u;
+    books_menu_process();
+    CHECK(books_menu_reflow_deferred() && menu.appearance_queued && g_repaint_requests == 0);
+
+    /* Switching to PROGRESS lifts defer once pagination activates so page counts update. */
+    menu.tab = PROGRESS;
+    menu.built_tab = PROGRESS;
+    menu.progress_paginating = false;
+    CHECK(books_menu_reflow_deferred());
+    menu.progress_paginating = true;
+    CHECK(!books_menu_reflow_deferred());
     books_menu_close();
 }
 
@@ -593,6 +689,7 @@ int main(void)
     test_issue3_queued_appearance_and_rotate_during_reflow();
     test_issue4_progress_sync_and_gl16_pagination_retry();
     test_issue5_and_7_landscape_parity_and_header_no_page0();
+    test_restyle_debounce_landscape_defer_and_coalesce();
     printf("books_reader_antialias: PASS\n");
     return 0;
 }

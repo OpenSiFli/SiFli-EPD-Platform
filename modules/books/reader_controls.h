@@ -17,6 +17,8 @@ void books_menu_process(void);
 bool books_menu_active(void);
 bool books_menu_pagination_active(void);
 bool books_menu_font_pending(void);
+bool books_menu_reflow_deferred(void);
+void books_menu_commit_appearance_for_reflow(void);
 void books_menu_navigate(void);
 bool books_menu_action(int target);
 bool books_reader_touch_enabled(void);

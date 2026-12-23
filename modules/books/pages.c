@@ -499,6 +499,7 @@ void reader_stop(void)
     reader_entry_unwatch();
     epd_app_defer_first_frame(current->screen, false);
     books_aloud_stop();
+    books_menu_commit_appearance_for_reflow();
     books_menu_close();
     epd_reader_suspend(true);
     ui_reader_background_pause(true);
@@ -834,9 +835,10 @@ void books_process(void)
         current->popup && !lv_obj_has_flag(current->popup, LV_OBJ_FLAG_HIDDEN));
     bool modal = menu_active || other_modal;
     bool aloud_paused = books_aloud_speaking();
+    bool reflow_deferred = books_menu_reflow_deferred();
     bool bg_paused = !current || !current->foreground || other_modal ||
         (menu_active && !books_menu_pagination_active()) || books_menu_font_pending() ||
-        aloud_paused;
+        aloud_paused || reflow_deferred;
     ui_reader_aloud_active(books_aloud_lean_mode());
     ui_reader_aloud_prefetch(!bg_paused && books_aloud_need_next());
     ui_reader_background_pause(bg_paused);
@@ -892,7 +894,7 @@ void books_process(void)
              pending_page != UI_PAGE_READER);
         bool resuming = idle && reader_page_live && launcher_current_page() == UI_PAGE_READER &&
             current->foreground && !leaving_page && !current->popup && !books_menu_font_pending() &&
-            (reader_resume_pending || ui_reader_settings_changed());
+            (reader_resume_pending || (!reflow_deferred && ui_reader_settings_changed()));
         if (resuming)
         {
             reader_resume_pending = false;
@@ -1612,10 +1614,11 @@ static void reader_resume_prepare(void)
 {
     if (books_menu_font_pending() ||
         (current->popup && !lv_obj_has_flag(current->popup, LV_OBJ_FLAG_HIDDEN))) return;
-    if (ui_reader_settings_changed())
+    if (ui_reader_settings_changed() && !books_menu_reflow_deferred())
     {
         /* Busy admission must not wait for drawing or rebind the displayed font. */
         if (!epd_app_reading_font_can_create(6)) return;
+        books_menu_commit_appearance_for_reflow();
         unsigned page = ui_reader_view()->page;
         /* Reflow may release the old font. Detach it before touching the font cache. */
         lv_draw_wait_for_finish();
