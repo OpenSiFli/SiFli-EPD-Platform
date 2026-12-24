@@ -128,10 +128,14 @@ static bool epd_e0470a03_timing_prepare(LCDC_HandleTypeDef*l){(void)l;return tru
 static bool epd_e0470a03_timing_arm(void){return true;}
 static bool epd_e0470a03_timing_complete(void){return ++completions!=fail_complete_at;}
 static void epd_e0470a03_timing_set_lel(LCDC_HandleTypeDef*l, uint8_t lel){(void)l;current_lel=lel;}
-static uint16_t mock_vcom_mv = 2100;
-static int tps_init(int v){mock_vcom_mv=(uint16_t)v;return RT_EOK;}
+static uint16_t mock_vcom_mv = 2100, mock_eeprom_vcom_mv = 1250;
+static bool mock_eeprom_valid = false;
+static int tps_init(int v){mock_vcom_mv=mock_eeprom_valid?mock_eeprom_vcom_mv:(uint16_t)v;return RT_EOK;}
 static int tps_set_vcom(uint16_t v){if(v<1200||v>2800)return -RT_ERROR;mock_vcom_mv=v;return RT_EOK;}
 static uint16_t tps_get_vcom(void){return mock_vcom_mv;}
+static uint16_t tps_get_eeprom_vcom(bool *valid){if(valid)*valid=mock_eeprom_valid;return mock_eeprom_vcom_mv;}
+static int tps_reload_eeprom_vcom(uint16_t *out){if(out)*out=mock_eeprom_vcom_mv;return RT_EOK;}
+static int tps_program_vcom(uint16_t v){if(v<1300||v>2800)return -RT_ERROR;mock_eeprom_vcom_mv=(uint16_t)(((v+5u)/10u)*10u);mock_eeprom_valid=true;mock_vcom_mv=mock_eeprom_vcom_mv;return RT_EOK;}
 static rt_tick_t tps_disable_vcom(void){return host_tick;}
 static void tps_finish_powerdown(rt_tick_t vcom_at){
     rt_tick_t elapsed=host_tick-vcom_at;
@@ -178,7 +182,7 @@ static void reset(void){
  delay_hook=NULL;power_good_waits=vcom_resumes=standby_offs=standby_drops=0;mock_tps_standby=false;
  memset(&lcd,0,sizeof(lcd));lcd.Layer[0].data_format=LCDC_PIXEL_FORMAT_A4;lcd.XferCpltCallback=complete_callback;
  LCD_Init(&lcd);epd_display_set_rail_keepalive_ms(0);power_offs=0;standby_offs=0;standby_drops=0;memset(mixed,0x77,sizeof(mixed));shadow_known=true;
- epd_wave_submit_frame(EPD_DRAW_MODE_FULL);CHECK(epd_wave_get_temperature()==22&&epd_wave_get_tempzone()==8);CHECK(epd_wave_table_get_frames(22,EPD_DRAW_MODE_AUTO)==62);epd_wave_finish_frame(NULL,0,true);
+ epd_wave_submit_frame(EPD_DRAW_MODE_FULL);CHECK(epd_wave_get_temperature()==21&&epd_wave_get_tempzone()==8);CHECK(epd_wave_table_get_frames(21,EPD_DRAW_MODE_AUTO)==62);epd_wave_finish_frame(NULL,0,true);
 }
 static unsigned at(unsigned y){return (PANEL_HEIGHT-1)*PANEL_WIDTH+y;}
 static void request(unsigned y,unsigned gray,EpdDrawMode mode){uint8_t pixel=gray;epd_wave_submit_frame(mode);LCD_WriteMultiplePixels(&lcd,&pixel,0,y,0,y);}
@@ -473,23 +477,23 @@ static void driver_p0_checks(void)
         CHECK(frame_succeeded && ref57_wave_get_selected_mode() == WAVE_MODE_PARTIAL);
         CHECK(auto_gl16_hits == 2u && last_erased_white == 20000u && last_drawn_dark == 4000u);
 
-        /* 5) Verify conservative half-zone-cooler TSEN ambient estimator. */
-        tsen_valid = false;
-        CHECK(epd_estimate_ambient_temp(22, true, false) == 18); /* boot idle: raw-4 */
-        CHECK(epd_estimate_ambient_temp(28, true, false) == 18); /* brief sleep while warm: no jump */
-        CHECK(epd_estimate_ambient_temp(30, false, true) == 18); /* charging/Wi-Fi heat: no jump */
-        CHECK(epd_estimate_ambient_temp(35, false, true) == 23); /* sustained high ambient: raw-12 */
-        CHECK(epd_estimate_ambient_temp(24, false, false) == 18); /* prompt cooling: raw-6 */
-        tsen_valid = false;
-        CHECK(epd_estimate_ambient_temp(30, true, true) == 23); /* boot charging: raw-7 */
+        /* 5) Verify SF32LB57X keeps fixed 21 C (broken TSEN disabled). */
+        epd_sample_ambient_temp(true);
+        epd_sample_ambient_temp(false);
+        CHECK(epd_wave_get_temperature() == 21 && epd_wave_get_tempzone() == 8);
 
-        /* Verify epd_wave_tune vcom command updates mock PMIC safely when idle. */
+        /* Verify epd_wave_tune vcom and epd_vcom burn commands update mock PMIC safely when idle. */
         char *vcom_set[] = {"epd_wave_tune", "vcom", "1950"};
         epd_wave_tune(3, vcom_set);
         CHECK(tps_get_vcom() == 1950);
         char *vcom_bad[] = {"epd_wave_tune", "vcom", "999"};
         epd_wave_tune(3, vcom_bad);
         CHECK(tps_get_vcom() == 1950);
+        char *vcom_burn[] = {"epd_vcom", "burn", "2050"};
+        epd_vcom(3, vcom_burn);
+        bool eep_ok = false;
+        CHECK(tps_get_vcom() == 2050 && tps_get_eeprom_vcom(&eep_ok) == 2050 && eep_ok);
+        mock_eeprom_valid = false; mock_eeprom_vcom_mv = 1250; mock_vcom_mv = 2100;
     }
 
     /* 2. Strict zero-DC bipolar DU_FAST (12B / 2B+14W = 17 ph) and A2_ULTRA (4B / 3B+7W = 11 ph):

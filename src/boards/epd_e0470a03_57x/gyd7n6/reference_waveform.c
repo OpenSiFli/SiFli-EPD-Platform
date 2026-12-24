@@ -38,10 +38,11 @@ typedef struct
     uint8_t white_start;
 } erase_pulse_t;
 
-/* Conservative indoor default (22 C, zone 8 [21..24 C)): keeps GL16_FAST at
- * 29 frames (zero speed penalty) with stronger black-to-white erase and 48-frame
- * Mode 5/Mode 0 clearing when on-chip TSEN is unavailable or uncalibrated. */
-#define EPD_DEFAULT_TEMP_C 22
+/* Fixed indoor default (21 C, zone 8 [21..24 C)): SF32LB57X on-chip TSEN is
+ * unusable and this board has no external NTC on TPS65185 Pin 47 (TS). Keeps
+ * GL16_FAST at 29 frames with stronger black-to-white erase and 48-frame
+ * Mode 5/Mode 0 clearing. */
+#define EPD_DEFAULT_TEMP_C 21
 
 static int ready;
 static int selected_mode = 3;

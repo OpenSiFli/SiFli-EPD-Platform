@@ -21,6 +21,7 @@
 #define EPD_TPS_PWRUP_PIN 44
 #define LOG_E(...) ((void)0)
 #define LOG_W(...) ((void)0)
+#define LOG_I(...) ((void)0)
 
 typedef int rt_err_t;
 typedef bool rt_bool_t;
@@ -35,6 +36,10 @@ static struct rt_i2c_bus_device mock_bus;
 static rt_tick_t tick, pg_at;
 static bool fail_read;
 static uint8_t regs[256], pins[45];
+static uint8_t nv_vcom1 = 0x7du, nv_vcom2 = 0x04u; /* TI factory default -1.25 V */
+static unsigned eeprom_writes;
+static rt_tick_t wakeup_fell_at;
+static bool wakeup_ever_high;
 static rt_tick_t edges[45];
 static unsigned pg_reads, config_writes, pin_writes;
 
@@ -45,9 +50,25 @@ static void rt_thread_mdelay(int delay) { tick += (rt_tick_t)delay; }
 static void rt_pin_mode(int pin, int mode) { (void)pin; CHECK(mode == PIN_MODE_OUTPUT); }
 static void rt_pin_write(int pin, uint8_t on)
 {
+    uint8_t prev = pins[pin];
     pins[pin] = on;
     edges[pin] = tick;
     ++pin_writes;
+    /* Simulate TI SLVSAQ8G: TPS65185 only enters SLEEP and reloads VCOM[8:0]
+     * from internal EEPROM if WAKEUP stayed low past the 100 ms discharge delay. */
+    if (pin == EPD_TPS_WAKEUP_PIN && prev && !on)
+        wakeup_fell_at = tick;
+    if (pin == EPD_TPS_WAKEUP_PIN && !prev && on)
+    {
+        if (!wakeup_ever_high || (tick - wakeup_fell_at) >= 100u)
+        {
+            regs[0x03] = nv_vcom1;
+            regs[0x04] = nv_vcom2;
+            regs[0x07] = 0;
+            regs[0x08] = 0;
+        }
+        wakeup_ever_high = true;
+    }
 }
 static rt_device_t rt_device_find(const char *name) { CHECK(name[0] == 't'); return &mock_bus; }
 static int rt_device_open(rt_device_t dev, int flags) { CHECK(dev && flags); return RT_EOK; }
@@ -62,7 +83,21 @@ static int rt_i2c_transfer(struct rt_i2c_bus_device *dev, struct rt_i2c_msg *msg
     if (count == 1)
     {
         CHECK(msg->len == 2 && !pins[EPD_TPS_PWRUP_PIN]);
-        regs[reg] = msg->buf[1];
+        uint8_t val = msg->buf[1];
+        if (reg == 0x04 && (val & 0x40u))
+        {
+            /* Simulate VCOM2.PROG committing VCOM[8:0] into EEPROM, clearing PROG,
+             * and latching INT1.PRGC (bit 0). */
+            nv_vcom1 = regs[0x03];
+            nv_vcom2 = (uint8_t)(0x04u | (val & 0x01u));
+            regs[0x04] = (uint8_t)(val & ~0x40u);
+            regs[0x07] |= 0x01u;
+            ++eeprom_writes;
+        }
+        else
+        {
+            regs[reg] = val;
+        }
         ++config_writes;
     }
     else
@@ -74,7 +109,11 @@ static int rt_i2c_transfer(struct rt_i2c_bus_device *dev, struct rt_i2c_msg *msg
             if (fail_read) return 0;
             *msg[1].buf = pins[EPD_TPS_PWRUP_PIN] && tick >= pg_at ? 0xfa : 0;
         }
-        else *msg[1].buf = regs[reg];
+        else
+        {
+            *msg[1].buf = regs[reg];
+            if (reg == 0x07 || reg == 0x08) regs[reg] = 0; /* read clears INT1/INT2 */
+        }
     }
     return count;
 }
@@ -152,6 +191,31 @@ int main(void)
     CHECK(tps_start_powerup() == RT_EOK && regs[0x03] == 225 && regs[0x04] == 0);
     tps_enter_sleep();
 
-    puts("PASS: TPS production ramp, power-good polling, VCOM ordering, STANDBY_HOT, runtime VCOM and discharge guards");
+    /* VCOM EEPROM burn via VCOM2.PROG (bit 6), reload verify, skip redundant burn,
+     * and cold boot adoption without overwriting VCOM1/VCOM2. */
+    bool eep_valid = true;
+    CHECK(tps_get_eeprom_vcom(&eep_valid) == 1250 && !eep_valid);
+    CHECK(tps_program_vcom(1200) != RT_EOK && tps_program_vcom(2900) != RT_EOK);
+    CHECK(eeprom_writes == 0);
+    CHECK(tps_program_vcom(1980) == RT_EOK);
+    CHECK(eeprom_writes == 1 && nv_vcom1 == 198 && (nv_vcom2 & 0x01u) == 0);
+    CHECK(tps_get_vcom() == 1980 && tps_get_eeprom_vcom(&eep_valid) == 1980 && eep_valid);
+    /* Redundant burn of the same value must skip EEPROM programming. */
+    CHECK(tps_program_vcom(1980) == RT_EOK && eeprom_writes == 1);
+    /* Test 9-bit VCOM (>2550 mV -> VCOM[8] == 1). */
+    CHECK(tps_program_vcom(2620) == RT_EOK && eeprom_writes == 2);
+    CHECK(nv_vcom1 == (262 & 0xff) && (nv_vcom2 & 0x01u) == 1);
+    /* Cold init must adopt EEPROM VCOM (2620 mV) over fallback (2100 mV) and skip
+     * writing VCOM1/VCOM2 (only 5 volatile sequence/VADJ writes). */
+    unsigned writes_before_init = config_writes;
+    CHECK(tps_init(2100) == RT_EOK);
+    CHECK(config_writes == writes_before_init + 5);
+    CHECK(tps_get_vcom() == 2620 && tps_get_eeprom_vcom(&eep_valid) == 2620 && eep_valid);
+    uint16_t reloaded = 0;
+    /* Volatile override in STANDBY_HOT must NOT fool live EEPROM reload! */
+    CHECK(tps_set_vcom(1900) == RT_EOK && pins[EPD_TPS_WAKEUP_PIN] && regs[0x03] == 190);
+    CHECK(tps_reload_eeprom_vcom(&reloaded) == RT_EOK && reloaded == 2620);
+
+    puts("PASS: TPS production ramp, power-good polling, VCOM ordering, STANDBY_HOT, runtime VCOM, VCOM2.PROG EEPROM and discharge guards");
     return 0;
 }

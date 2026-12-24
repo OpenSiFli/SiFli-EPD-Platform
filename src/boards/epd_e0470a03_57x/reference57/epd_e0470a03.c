@@ -8,13 +8,10 @@
 #include <rthw.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
+#ifdef RT_USING_FINSH
 #include <finsh.h>
 #endif
 #include "board.h"
-#ifdef HAL_TSEN_MODULE_ENABLED
-#include "bf0_hal_tsen.h"
-#endif
 #include "drv_io.h"
 #include "drv_lcd.h"
 #include "mem_section.h"
@@ -205,11 +202,7 @@ static void dvfs_restore_high(void)
 #endif
 static bool direct_active;
 static int32_t direct_changed;
-static int tsen_last_raw_c = 22;
-static int tsen_ambient_c = 22;
-static bool tsen_valid, tsen_attempted, temp_manual_override;
-static volatile bool tsen_sampling;
-static rt_tick_t tsen_sampled_at;
+static bool temp_manual_override;
 static uint32_t lut[HAL_LCDC_LOOKUP_TABLE_SIZE >> 2];
 static struct rt_semaphore finished;
 static rt_thread_t finish_thread;
@@ -302,66 +295,138 @@ static void stats_finish_request(bool success)
     rt_hw_interrupt_enable(level);
 }
 
-static int epd_estimate_ambient_temp(int raw, bool post_deep_sleep, bool thermal_load)
-{
-    /* Bias ~half a 3 C temp zone cooler so SoC/Wi-Fi/charging self-heating never
-     * selects a shorter warm-zone waveform and under-drives black-to-white erase. */
-    int boot_off = thermal_load ? 7 : 4;
-    int cool_off = thermal_load ? 9 : 6;
-    int warm_off = thermal_load ? 12 : 10;
-    if (!tsen_valid)
-    {
-        tsen_ambient_c = raw - boot_off;
-        tsen_valid = true;
-    }
-    else if (post_deep_sleep)
-    {
-        if (raw - boot_off < tsen_ambient_c)
-            tsen_ambient_c = raw - boot_off;
-        else if (raw - warm_off > tsen_ambient_c)
-            tsen_ambient_c = raw - warm_off;
-    }
-    else
-    {
-        if (raw - cool_off < tsen_ambient_c)
-            tsen_ambient_c = raw - cool_off;
-        else if (raw - warm_off > tsen_ambient_c)
-            tsen_ambient_c = raw - warm_off;
-    }
-    return tsen_ambient_c;
-}
-
 static void epd_sample_ambient_temp(bool post_deep_sleep)
 {
-#ifdef HAL_TSEN_MODULE_ENABLED
-    rt_tick_t now = rt_tick_get();
-    uint32_t retry_ms = tsen_valid ? 60000u : 300000u;
-    if ((tsen_valid || tsen_attempted) &&
-        (rt_tick_t)(now - tsen_sampled_at) < rt_tick_from_millisecond(retry_ms))
-        return;
-    if (tsen_sampling) return;
-    tsen_sampling = true;
-    tsen_attempted = true;
-    tsen_sampled_at = now;
-    TSEN_HandleTypeDef htsen;
-    memset(&htsen, 0, sizeof(htsen));
-    htsen.Instance = hwp_tsen;
-    if (HAL_TSEN_Init(&htsen) != HAL_OK)
+    /* SF32LB57X on-chip TSEN is hardware-unusable and this board has no
+     * external NTC on TPS65185 Pin 47 (TS). Keep EPD_DEFAULT_TEMP_C (21 C)
+     * initialized by epd_wave_table() without overwriting explicit overrides. */
+    (void)post_deep_sleep;
+}
+
+static void power_off(void);
+
+#ifdef RT_USING_FINSH
+static bool epd_panel_is_busy(void)
+{
+    return drawing || pipe_active || collecting || finishing ||
+           prepared_busy || prepared_in_flight;
+}
+
+static bool epd_wait_panel_idle(uint32_t timeout_ms)
+{
+    rt_tick_t start = rt_tick_get();
+    rt_tick_t limit = rt_tick_from_millisecond((int)timeout_ms);
+    while (epd_panel_is_busy())
     {
-        tsen_sampling = false;
+        if (rt_tick_get() - start >= limit) return false;
+        rt_thread_mdelay(20);
+    }
+    return true;
+}
+
+static void epd_vcom(int argc, char **argv)
+{
+    bool live_read = (argc == 1) || (argc == 2 && !strcmp(argv[1], "read"));
+    if (live_read)
+    {
+#ifdef RT_USING_PM
+        rt_pm_request(PM_SLEEP_MODE_IDLE);
+#endif
+        bool idle = epd_wait_panel_idle(3000u);
+        if (idle)
+        {
+            uint16_t live_nv = 0;
+            power_off();
+            rt_err_t rc = tps_reload_eeprom_vcom(&live_nv);
+            if (rc != RT_EOK)
+            {
+#ifdef RT_USING_PM
+                rt_pm_release(PM_SLEEP_MODE_IDLE);
+#endif
+                rt_kprintf("epd_vcom: live EEPROM read failed\n");
+                return;
+            }
+        }
+#ifdef RT_USING_PM
+        rt_pm_release(PM_SLEEP_MODE_IDLE);
+#endif
+        bool eep_valid = false;
+        uint16_t eep_mv = tps_get_eeprom_vcom(&eep_valid);
+        uint16_t act_mv = tps_get_vcom();
+        rt_kprintf("epd_vcom active=%umV (-%u.%02uV) eeprom=%umV valid=%u fallback=%umV temp=%dC(z%d)%s\n",
+                   (unsigned)act_mv, (unsigned)(act_mv / 1000u), (unsigned)((act_mv % 1000u) / 10u),
+                   (unsigned)eep_mv, (unsigned)eep_valid, (unsigned)EPD_VCOM_MV,
+                   epd_wave_get_temperature(), epd_wave_get_tempzone(),
+                   idle ? "" : " (cached)");
         return;
     }
-    int raw = HAL_TSEN_Read(&htsen);
-    HAL_TSEN_DeInit(&htsen);
-    tsen_sampling = false;
-    tsen_last_raw_c = raw;
-    if (raw <= -30 || raw >= 85) return;
-    int est = epd_estimate_ambient_temp(raw, post_deep_sleep, epd_thermal_load_active());
-    if (!temp_manual_override) epd_wave_set_temperature(est);
-#else
-    (void)post_deep_sleep;
+    if (argc == 3 && !strcmp(argv[1], "set"))
+    {
+        int mv = atoi(argv[2]);
+        if (mv < 1300 || mv > 2800) goto usage;
+#ifdef RT_USING_PM
+        rt_pm_request(PM_SLEEP_MODE_IDLE);
 #endif
+        if (!epd_wait_panel_idle(3000u))
+        {
+#ifdef RT_USING_PM
+            rt_pm_release(PM_SLEEP_MODE_IDLE);
+#endif
+            rt_kprintf("epd_vcom: panel busy, retry when idle\n");
+            return;
+        }
+        power_off();
+        rt_err_t rc = tps_set_vcom((uint16_t)mv);
+#ifdef RT_USING_PM
+        rt_pm_release(PM_SLEEP_MODE_IDLE);
+#endif
+        if (rc != RT_EOK)
+        {
+            rt_kprintf("epd_vcom: set %d mV failed\n", mv);
+            return;
+        }
+        rt_kprintf("epd_vcom: volatile VCOM set to %u mV (-%u.%02uV)\n",
+                   (unsigned)tps_get_vcom(), (unsigned)(tps_get_vcom() / 1000u),
+                   (unsigned)((tps_get_vcom() % 1000u) / 10u));
+        return;
+    }
+    if (argc == 3 && !strcmp(argv[1], "burn"))
+    {
+        int mv = atoi(argv[2]);
+        if (mv < 1300 || mv > 2800) goto usage;
+#ifdef RT_USING_PM
+        rt_pm_request(PM_SLEEP_MODE_IDLE);
+#endif
+        if (!epd_wait_panel_idle(3000u))
+        {
+#ifdef RT_USING_PM
+            rt_pm_release(PM_SLEEP_MODE_IDLE);
+#endif
+            rt_kprintf("epd_vcom: panel busy, retry when idle\n");
+            return;
+        }
+        power_off();
+        rt_err_t rc = tps_program_vcom((uint16_t)mv);
+#ifdef RT_USING_PM
+        rt_pm_release(PM_SLEEP_MODE_IDLE);
+#endif
+        if (rc != RT_EOK)
+        {
+            rt_kprintf("epd_vcom: EEPROM burn %d mV FAILED\n", mv);
+            return;
+        }
+        bool eep_valid = false;
+        uint16_t eep_mv = tps_get_eeprom_vcom(&eep_valid);
+        rt_kprintf("epd_vcom: EEPROM burned & verified %u mV (-%u.%02uV) valid=%u\n",
+                   (unsigned)eep_mv, (unsigned)(eep_mv / 1000u),
+                   (unsigned)((eep_mv % 1000u) / 10u), (unsigned)eep_valid);
+        return;
+    }
+usage:
+    rt_kprintf("usage: epd_vcom [read | set <1300..2800> | burn <1300..2800>]\n");
 }
+MSH_CMD_EXPORT(epd_vcom, read/set/burn TPS65185 VCOM EEPROM (mV));
+#endif
 
 #if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
 static const char *stats_mode_name(int mode)
@@ -420,7 +485,6 @@ static void epd_stats(int argc, char **argv)
 }
 MSH_CMD_EXPORT(epd_stats, read or reset panel completion statistics);
 
-static void power_off(void);
 #ifdef BSP_USING_LCDC
 static void epd_wave_rescan(bool clear_first);
 #endif
@@ -441,10 +505,7 @@ static void epd_wave_tune(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "auto_temp"))
     {
         temp_manual_override = false;
-        tsen_valid = false;
-        tsen_attempted = false;
-        if (!drawing) epd_sample_ambient_temp(true);
-        if (!tsen_valid) epd_wave_set_temperature(22);
+        epd_wave_set_temperature(21);
     }
 #ifdef EPD_SCAN_DVFS
     else if (argc >= 2 && !strcmp(argv[1], "dvfs"))
@@ -583,7 +644,9 @@ static void epd_wave_tune(int argc, char **argv)
     ref57_wave_get_full_boost(&full_w, &full_b);
     unsigned eff_pol = polish_half_phases ? polish_half_phases : ref57_wave_polish_half_phases();
     unsigned fhz = full_refresh_hz_x10();
-    rt_kprintf("epd_wave du=%u/%u+%u a2=%u/%u+%u gl_bw_preshake=%u auto_gl16=%u(%lu ew=%lu dd=%lu) polish=%u(%uB%uW%s) depol=%lu/%lu mode_override=%d temp_c=%d zone=%d tsen_raw=%d vcom_mv=%u full_hz=%u.%u(lel=%u) wboost=%u/%u standby_hot=%u vcom_ka_ms=%lu skipped=%lu\n",
+    bool eep_valid = false;
+    uint16_t eep_mv = tps_get_eeprom_vcom(&eep_valid);
+    rt_kprintf("epd_wave du=%u/%u+%u a2=%u/%u+%u gl_bw_preshake=%u auto_gl16=%u(%lu ew=%lu dd=%lu) polish=%u(%uB%uW%s) depol=%lu/%lu mode_override=%d temp_c=%d zone=%d vcom_mv=%u(eep=%u%s) full_hz=%u.%u(lel=%u) wboost=%u/%u standby_hot=%u vcom_ka_ms=%lu skipped=%lu\n",
                (unsigned)du_b, (unsigned)du_w, (unsigned)du_pre,
                (unsigned)a2_b, (unsigned)a2_w, (unsigned)a2_pre,
                (unsigned)bw_preshake, (unsigned)auto_gl16_enabled,
@@ -592,7 +655,7 @@ static void epd_wave_tune(int argc, char **argv)
                eff_pol, eff_pol, polish_half_phases ? "" : ":auto",
                (unsigned long)fast_depol_budget, (unsigned long)fast_depol_threshold,
                epd_wave_get_mode(), epd_wave_get_temperature(), epd_wave_get_tempzone(),
-               tsen_last_raw_c, (unsigned)tps_get_vcom(),
+               (unsigned)tps_get_vcom(), (unsigned)eep_mv, eep_valid ? "" : ":unset",
                fhz / 10u, fhz % 10u, (unsigned)ref57_wave_get_full_lel(),
                (unsigned)full_w, (unsigned)full_b,
                (unsigned)standby_hot_enabled,
@@ -1930,7 +1993,6 @@ static void LCD_Init(LCDC_HandleTypeDef *lcdc)
     standby_hot = false;
     standby_hot_enabled = true;
     temp_manual_override = false;
-    tsen_valid = false;
     panel_lcdc = lcdc;
     lcdc_config = epd_e0470a03_gyd7n6_config;
     lcdc->Init = lcdc_config;

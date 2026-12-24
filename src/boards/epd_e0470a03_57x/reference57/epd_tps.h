@@ -11,10 +11,14 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-//模组的VCOM电压(2100代表-2.10V)
+//模组的VCOM电压(2100代表-2.10V); 若TPS65185 EEPROM已烧录有效VCOM则优先沿用EEPROM值
 rt_err_t tps_init(uint16_t vcom_voltage);
 rt_err_t tps_set_vcom(uint16_t vcom_mv);
 uint16_t tps_get_vcom(void);
+uint16_t tps_get_eeprom_vcom(bool *valid);
+/* Must be called only while panel rails are off/idle (after power_off()). */
+rt_err_t tps_reload_eeprom_vcom(uint16_t *out_mv);
+rt_err_t tps_program_vcom(uint16_t vcom_mv);
 /* Serialized by the panel driver. Complete every started power-up or shut down. */
 rt_err_t tps_start_powerup(void);
 rt_err_t tps_wait_powerup(void);

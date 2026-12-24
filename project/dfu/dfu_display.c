@@ -70,7 +70,7 @@ static struct
     unsigned row_start, row_end;
     unsigned col_start, col_end;
 } dirty = {PANEL_HEIGHT, 0, PANEL_WIDTH, 0};
-static int temperature = 28;
+static int temperature = 21;
 
 extern void *__real_memcpy(void *destination, const void *source, size_t size);
 
@@ -151,34 +151,12 @@ static bool tps_rails_ready(void)
     return tps_read(TPS_PG, &rails) && (rails & TPS_ALL_RAILS) == TPS_ALL_RAILS;
 }
 
-static void tps_sample_temperature(void)
-{
-    if (!tps_write(TPS_TMST1, TPS_READ_THERM))
-        return;
-    uint32_t start = HAL_GetTick();
-    do
-    {
-        uint8_t status, value;
-        if (!tps_read(TPS_TMST1, &status))
-            return;
-        if (status & TPS_CONV_END)
-        {
-            if (tps_read(TPS_TMST_VALUE, &value))
-                temperature = (int8_t)value;
-            return;
-        }
-        HAL_Delay(1);
-    } while (HAL_GetTick() - start < 30);
-}
-
 static bool panel_power_on(void (*service)(void))
 {
     static const uint8_t settings[][2] = {
         {TPS_UPSEQ0, 0xb1}, {TPS_UPSEQ1, 0x00},
         {TPS_DWNSEQ0, 0x4e}, {TPS_DWNSEQ1, 0x84},
         {TPS_VADJ, 0x03},
-        {TPS_VCOM1, (EPD_VCOM_MV / 10) & 0xff},
-        {TPS_VCOM2, (EPD_VCOM_MV / 10) >> 8},
     };
     BSP_LCD_PowerUp();
     gpio_write(TPS_WAKEUP, true);
@@ -203,7 +181,26 @@ static bool panel_power_on(void (*service)(void))
             return false;
         }
     }
-    tps_sample_temperature();
+    /* Keep TPS65185 EEPROM VCOM when programmed (1300..2800 mV); otherwise fall
+     * back to EPD_VCOM_MV for unprogrammed PMICs (TI factory default 1250 mV). */
+    uint8_t v1 = 0, v2 = 0;
+    uint16_t nv_mv = 0;
+    bool eep_valid = tps_read(TPS_VCOM1, &v1) && tps_read(TPS_VCOM2, &v2);
+    if (eep_valid)
+        nv_mv = (uint16_t)(((uint16_t)v1 | ((uint16_t)(v2 & 0x01u) << 8)) * 10u);
+    if (!eep_valid || nv_mv < 1300u || nv_mv > 2800u)
+    {
+        uint8_t fv1 = (uint8_t)((EPD_VCOM_MV / 10) & 0xff);
+        uint8_t fv2 = (uint8_t)(((EPD_VCOM_MV / 10) >> 8) & 0x01);
+        uint8_t a1 = 0, a2 = 0;
+        if (!tps_write(TPS_VCOM1, fv1) || !tps_read(TPS_VCOM1, &a1) || a1 != fv1 ||
+            !tps_write(TPS_VCOM2, fv2) || !tps_read(TPS_VCOM2, &a2) || a2 != fv2)
+        {
+            dfu_log("DFU display: TPS VCOM fallback failed\r\n");
+            return false;
+        }
+    }
+    /* Board has no external NTC on TPS65185 Pin 47 (TS); keep fixed 21 C. */
 
     gpio_write(TPS_PWRUP, true);
     uint32_t start = HAL_GetTick();
