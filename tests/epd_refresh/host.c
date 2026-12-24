@@ -1090,7 +1090,9 @@ int main(int argc, char **argv)
         tick(2);
         unsigned base_frames = frames;
         CHECK(base_frames >= 2 && last_mode == EPD_DRAW_MODE_AUTO);
+#ifdef EPD_DISPLAY_CHUNKS
         CHECK(last_transition == EPD_FRAME_NORMAL);
+#endif
         complete();
 
         /* Consecutive reader page turns (after the prior turn completed) must stay
@@ -1102,7 +1104,9 @@ int main(int argc, char **argv)
             lv_obj_invalidate_area(reader_scr, &body);
             tick(2);
             CHECK(frames == base_frames + turn && last_mode == EPD_DRAW_MODE_AUTO);
+#ifdef EPD_DISPLAY_CHUNKS
             CHECK(last_transition == EPD_FRAME_READER_TURN);
+#endif
             complete();
         }
         /* Opening a reader menu overlay (non-L8 frame) and closing it resets the
@@ -1114,16 +1118,25 @@ int main(int argc, char **argv)
         lv_obj_set_size(overlay, 500, 240);
         lv_obj_update_layout(reader_scr);
         tick(2);
-        CHECK(frames == base_frames + 4 && last_transition == EPD_FRAME_NORMAL);
+        CHECK(frames == base_frames + 4);
+#ifdef EPD_DISPLAY_CHUNKS
+        CHECK(last_transition == EPD_FRAME_NORMAL);
+#endif
         complete();
         lv_obj_delete(overlay);
         lv_obj_invalidate_area(reader_scr, &body);
         tick(2);
-        CHECK(frames == base_frames + 5 && last_transition == EPD_FRAME_NORMAL);
+        CHECK(frames == base_frames + 5);
+#ifdef EPD_DISPLAY_CHUNKS
+        CHECK(last_transition == EPD_FRAME_NORMAL);
+#endif
         complete();
         lv_obj_invalidate_area(reader_scr, &body);
         tick(2);
-        CHECK(frames == base_frames + 6 && last_transition == EPD_FRAME_READER_TURN);
+        CHECK(frames == base_frames + 6);
+#ifdef EPD_DISPLAY_CHUNKS
+        CHECK(last_transition == EPD_FRAME_READER_TURN);
+#endif
         complete();
         /* No delayed second refresh may fire after 1.5 s of idle reading. */
         tick(1500);
