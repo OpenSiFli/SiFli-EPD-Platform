@@ -50,7 +50,7 @@ typedef struct {
     int32_t occurrence;
     int width,height,content_bottom;
     size_t offset;
-    bool dirty,instance,waiting,retired,need_build,prefs_loaded,draft_saved,draft_waiting,draft_failed;uint32_t draft_completed,edit_revision,draft_revision;
+    bool dirty,instance,waiting,retired,need_build,prefs_loaded,draft_saved,draft_waiting,draft_failed,draft_failed_armed;uint32_t draft_completed,edit_revision,draft_revision,draft_failed_tick;
     bool swipe_active, scroll_anim;int32_t swipe_x,swipe_y;
     char query[241],message[192];
     binding_t bindings[420];size_t bindings_used;
@@ -860,7 +860,7 @@ static void action(lv_event_t *event)
         if(page->mode==EDIT&&page->dirty){ask_discard();return;}
         if(page->mode==HOME){gui_app_goback();return;}
         page->mode=page->mode==DETAIL||page->mode==EDIT?page->source:HOME;request_rows();break;
-    case DISCARD:modal_close();if(b.value){if(page->status.has_draft){if(cal_runtime_submit(CAL_CLEAR_DRAFT,NULL,0,0,false,NULL,NULL)){page->waiting=true;page->completed=page->status.completed;}else notify(tr("草稿未能清除","Draft could not be cleared"));break;}page->dirty=false;page->expanded=0;page->date_invalid=false;page->mode=page->source;request_rows();}break;
+    case DISCARD:modal_close();if(b.value){if(page->status.has_draft){if(cal_runtime_submit(CAL_CLEAR_DRAFT,NULL,0,0,false,NULL,NULL)){page->waiting=true;page->completed=page->status.completed;}else notify(tr("草稿未能清除","Draft could not be cleared"));break;}page->dirty=false;page->draft_saved=false;page->draft_failed=false;page->draft_failed_armed=false;page->expanded=0;page->date_invalid=false;page->mode=page->source;request_rows();}break;
     case VIEW:if(page->view==b.value)return;page->scroll[HOME]=0;page->view=b.value;page->offset=0;request_rows();break;
     case PREV:case NEXT:{int sign=b.action==NEXT?1:-1;if(page->view<=1)navigate_month(sign*(page->view==0?6:1));else {epd_date_t d=epd_date_from_day(epd_date_day(page->selected)+sign*(page->view==2?7:1));if(epd_date_valid(d))page->selected=d;}page->offset=0;request_rows();break;}
     case TODAY:{epd_date_t d=today();if(epd_date_valid(d)){page->selected=d;page->offset=0;request_rows();}else notify(tr("系统时间尚未设置","System time is not set"));break;}
@@ -901,7 +901,7 @@ static void action(lv_event_t *event)
     case CALC_MODE:page->calc_mode=(page->calc_mode+1)%3;break;
     default:break;
     }
-    if(page->mode==EDIT){++page->edit_revision;page->draft_saved=false;page->draft_failed=false;}page->need_build=true;
+    if(page->mode==EDIT){++page->edit_revision;page->draft_saved=false;page->draft_failed=false;page->draft_failed_armed=false;}page->need_build=true;
     cal_runtime_ui_request();
     if(page->timer&&(b.action==VIEW||b.action==PREV||b.action==NEXT||b.action==TODAY||b.action==MONTH||b.action==DAY))lv_timer_set_period(page->timer,0);
 }
@@ -910,7 +910,7 @@ bool cal_ui_flush(void)
     if(!page||page->retired||page->mode!=EDIT)return true;
     if(!cal_runtime_start())return false;
     cal_status_t *status=&page->status;cal_runtime_status(status);
-    if(page->draft_waiting&&status->completed!=page->draft_completed){page->draft_waiting=false;page->draft_failed=*status->error!=0;page->draft_saved=!page->draft_failed&&page->draft_revision==page->edit_revision;}
+    if(page->draft_waiting&&status->completed!=page->draft_completed){page->draft_waiting=false;page->draft_failed=*status->error!=0;page->draft_saved=!page->draft_failed&&page->draft_revision==page->edit_revision;if(page->draft_failed)notify(status->error);}
     if(page->draft_waiting||page->waiting||page->draft_failed)return false;
     if(page->input&&!page->draft_saved&&!field_apply())return false;
     if(!page->dirty||page->draft_saved)return true;
@@ -950,6 +950,10 @@ void cal_ui_update(void)
     if(query_changed)request_rows();
     if(page->pending_id&&page->status.ready){if(cal_runtime_event(page->pending_id,&page->draft)){page->mode=DETAIL;page->source=HOME;page->occurrence=intent_day;page->need_build=true;}page->pending_id=0;}
     if(page->draft_waiting&&page->status.completed!=page->draft_completed){page->draft_waiting=false;page->draft_failed=*page->status.error!=0;page->draft_saved=!page->draft_failed&&page->draft_revision==page->edit_revision;if(page->draft_failed)notify(page->status.error);}
+    if(page->draft_failed){
+        if(!page->draft_failed_armed){page->draft_failed_armed=true;page->draft_failed_tick=rt_tick_get();}
+        else if((uint32_t)(rt_tick_get()-page->draft_failed_tick)>=rt_tick_from_millisecond(6000)){page->draft_failed=false;page->draft_failed_armed=false;}
+    }else page->draft_failed_armed=false;
     if(page->waiting&&page->status.completed!=page->completed){page->waiting=false;if(*page->status.error)notify(page->status.error);else if(*page->status.result)notify(page->status.result);else if(page->status.preview){char title[96];snprintf(title,sizeof(title),tr("导入：新增 %u 项，重复 %u 项","Import: %u new, %u existing"),(unsigned)page->status.import_new,(unsigned)page->status.import_existing);
         const char *items[]={tr("导入并更新重复项","Import and update existing"),tr("仅导入新事项","Import new events only"),tr("取消","Cancel")};choice(title,items,3,IMPORT,-1);}else {page->dirty=false;page->expanded=0;page->date_invalid=false;page->today_valid=false;page->mode=page->source==SEARCH?SEARCH:HOME;request_rows();page->need_build=true;}}
     if(old!=page->status.revision){if(*page->status.error)snprintf(page->message,sizeof(page->message),"%s",page->status.error);

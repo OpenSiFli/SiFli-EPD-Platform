@@ -217,6 +217,23 @@ static void safe_copy_str(char *dst, size_t cap, const char *src)
     dst[i] = '\0';
 }
 
+/* RT-Thread object names (char name[RT_NAME_MAX]) are NOT NUL-terminated when
+ * full length (e.g. "wlan_job", "audiosvr"), so cap strictly at src_cap and
+ * keep only printable ASCII to prevent leaking adjacent struct fields into JSON. */
+static void safe_copy_thread_name(char *dst, size_t cap, const char *src, size_t src_cap)
+{
+    if (!dst || cap == 0) return;
+    if (!src || src_cap == 0) { dst[0] = '\0'; return; }
+    size_t out = 0;
+    for (size_t i = 0; i < src_cap && out + 1 < cap && src[i] != '\0'; ++i)
+    {
+        unsigned char c = (unsigned char)src[i];
+        if (c >= 0x20u && c <= 0x7eu)
+            dst[out++] = (char)c;
+    }
+    dst[out] = '\0';
+}
+
 /* ---------- Secret-redacting ulog ring backend ---------- */
 
 static void ulog_ring_append_raw(const char *buf, size_t len)
@@ -439,7 +456,8 @@ static void snapshot_common_prefix(epd_crash_type_t type)
 
     rt_thread_t cur = rt_thread_self();
     if (cur)
-        safe_copy_str(s_crash_rec.thread_name, sizeof(s_crash_rec.thread_name), cur->name);
+        safe_copy_thread_name(s_crash_rec.thread_name, sizeof(s_crash_rec.thread_name),
+                              cur->name, sizeof(cur->name));
     else
         safe_copy_str(s_crash_rec.thread_name, sizeof(s_crash_rec.thread_name), "isr/none");
 
@@ -747,14 +765,7 @@ static void persist_crash_record(const epd_crash_record_t *rec)
         json + pos, buf_cap - pos,
         "{\"schema\":1,\"chip_id\":\"%s\",\"crash_type\":\"%s\",\"fw_version\":\"%s\","
         "\"build_id\":\"%s\",\"uptime_ms\":%lu,\"boot_count\":%lu,\"crash_loop_count\":%lu,"
-        "\"reset_reason\":%lu,\"occurred_at\":%lu,\"thread\":\"%s\","
-        "\"registers\":{\"r0\":\"0x%08lx\",\"r1\":\"0x%08lx\",\"r2\":\"0x%08lx\",\"r3\":\"0x%08lx\","
-        "\"r4\":\"0x%08lx\",\"r5\":\"0x%08lx\",\"r6\":\"0x%08lx\",\"r7\":\"0x%08lx\","
-        "\"r8\":\"0x%08lx\",\"r9\":\"0x%08lx\",\"r10\":\"0x%08lx\",\"r11\":\"0x%08lx\","
-        "\"r12\":\"0x%08lx\",\"sp\":\"0x%08lx\",\"lr\":\"0x%08lx\",\"pc\":\"0x%08lx\","
-        "\"psr\":\"0x%08lx\",\"exc_return\":\"0x%08lx\"},"
-        "\"fault_regs\":{\"cfsr\":\"0x%08lx\",\"hfsr\":\"0x%08lx\",\"mmfar\":\"0x%08lx\","
-        "\"bfar\":\"0x%08lx\",\"shcsr\":\"0x%08lx\"},",
+        "\"reset_reason\":%lu,\"occurred_at\":%lu,\"thread\":\"",
         epd_device_id_get(),
         crash_type_name(rec->crash_type),
         rec->fw_version[0] ? rec->fw_version : "unknown",
@@ -763,8 +774,17 @@ static void persist_crash_record(const epd_crash_record_t *rec)
         (unsigned long)rec->boot_count,
         (unsigned long)rec->crash_loop_count,
         (unsigned long)rec->reset_reason,
-        now_u,
-        rec->thread_name,
+        now_u);
+    pos = json_escape_append(json, buf_cap, pos, rec->thread_name, sizeof(rec->thread_name));
+    pos += (size_t)rt_snprintf(
+        json + pos, buf_cap - pos,
+        "\",\"registers\":{\"r0\":\"0x%08lx\",\"r1\":\"0x%08lx\",\"r2\":\"0x%08lx\",\"r3\":\"0x%08lx\","
+        "\"r4\":\"0x%08lx\",\"r5\":\"0x%08lx\",\"r6\":\"0x%08lx\",\"r7\":\"0x%08lx\","
+        "\"r8\":\"0x%08lx\",\"r9\":\"0x%08lx\",\"r10\":\"0x%08lx\",\"r11\":\"0x%08lx\","
+        "\"r12\":\"0x%08lx\",\"sp\":\"0x%08lx\",\"lr\":\"0x%08lx\",\"pc\":\"0x%08lx\","
+        "\"psr\":\"0x%08lx\",\"exc_return\":\"0x%08lx\"},"
+        "\"fault_regs\":{\"cfsr\":\"0x%08lx\",\"hfsr\":\"0x%08lx\",\"mmfar\":\"0x%08lx\","
+        "\"bfar\":\"0x%08lx\",\"shcsr\":\"0x%08lx\"},",
         (unsigned long)rec->r[0], (unsigned long)rec->r[1], (unsigned long)rec->r[2], (unsigned long)rec->r[3],
         (unsigned long)rec->r[4], (unsigned long)rec->r[5], (unsigned long)rec->r[6], (unsigned long)rec->r[7],
         (unsigned long)rec->r[8], (unsigned long)rec->r[9], (unsigned long)rec->r[10], (unsigned long)rec->r[11],
@@ -968,6 +988,7 @@ void epd_error_report(const char *app_id, const char *category, const char *deta
 {
     ensure_rt_init();
     if (!category || !category[0]) return;
+    if (!storage_available(STORAGE_FLASH)) return;
 
     const size_t cap = 2048u;
     char *json = epd_app_alloc(cap, EPD_APP_PSRAM);
@@ -1016,6 +1037,7 @@ RTM_EXPORT(epd_error_report);
 uint32_t epd_crash_pending_count(void)
 {
     uint32_t count = 0;
+    if (!storage_available(STORAGE_FLASH)) return 0u;
     storage_lock();
     DIR *d = opendir(EPD_CRASH_PENDING_DIR);
     if (d)
@@ -1036,6 +1058,7 @@ bool epd_crash_next_pending(char *out_path, size_t out_cap)
 {
     if (!out_path || out_cap < 32u) return false;
     out_path[0] = '\0';
+    if (!storage_available(STORAGE_FLASH)) return false;
     char oldest[128] = {0};
     storage_lock();
     DIR *d = opendir(EPD_CRASH_PENDING_DIR);
@@ -1060,6 +1083,7 @@ bool epd_crash_next_pending(char *out_path, size_t out_cap)
 void epd_crash_mark_uploaded(const char *path)
 {
     if (!path || !path[0]) return;
+    if (!storage_available(STORAGE_FLASH)) return;
     storage_lock();
     unlink(path);
     storage_unlock();

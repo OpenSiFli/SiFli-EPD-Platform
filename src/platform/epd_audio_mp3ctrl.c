@@ -898,7 +898,8 @@ static void replace(mp3ctrl_handle ctrl)
     mp3_cmt_t  *p_cmd;
 
     ctrl->fade_out_state = FADE_NONE;
-    audio_ioctl(ctrl->client, AUDIO_IOCTL_FADE_OUT_STOP, 0);
+    if (ctrl->client)
+        audio_ioctl(ctrl->client, AUDIO_IOCTL_FADE_OUT_STOP, 0);
 
 #if RT_USING_DFS
     if (ctrl->is_file && ctrl->fd >= 0)
@@ -1252,6 +1253,11 @@ static rt_err_t mp3ctrl_memory_pause(mp3ctrl_handle ctrl)
     }
     return audio_stream_memory_pause(ctrl->memory_cookie);
 }
+
+static rt_err_t mp3ctrl_memory_resume(mp3ctrl_handle ctrl)
+{
+    return audio_stream_memory_resume(ctrl->memory_cookie);
+}
 #endif
 
 static void mp3ctrl_thread_entry_file(void *parameter)
@@ -1308,6 +1314,7 @@ static void mp3ctrl_thread_entry_file(void *parameter)
             if (ctrl->is_file_end
                     || is_paused
                     || ctrl->is_suspended
+                    || !ctrl->client
                     || (get_server_current_device() != AUDIO_DEVICE_SPEAKER))
             {
                 break;
@@ -1332,6 +1339,7 @@ static void mp3ctrl_thread_entry_file(void *parameter)
         if (is_closing)
         {
             if (ctrl->is_suspended
+                    || !ctrl->client
                     || (ctrl->fade_out_state == FADE_END)
                     || !audio_ioctl(ctrl->client, AUDIO_IOCTL_IS_FADE_OUT_DONE, NULL))
             {
@@ -1377,6 +1385,15 @@ static void mp3ctrl_thread_entry_file(void *parameter)
         if (evt & MP3_EVENT_FLAG_RESUME)
         {
             LOG_I("mp3-->play p=%d s=%d", is_paused, ctrl->is_suspended);
+#ifdef RT_USING_MEMHEAP_OWNER
+            ctrl->memory_result = mp3ctrl_memory_resume(ctrl);
+            if (ctrl->memory_result != RT_EOK)
+            {
+                is_paused = 1;
+                rt_event_send(ctrl->api_event, API_EVENT_RESUME);
+                continue;
+            }
+#endif
             ctrl->is_suspended = 0;
             if (is_paused == 1)
             {
@@ -1391,6 +1408,15 @@ static void mp3ctrl_thread_entry_file(void *parameter)
         }
         if (evt & MP3_EVENT_FLAG_PLAY)
         {
+#ifdef RT_USING_MEMHEAP_OWNER
+            ctrl->memory_result = mp3ctrl_memory_resume(ctrl);
+            if (ctrl->memory_result != RT_EOK)
+            {
+                is_paused = 1;
+                rt_event_send(ctrl->api_event, API_EVENT_PLAY);
+                continue;
+            }
+#endif
             if (is_paused == 1)
             {
                 is_paused = 0; //resume
@@ -1405,19 +1431,39 @@ static void mp3ctrl_thread_entry_file(void *parameter)
         if (evt & MP3_EVENT_FLAG_SEEK)
         {
             uint32_t offset;
+            mp3_slist_lock(ctrl);
+            mp3_cmt_t  *p_cmd = NULL;
+            rt_slist_t *first = rt_slist_first(&ctrl->cmd_slist);
+            if (first)
+            {
+                p_cmd = rt_slist_entry(first, mp3_cmt_t, snode);
+                rt_slist_remove(&ctrl->cmd_slist, first);
+            }
+            mp3_slist_unlock(ctrl);
+            if (!p_cmd)
+            {
+#ifdef RT_USING_MEMHEAP_OWNER
+                ctrl->memory_result = -RT_EINVAL;
+#endif
+                rt_event_send(ctrl->api_event, API_EVENT_SEEK);
+                continue;
+            }
+#ifdef RT_USING_MEMHEAP_OWNER
+            ctrl->memory_result = mp3ctrl_memory_resume(ctrl);
+            if (ctrl->memory_result != RT_EOK)
+            {
+                audio_mem_free(p_cmd);
+                is_paused = 1;
+                rt_event_send(ctrl->api_event, API_EVENT_SEEK);
+                continue;
+            }
+#endif
             is_paused = 0; //pause
             if (ctrl->client)
                 audio_server_set_speaker_tx_draining();
 #if RT_USING_DFS
             if (ctrl->is_file) mp3_pf_set_paused(ctrl, true);
 #endif
-            mp3_slist_lock(ctrl);
-            mp3_cmt_t  *p_cmd;
-            rt_slist_t *first = rt_slist_first(&ctrl->cmd_slist);
-            RT_ASSERT(first);
-            p_cmd = rt_slist_entry(first, mp3_cmt_t, snode);
-            rt_slist_remove(&ctrl->cmd_slist, first);
-            mp3_slist_unlock(ctrl);
 #if RT_USING_DFS
             if (ctrl->is_file)
                 lseek(ctrl->fd, ctrl->tag_len, SEEK_SET);
@@ -1485,6 +1531,27 @@ static void mp3ctrl_thread_entry_file(void *parameter)
 
         if (evt & MP3_EVENT_FLAG_NEXT)
         {
+#ifdef RT_USING_MEMHEAP_OWNER
+            ctrl->memory_result = mp3ctrl_memory_resume(ctrl);
+            if (ctrl->memory_result != RT_EOK)
+            {
+                mp3_slist_lock(ctrl);
+                rt_slist_t *first = rt_slist_first(&ctrl->cmd_slist);
+                if (first)
+                {
+                    mp3_cmt_t *p_cmd = rt_slist_entry(first, mp3_cmt_t, snode);
+                    rt_slist_remove(&ctrl->cmd_slist, first);
+#if RT_USING_DFS
+                    if (p_cmd->next_is_file && p_cmd->next_fd >= 0) close(p_cmd->next_fd);
+#endif
+                    audio_mem_free(p_cmd);
+                }
+                mp3_slist_unlock(ctrl);
+                is_paused = 1;
+                rt_event_send(ctrl->api_event, API_EVENT_NEXT);
+                continue;
+            }
+#endif
             frame_err = 0;
             ctrl->frame_index = 0;
             ctrl->last_display_seconds = -1;
@@ -1546,10 +1613,13 @@ static void mp3ctrl_thread_entry_file(void *parameter)
 
         if (find_sync_in_cache(ctrl) < 0)
         {
-            uint32_t cache_time_ms = 150;
-            audio_server_set_speaker_tx_draining();
-            audio_ioctl(ctrl->client, AUDIO_IOCTL_FLUSH_TIME_MS, &cache_time_ms);
-            rt_thread_mdelay(cache_time_ms + 20);
+            if (ctrl->client)
+            {
+                uint32_t cache_time_ms = 150;
+                audio_server_set_speaker_tx_draining();
+                audio_ioctl(ctrl->client, AUDIO_IOCTL_FLUSH_TIME_MS, &cache_time_ms);
+                rt_thread_mdelay(cache_time_ms + 20);
+            }
             if (ctrl->fade_out_state == FADE_START)
             {
                 ctrl->fade_out_state = FADE_END;
@@ -1703,6 +1773,9 @@ static void mp3ctrl_thread_entry_file(void *parameter)
                     ctrl->is_file_end = 1;
                     ctrl->cache_bytesLeft = 0;
                     is_paused = 1;
+#ifdef RT_USING_MEMHEAP_OWNER
+                    ctrl->memory_result = mp3ctrl_memory_pause(ctrl);
+#endif
                     if (ctrl->callback && 0 == is_closing)
                         mp3ctrl_callback(ctrl, as_callback_cmd_play_to_end, ctrl->userdata, 0);
                     continue;
@@ -1843,6 +1916,7 @@ static void wave_thread_entry_file(void *parameter)
             if (ctrl->is_file_end
                     || is_paused
                     || ctrl->is_suspended
+                    || !ctrl->client
                     || (get_server_current_device() != AUDIO_DEVICE_SPEAKER))
             {
                 break;
@@ -1867,6 +1941,7 @@ static void wave_thread_entry_file(void *parameter)
         if (is_closing)
         {
             if (ctrl->is_suspended
+                    || !ctrl->client
                     || (ctrl->fade_out_state == FADE_END)
                     || !audio_ioctl(ctrl->client, AUDIO_IOCTL_IS_FADE_OUT_DONE, NULL))
             {
@@ -1899,6 +1974,15 @@ static void wave_thread_entry_file(void *parameter)
         }
         if (evt & MP3_EVENT_FLAG_RESUME)
         {
+#ifdef RT_USING_MEMHEAP_OWNER
+            ctrl->memory_result = mp3ctrl_memory_resume(ctrl);
+            if (ctrl->memory_result != RT_EOK)
+            {
+                is_paused = 1;
+                rt_event_send(ctrl->api_event, API_EVENT_RESUME);
+                continue;
+            }
+#endif
             ctrl->is_suspended = 0;
             LOG_I("wav-->play p=%d s=%d", is_paused, ctrl->is_suspended);
             if (is_paused == 1)
@@ -1914,6 +1998,15 @@ static void wave_thread_entry_file(void *parameter)
         }
         if (evt & MP3_EVENT_FLAG_PLAY)
         {
+#ifdef RT_USING_MEMHEAP_OWNER
+            ctrl->memory_result = mp3ctrl_memory_resume(ctrl);
+            if (ctrl->memory_result != RT_EOK)
+            {
+                is_paused = 1;
+                rt_event_send(ctrl->api_event, API_EVENT_PLAY);
+                continue;
+            }
+#endif
             ctrl->is_suspended = 0;
             if (is_paused == 1)
             {
@@ -1928,6 +2021,33 @@ static void wave_thread_entry_file(void *parameter)
         if (evt & MP3_EVENT_FLAG_SEEK)
         {
             uint32_t offset  = -1;
+            mp3_slist_lock(ctrl);
+            mp3_cmt_t  *p_cmd = NULL;
+            rt_slist_t *first = rt_slist_first(&ctrl->cmd_slist);
+            if (first)
+            {
+                p_cmd = rt_slist_entry(first, mp3_cmt_t, snode);
+                rt_slist_remove(&ctrl->cmd_slist, first);
+            }
+            mp3_slist_unlock(ctrl);
+            if (!p_cmd)
+            {
+#ifdef RT_USING_MEMHEAP_OWNER
+                ctrl->memory_result = -RT_EINVAL;
+#endif
+                rt_event_send(ctrl->api_event, API_EVENT_SEEK);
+                continue;
+            }
+#ifdef RT_USING_MEMHEAP_OWNER
+            ctrl->memory_result = mp3ctrl_memory_resume(ctrl);
+            if (ctrl->memory_result != RT_EOK)
+            {
+                audio_mem_free(p_cmd);
+                is_paused = 1;
+                rt_event_send(ctrl->api_event, API_EVENT_SEEK);
+                continue;
+            }
+#endif
             is_paused = 0; //pause
             ctrl->last_display_seconds = -1;
             if (ctrl->client)
@@ -1935,13 +2055,6 @@ static void wave_thread_entry_file(void *parameter)
 #if RT_USING_DFS
             if (ctrl->is_file) mp3_pf_set_paused(ctrl, true);
 #endif
-            mp3_slist_lock(ctrl);
-            mp3_cmt_t  *p_cmd;
-            rt_slist_t *first = rt_slist_first(&ctrl->cmd_slist);
-            RT_ASSERT(first);
-            p_cmd = rt_slist_entry(first, mp3_cmt_t, snode);
-            rt_slist_remove(&ctrl->cmd_slist, first);
-            mp3_slist_unlock(ctrl);
             offset = (uint32_t)p_cmd->cmd_paramter1 * (uint64_t)ctrl->wave_bytes_per_second;
             if (offset != -1)
             {
@@ -1965,6 +2078,27 @@ static void wave_thread_entry_file(void *parameter)
 
         if (evt & MP3_EVENT_FLAG_NEXT)
         {
+#ifdef RT_USING_MEMHEAP_OWNER
+            ctrl->memory_result = mp3ctrl_memory_resume(ctrl);
+            if (ctrl->memory_result != RT_EOK)
+            {
+                mp3_slist_lock(ctrl);
+                rt_slist_t *first = rt_slist_first(&ctrl->cmd_slist);
+                if (first)
+                {
+                    mp3_cmt_t *p_cmd = rt_slist_entry(first, mp3_cmt_t, snode);
+                    rt_slist_remove(&ctrl->cmd_slist, first);
+#if RT_USING_DFS
+                    if (p_cmd->next_is_file && p_cmd->next_fd >= 0) close(p_cmd->next_fd);
+#endif
+                    audio_mem_free(p_cmd);
+                }
+                mp3_slist_unlock(ctrl);
+                is_paused = 1;
+                rt_event_send(ctrl->api_event, API_EVENT_NEXT);
+                continue;
+            }
+#endif
             ctrl->last_display_seconds = -1;
             ctrl->frame_index = 0;
 #if RT_USING_DFS
@@ -2080,10 +2214,13 @@ check_write_result:
         if (len <= 0)
         {
             //wait cache out to speaker
-            uint32_t cache_time_ms = 150;
-            audio_server_set_speaker_tx_draining();
-            audio_ioctl(ctrl->client, AUDIO_IOCTL_FLUSH_TIME_MS, &cache_time_ms);
-            rt_thread_mdelay(cache_time_ms + 20);
+            if (ctrl->client)
+            {
+                uint32_t cache_time_ms = 150;
+                audio_server_set_speaker_tx_draining();
+                audio_ioctl(ctrl->client, AUDIO_IOCTL_FLUSH_TIME_MS, &cache_time_ms);
+                rt_thread_mdelay(cache_time_ms + 20);
+            }
             ctrl->is_file_end = 1;
             if (ctrl->fade_out_state == FADE_START)
             {
@@ -2172,6 +2309,9 @@ check_write_result:
                 LOG_E("wav client open failed sr=%u ch=%u",
                       (unsigned)pa.write_samplerate, (unsigned)pa.write_channnel_num);
                 is_paused = 1;
+#ifdef RT_USING_MEMHEAP_OWNER
+                ctrl->memory_result = mp3ctrl_memory_pause(ctrl);
+#endif
                 if (ctrl->callback && 0 == is_closing)
                     mp3ctrl_callback(ctrl, as_callback_cmd_play_to_end, ctrl->userdata, 0);
                 continue;
@@ -2655,14 +2795,14 @@ PUBLIC_API int mp3ctrl_resume(mp3ctrl_handle handle)
     {
         return -1;
     }
-#ifdef RT_USING_MEMHEAP_OWNER
-    rt_err_t result = audio_stream_memory_resume(handle->memory_cookie);
-    if (result != RT_EOK) return result;
-#endif
     rt_event_send(handle->event, MP3_EVENT_FLAG_RESUME);
     rt_uint32_t evt;
     rt_event_recv(handle->api_event, API_EVENT_RESUME, RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, RT_WAITING_FOREVER, &evt);
+#ifdef RT_USING_MEMHEAP_OWNER
+    return handle->memory_result;
+#else
     return 0;
+#endif
 }
 
 PUBLIC_API int mp3ctrl_play(mp3ctrl_handle handle)
@@ -2673,15 +2813,15 @@ PUBLIC_API int mp3ctrl_play(mp3ctrl_handle handle)
         return -1;
     }
     LOG_I("mp3ctrl_play h=0x%x\n", (uint32_t)handle);
-#ifdef RT_USING_MEMHEAP_OWNER
-    rt_err_t result = audio_stream_memory_resume(handle->memory_cookie);
-    if (result != RT_EOK) return result;
-#endif
     rt_uint32_t evt;
     rt_event_send(handle->event, MP3_EVENT_FLAG_PLAY);
     rt_event_recv(handle->api_event, API_EVENT_PLAY, RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, RT_WAITING_FOREVER, &evt);
     LOG_I("mp3ctrl_play ok");
+#ifdef RT_USING_MEMHEAP_OWNER
+    return handle->memory_result;
+#else
     return 0;
+#endif
 }
 
 PUBLIC_API int mp3ctrl_pause(mp3ctrl_handle handle)
@@ -2766,7 +2906,8 @@ PUBLIC_API int mp3ctrl_ioctl(mp3ctrl_handle handle, int cmd, uint32_t param)
         }
 
         mp3_cmt_t *cmd_msg = audio_mem_calloc(1, sizeof(mp3_cmt_t));
-        RT_ASSERT(cmd_msg);
+        if (!cmd_msg)
+            return -RT_ENOMEM;
         cmd_msg->cmd = MP3_NEXT;
 
 #if RT_USING_DFS
@@ -2816,18 +2957,7 @@ Error:
             cmd_msg->next_buffer = (uint8_t *)p->filename;
             cmd_msg->cmd_paramter1 = (void *)p->len;
         }
-        /* The staged input is still caller-owned until the command is queued. */
-#ifdef RT_USING_MEMHEAP_OWNER
-        rt_err_t result = audio_stream_memory_resume(handle->memory_cookie);
-        if (result != RT_EOK)
-        {
-#if RT_USING_DFS
-            if (cmd_msg->next_is_file) close(cmd_msg->next_fd);
-#endif
-            audio_mem_free(cmd_msg);
-            return result;
-        }
-#endif
+        /* Resume memory credit on the decode thread to serialize with EOF pause. */
         mp3_slist_lock(handle);
         rt_slist_append(&handle->cmd_slist, &cmd_msg->snode);
         mp3_slist_unlock(handle);
@@ -2835,7 +2965,11 @@ Error:
         rt_uint32_t evt;
         rt_event_recv(handle->api_event, API_EVENT_NEXT, RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, RT_WAITING_FOREVER, &evt);
         LOG_I("mp3ctrl next ok");
+#ifdef RT_USING_MEMHEAP_OWNER
+        return handle->memory_result;
+#else
         return 0;
+#endif
     }
     if (cmd == MP3CTRL_IOCTRL_THREAD_PRIORITY)
     {
@@ -2945,13 +3079,10 @@ PUBLIC_API int mp3ctrl_seek(mp3ctrl_handle handle, uint32_t seconds)
         LOG_I("mp3 seek h=0x%x", (uint32_t)handle);
         return -1;
     }
-#ifdef RT_USING_MEMHEAP_OWNER
-    rt_err_t result = audio_stream_memory_resume(handle->memory_cookie);
-    if (result != RT_EOK) return result;
-#endif
     LOG_I("mp3 seek h=0x%x o=%d", (uint32_t)handle, seconds);
     mp3_cmt_t *cmd = audio_mem_calloc(1, sizeof(mp3_cmt_t));
-    RT_ASSERT(cmd);
+    if (!cmd)
+        return -RT_ENOMEM;
     cmd->cmd = MP3_SEEK;
     cmd->cmd_paramter1 = (void *)seconds;
     mp3_slist_lock(handle);
@@ -2961,7 +3092,11 @@ PUBLIC_API int mp3ctrl_seek(mp3ctrl_handle handle, uint32_t seconds)
     rt_uint32_t evt;
     rt_event_recv(handle->api_event, API_EVENT_SEEK, RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, RT_WAITING_FOREVER, &evt);
 
+#ifdef RT_USING_MEMHEAP_OWNER
+    return handle->memory_result;
+#else
     return 0;
+#endif
 }
 
 /* wav input */

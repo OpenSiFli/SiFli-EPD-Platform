@@ -634,6 +634,36 @@ static epd_ai_error_t set_selection(demo_record_t *r, const char *id, const char
 }
 static epd_ai_error_t new_session(const char *id, const char *model)
 {
+    /* Reuse the active session if it is already empty (no messages, no draft,
+     * no custom title) instead of leaking orphan chat-XXXXXXXX.bin files on /flash. */
+    if (state->record->id != 0 && state->record->count == 0 &&
+        !state->record->draft[0] && !state->view.draft[0] && !state->record->title[0])
+    {
+        bool same_selection = (!id[0] && !model[0]) ||
+            (!strcmp(state->record->profile, id) && !strcmp(state->record->model, model));
+        if (!same_selection)
+        {
+            epd_ai_error_t error = set_selection(state->record, id, model);
+            if (error != EPD_AI_OK) return error;
+            lock();
+            state->record->status = DEMO_READY;
+            state->record->error = EPD_AI_OK;
+            memset(&state->record->failure, 0, sizeof(state->record->failure));
+            dirty_locked();
+            restore_status_locked();
+            publish_locked();
+            unlock();
+            return save_current() ? EPD_AI_OK : EPD_AI_STORAGE;
+        }
+        lock();
+        state->record->status = DEMO_READY;
+        state->record->error = EPD_AI_OK;
+        memset(&state->record->failure, 0, sizeof(state->record->failure));
+        restore_status_locked();
+        publish_locked();
+        unlock();
+        return EPD_AI_OK;
+    }
     if (state->index.count >= DEMO_MAX_SESSIONS || state->index.next_id == UINT32_MAX) return EPD_AI_LIMIT;
     if (!save_current()) return EPD_AI_STORAGE;
     size_t head = offsetof(demo_record_t, messages);

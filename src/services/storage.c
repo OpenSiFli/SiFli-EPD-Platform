@@ -20,7 +20,19 @@
 #endif
 
 static struct rt_mutex io_lock;
+static volatile bool io_lock_ready;
 static bool flash_mounted;
+
+static int storage_lock_init(void)
+{
+    if (!io_lock_ready)
+    {
+        rt_mutex_init(&io_lock, "storage", RT_IPC_FLAG_PRIO);
+        io_lock_ready = true;
+    }
+    return 0;
+}
+INIT_PREV_EXPORT(storage_lock_init);
 #ifdef PKG_USING_EPD_SDCARD
 static uint32_t apps_session;
 
@@ -53,10 +65,26 @@ static const struct romfs_dirent root = {
     ROMFS_DIRENT_DIR, "/", (const rt_uint8_t *)directories, sizeof(directories) / sizeof(directories[0])
 };
 
-void storage_lock(void) { rt_mutex_take(&io_lock, RT_WAITING_FOREVER); }
-bool storage_try_lock(void) { return rt_mutex_take(&io_lock, 0) == RT_EOK; }
-bool storage_lock_for(rt_tick_t timeout) { return rt_mutex_take(&io_lock, timeout) == RT_EOK; }
-void storage_unlock(void) { rt_mutex_release(&io_lock); }
+void storage_lock(void)
+{
+    if (!io_lock_ready) return;
+    rt_mutex_take(&io_lock, RT_WAITING_FOREVER);
+}
+bool storage_try_lock(void)
+{
+    if (!io_lock_ready) return false;
+    return rt_mutex_take(&io_lock, 0) == RT_EOK;
+}
+bool storage_lock_for(rt_tick_t timeout)
+{
+    if (!io_lock_ready) return false;
+    return rt_mutex_take(&io_lock, timeout) == RT_EOK;
+}
+void storage_unlock(void)
+{
+    if (!io_lock_ready) return;
+    rt_mutex_release(&io_lock);
+}
 RTM_EXPORT(storage_lock);
 RTM_EXPORT(storage_try_lock);
 RTM_EXPORT(storage_unlock);
@@ -282,7 +310,7 @@ void storage_format_size(uint64_t bytes, char *text, size_t size)
 
 void storage_init(void)
 {
-    rt_mutex_init(&io_lock, "storage", RT_IPC_FLAG_PRIO);
+    storage_lock_init();
     if (dfs_mount(NULL, "/", "rom", 0, &root) != 0)
     {
         rt_kprintf("[storage] root mount failed\n");
