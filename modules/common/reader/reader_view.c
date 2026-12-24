@@ -6554,9 +6554,17 @@ static void turn_continue(view_state_t **current)
     if (!remaining || view.failure) return;
     int direction = remaining < 0 ? -1 : 1;
     if (direction > 0 && !view.progress.complete) return;
+    if (direction > 0 && !view.progress.chapters && view.progress.source_total &&
+        !view.progress.source_next) {
+        int boundary_ready = document_target_require(view.document, true);
+        if (boundary_ready == 0) return;
+        document_target_require(view.document, false);
+        if (boundary_ready > 0) document_progress(view.document, &view.progress);
+    }
     bool adjacent = direction < 0 ? view.progress.source_begin ||
         (view.progress.chapters && view.progress.chapter) : view.progress.chapters ?
-        view.progress.chapter + 1 < view.progress.chapters : view.progress.source_next < view.progress.source_total;
+        view.progress.chapter + 1 < view.progress.chapters :
+        (view.progress.source_next && view.progress.source_next < view.progress.source_total);
     view.segment_turns = 0;
     if (!adjacent) {
         if (!view.building->count && !cursor_equal(view.building->start, view.anchor)) {
@@ -6640,7 +6648,7 @@ static void follow_toc(unsigned index, view_state_t **current)
         return;
     }
     document_t *document = document_toc_open(view.document, index, error, sizeof(error));
-    target_select(document, target, current);
+    target_select(document, !strncmp(target, "txt-byte-", 9) ? "" : target, current);
 }
 static void navigation_resolve(view_state_t **current)
 {
@@ -6729,6 +6737,8 @@ static void command_apply(view_command_t command, view_state_t **current)
     }
     else { frame_release(view.rendering); view.rendering = NULL; }
     document_record_cancel(view.back_request); view.back_request = NULL;
+    if (view.segment_turns && !view.link_target[0])
+        document_target_require(view.document, false);
     view.segment_turns = view.deferred_turns = 0;
     view.forward_step = false;
     view.numeric_target = false;
@@ -6775,7 +6785,13 @@ static void command_apply(view_command_t command, view_state_t **current)
         view.boundary_target = view.target_pending = false;
         core_turn(command.value);
         break;
-    case INTENT_CHAPTER: *current = chapter_select(*current, command.value, NULL); break;
+    case INTENT_CHAPTER: {
+        unsigned toc_index = 0;
+        int toc_adj = document_toc_adjacent(view.document, view.display->start.record, command.value, &toc_index);
+        if (toc_adj > 0) follow_toc(toc_index, current);
+        else if (toc_adj == 0) *current = chapter_select(*current, command.value, NULL);
+        break;
+    }
     case INTENT_TOC: follow_toc((unsigned)command.value, current); break;
     case INTENT_LINK: follow_link((uint32_t)command.value, current); break;
     default: break;

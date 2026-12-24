@@ -60,6 +60,7 @@ void epd_reader_worker_bind(epd_service_t *service)
     rt_exit_critical();
     if (changed && service)
         (void)epd_service_on_stop(service, worker_cancel, NULL);
+    reader_compute_bind(service);
     document_worker_bind(service);
 }
 

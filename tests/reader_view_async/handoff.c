@@ -100,6 +100,8 @@ static void target_select(document_t *d,const char *target,view_state_t **curren
 { (void)d;(void)target;(void)current;assert(0); }
 static document_t *document_toc_open(void *d,unsigned n,char *error,size_t bytes)
 { (void)n;(void)error;(void)bytes;return d; }
+static int document_toc_adjacent(void *d,uint32_t record,int direction,unsigned *target_index)
+{ (void)d;(void)record;(void)direction;(void)target_index;return 0; }
 #define READER_ERROR_LINK_MISSING 1
 static void fail(int error) { (void)error;assert(0); }
 static void follow_link(unsigned n,view_state_t **s) { (void)n;(void)s; }

@@ -15,7 +15,7 @@
 #define DOCUMENT_TITLE_MAX BOOKSHELF_NAME_MAX
 /* Bump whenever converter ordering, normalization, image sizing or spool
  * record construction changes. Positions refer to this content model. */
-#define DOCUMENT_CONVERSION_VERSION 15u
+#define DOCUMENT_CONVERSION_VERSION 16u
 
 /* Retained document buffers belong to the worker cache, across work credits. */
 void *document_allocate(size_t bytes);
@@ -210,6 +210,10 @@ void document_nearby_request(document_t *document, uint64_t demand, uint64_t par
  * byte anchors while streaming to EOF, without artificial slice page breaks. */
 document_t *document_pagination_open(document_t *document, uint32_t chapter);
 document_t *document_toc_open(document_t *document, unsigned index, char *error, size_t size);
+document_t *document_byte_open(document_t *document, uint32_t file_byte, char *error, size_t size);
+/* TXT chapter-to-chapter move: 1 = jump to *target_index, 0 = use default adjacent,
+ * -1 = TXT has chapters and is already at first/last chapter boundary. */
+int document_toc_adjacent(document_t *document, uint32_t record, int direction, unsigned *target_index);
 /* Memory-only lookup of a normalized body link; returns an owned target
  * chapter. Resolve its fragment with document_anchor_find as records arrive. */
 document_t *document_link_open(document_t *document, uint32_t record, char *error, size_t size);

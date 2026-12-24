@@ -12,6 +12,7 @@
 #include "epd_compute_pipe.h"
 #include "epd_reading_data.h"
 #include "../compute/document_wire.h"
+#include "../compute/book_txt_chapter.h"
 #include "../formats/formats.h"
 #ifdef BUILD_DLMODULE
 #include "epd_image.h"
@@ -74,6 +75,9 @@ typedef struct document_toc {
     unsigned references, bytes, count;
     uint32_t revision, cursor, nav_chapter;
     bool complete;
+    bool txt_scan, txt_has_volume, txt_disk_checked, txt_disk_saved, txt_encoding_ready;
+    bool txt_budget_capped;
+    book_txt_scanner_t txt_scanner;
     document_navigation_t *first, *tail, *nav_tail;
     document_part_t *parts, *parts_tail, *part_hint;
 } document_toc_t;
@@ -285,6 +289,7 @@ static void document_resource_publish(void);
 static void image_work(document_t *only);
 static bool save_work(void);
 static void save_release(document_save_t *job);
+static document_save_t *save_snapshot(const char *path);
 static bool save_snapshot_copy(const char *path, void *data, size_t size);
 static bool image_pending(document_t *d);
 static bool image_referenced(document_t *d);
@@ -1108,7 +1113,7 @@ static void toc_release(document_toc_t *toc)
 }
 
 static document_navigation_t *toc_head(document_t *d)
-{ return d->toc_context && d->toc_context->count ? d->toc_context->first : d->navigation; }
+{ return d->toc_context && (d->toc_context->count || d->toc_context->txt_scan) ? d->toc_context->first : d->navigation; }
 
 static bool toc_complete(const document_t *d)
 { return d->toc_context ? d->toc_context->complete : d->nav_state == DOCUMENT_NAV_DONE; }
@@ -1150,6 +1155,40 @@ static int toc_append(document_toc_t *toc, const book_document_event_t *e, const
     *position = n;
     rt_hw_interrupt_enable(key);
     worker_changed(); return BOOK_OK;
+}
+
+static int txt_toc_append(document_toc_t *toc, uint32_t offset, const char *title, uint8_t level)
+{
+    if (!toc || !title || !*title) return BOOK_OK;
+    char id[32];
+    int id_n = snprintf(id, sizeof(id), "txt-byte-%lu", (unsigned long)offset);
+    if (id_n <= 0 || (size_t)id_n >= sizeof(id)) return BOOK_ERROR;
+    size_t id_len = (size_t)id_n;
+    size_t title_len = strlen(title);
+    size_t length = id_len + title_len + 2u;
+    size_t bytes = sizeof(document_navigation_t) + length;
+    if (bytes > DOCUMENT_TOC_BUDGET - toc->bytes) return BOOK_NO_MEMORY;
+    document_navigation_t *n = allocate(bytes);
+    if (!n) return BOOK_NO_MEMORY;
+    memset(n, 0, sizeof(*n));
+    n->kind = DOCUMENT_ANCHOR;
+    n->explicit_toc = true;
+    n->record = offset;
+    n->chapter = UINT32_MAX;
+    n->level = level;
+    n->title_at = (uint32_t)(id_len + 1u);
+    n->title_record = UINT32_MAX;
+    memcpy(n->text, id, id_len + 1u);
+    memcpy(n->text + n->title_at, title, title_len + 1u);
+    rt_base_t key = rt_hw_interrupt_disable();
+    if (toc->tail) toc->tail->next = n; else toc->first = n;
+    toc->tail = n;
+    toc->bytes += (unsigned)bytes;
+    ++toc->count;
+    ++toc->revision;
+    rt_hw_interrupt_enable(key);
+    worker_changed();
+    return BOOK_OK;
 }
 
 static document_navigation_t *navigation_append(document_t *d, uint32_t offset, uint32_t kind, uint32_t level,
@@ -1219,6 +1258,8 @@ static int sink_anchor(void *user, const char *id, const char *title, unsigned l
     /* Publish the boundary before record_complete can yield to layout work.
      * Queries ignore offsets outside the synced, published prefix. */
     if (chapter_format(d) && chapter_root(id, title, level)) chapter_append(d, d->end);
+    if (d->segmented && d->format == DOCUMENT_TXT && !title && id && !strncmp(id, "txt-byte-", 9) &&
+        !location_append(d, d->end, 0)) return BOOK_NO_MEMORY;
     if (!navigation_append(d, d->end, DOCUMENT_ANCHOR, level, data, a + b + 2, false)) return BOOK_NO_MEMORY;
     return record_write(user, DOCUMENT_ANCHOR, level, data, a + b + 2);
 }
@@ -1248,11 +1289,17 @@ static int sink_metadata(void *user, const char *title, const char *author)
 }
 static bool location_append(document_t *d, uint32_t record, uint32_t length)
 {
+    rt_base_t key = rt_hw_interrupt_disable();
+    bool dup = d->locations_tail && d->locations_tail->record == record &&
+               !d->locations_tail->bytes && !length &&
+               !memcmp(&d->locations_tail->anchor, &d->source_current, sizeof(d->source_current));
+    rt_hw_interrupt_enable(key);
+    if (dup) return true;
     if (sizeof(document_location_t) > DOCUMENT_NAVIGATION_BUDGET - d->navigation_bytes) return false;
     document_location_t *n = allocate(sizeof(*n));
     if (!n) return false;
     n->next = NULL; n->record = record; n->bytes = length; n->anchor = d->source_current;
-    rt_base_t key = rt_hw_interrupt_disable();
+    key = rt_hw_interrupt_disable();
     if (d->locations_tail) d->locations_tail->next = n; else d->locations = n;
     d->locations_tail = n; d->navigation_bytes += sizeof(*n);
     d->source_current.skip_utf8 += length;
@@ -2548,6 +2595,426 @@ static document_t *navigation_candidate(void)
     return best;
 }
 
+#define TXT_TOC_CACHE_MAGIC        0x544f4332u
+#define TXT_TOC_CACHE_VERSION      1u
+#define TXT_TOC_CACHE_FLAG_VOLUME  1u
+#define TXT_TOC_CACHE_FLAG_CAPPED  2u
+
+typedef struct {
+    uint32_t magic, version, path_hash, file_size, file_modified;
+    uint32_t count, payload_bytes, flags, checksum;
+} txt_toc_cache_header_t;
+
+static bool txt_nav_allowed(document_t *d)
+{
+    if (!d || d->format != DOCUMENT_TXT || d->source.external || d->note || d->metadata_only ||
+        !d->toc_context || !d->toc_context->txt_scan || d->toc_context->complete ||
+        d->nav_state == DOCUMENT_NAV_FAILED || d->nav_deferred ||
+        (d->work_deferred && !d->nav_requested) ||
+        cancelled(d) || epd_reader_suspended() || !flow_allows(d)) return false;
+    return d->owners && (d->nav_requested || d->prefetch_enabled);
+}
+
+static document_t *txt_navigation_candidate(void)
+{
+    for (document_record_request_t *r = record_requests; r; r = r->next)
+        if (r->foreground && !r->released && !r->done && !cancelled(r->document)) return NULL;
+    document_t *owner = flow_owner(), *best = NULL;
+    for (document_t *p = documents; p; p = p->next) {
+        if (!p->claimed || !p->status.complete || p->status.result != BOOK_OK || p->cache_bad ||
+            !txt_nav_allowed(p)) continue;
+        if (!best || (p->nav_requested != best->nav_requested ? p->nav_requested :
+            (!p->nav_requested && (p == owner || best == owner) ? p == owner :
+             (int32_t)(p->demand - best->demand) > 0))) best = p;
+    }
+    return best;
+}
+
+static bool txt_record_foreground_pending(void)
+{
+    rt_base_t key = rt_hw_interrupt_disable();
+    bool pending = false;
+    for (document_record_request_t *r = record_requests; r; r = r->next)
+        if (r->foreground && !r->released && !r->done && !cancelled(r->document))
+            { pending = true; break; }
+    rt_hw_interrupt_enable(key);
+    return pending;
+}
+
+static bool txt_toc_cache_path(const document_t *d, char *path, size_t capacity)
+{
+    if (!d || d->source.external || !d->file.path[0]) return false;
+    uint32_t fields[2] = {d->file.size, d->file.modified};
+    uint32_t h1 = hash_bytes(hash_bytes(2166136261u, d->file.path, strlen(d->file.path)),
+                             fields, sizeof(fields));
+    uint32_t h2 = hash_bytes(hash_bytes(0x9e3779b9u, d->file.path, strlen(d->file.path)),
+                             fields, sizeof(fields));
+    char rel[48];
+    snprintf(rel, sizeof(rel), "txttoc/t1-%08lx%08lx.toc", (unsigned long)h1, (unsigned long)h2);
+    if (!strcmp(storage_path_root(d->file.path), STORAGE_SD_ROOT))
+    {
+        int n = snprintf(path, capacity, STORAGE_SD_ROOT "/.epd/cache/books/%s", rel);
+        return n > 0 && (size_t)n < capacity && storage_path_available(path);
+    }
+    return storage_app_path(path, capacity, "books", STORAGE_APP_CACHE, rel);
+}
+
+static bool txt_toc_cache_apply(const document_t *d, document_toc_t *toc,
+                                const txt_toc_cache_header_t *hdr,
+                                const uint8_t *payload)
+{
+    uint32_t expected_path = hash_bytes(2166136261u, d->file.path, strlen(d->file.path));
+    if (hdr->magic != TXT_TOC_CACHE_MAGIC || hdr->version != TXT_TOC_CACHE_VERSION ||
+        hdr->path_hash != expected_path || hdr->file_size != d->file.size ||
+        hdr->file_modified != d->file.modified || hdr->payload_bytes > DOCUMENT_INDEX_BYTES)
+        return false;
+    uint32_t sum = hash_bytes(2166136261u, hdr, offsetof(txt_toc_cache_header_t, checksum));
+    if (hdr->payload_bytes) sum = hash_bytes(sum, payload, hdr->payload_bytes);
+    if (sum != hdr->checksum) return false;
+
+    /* Validate entire entry stream before mutating toc. */
+    size_t pos = 0;
+    uint32_t prev_offset = 0;
+    for (uint32_t i = 0; i < hdr->count; ++i)
+    {
+        if (pos + 6u > hdr->payload_bytes) return false;
+        uint32_t offset = 0;
+        memcpy(&offset, payload + pos, sizeof(offset));
+        uint8_t level = payload[pos + 4u];
+        uint8_t tlen = payload[pos + 5u];
+        pos += 6u;
+        if (!tlen || tlen >= BOOK_TXT_TITLE_MAX || level > 3u || pos + tlen > hdr->payload_bytes)
+            return false;
+        if (offset >= d->file.size || (i > 0 && offset < prev_offset)) return false;
+        if (memchr(payload + pos, 0, tlen)) return false;
+        prev_offset = offset;
+        pos += tlen;
+    }
+    if (pos != hdr->payload_bytes) return false;
+
+    pos = 0;
+    char title[BOOK_TXT_TITLE_MAX];
+    for (uint32_t i = 0; i < hdr->count; ++i)
+    {
+        uint32_t offset = 0;
+        memcpy(&offset, payload + pos, sizeof(offset));
+        uint8_t level = payload[pos + 4u];
+        uint8_t tlen = payload[pos + 5u];
+        pos += 6u;
+        memcpy(title, payload + pos, tlen);
+        title[tlen] = '\0';
+        pos += tlen;
+        if (txt_toc_append(toc, offset, title, level) != BOOK_OK)
+        {
+            toc->txt_budget_capped = true;
+            break;
+        }
+    }
+    toc->txt_has_volume = (hdr->flags & TXT_TOC_CACHE_FLAG_VOLUME) != 0;
+    if (hdr->flags & TXT_TOC_CACHE_FLAG_CAPPED) toc->txt_budget_capped = true;
+    toc->txt_disk_saved = true;
+    rt_base_t key = rt_hw_interrupt_disable();
+    toc_finish(toc);
+    rt_hw_interrupt_enable(key);
+    return true;
+}
+
+static bool txt_toc_cache_load(document_t *d, document_toc_t *toc)
+{
+    char path[STORAGE_PATH_MAX];
+    if (!txt_toc_cache_path(d, path, sizeof(path))) return false;
+    document_save_t *job = save_snapshot(path);
+    if (job)
+    {
+        bool ok = false;
+        if (job->length >= sizeof(txt_toc_cache_header_t) &&
+            !cancelled(d) && media_valid(path, job->generation))
+        {
+            txt_toc_cache_header_t hdr;
+            memcpy(&hdr, job->data, sizeof(hdr));
+            if (job->length == sizeof(hdr) + hdr.payload_bytes)
+                ok = txt_toc_cache_apply(d, toc, &hdr, job->data + sizeof(hdr));
+        }
+        save_release(job);
+        if (ok) return true;
+    }
+
+    txt_toc_cache_header_t hdr;
+    struct stat st;
+    storage_lock();
+    int fd = !cancelled(d) && media_valid(path, d->generation) && storage_file_recover(path) ?
+        reader_file_open(d, path, O_RDONLY) : -1;
+    bool ok = fd >= 0 && fstat(fd, &st) == 0 &&
+        read(fd, &hdr, sizeof(hdr)) == (int)sizeof(hdr) &&
+        hdr.magic == TXT_TOC_CACHE_MAGIC && hdr.version == TXT_TOC_CACHE_VERSION &&
+        hdr.payload_bytes <= DOCUMENT_INDEX_BYTES &&
+        (uint64_t)st.st_size == sizeof(hdr) + (uint64_t)hdr.payload_bytes;
+    storage_unlock();
+    if (!ok)
+    {
+        if (fd >= 0) { storage_lock(); close(fd); storage_unlock(); }
+        return false;
+    }
+    uint8_t *payload = hdr.payload_bytes ? allocate(hdr.payload_bytes) : NULL;
+    if (hdr.payload_bytes && !payload) ok = false;
+    uint32_t at = 0;
+    while (ok && at < hdr.payload_bytes)
+    {
+        if (cancelled(d)) { ok = false; break; }
+        size_t chunk = hdr.payload_bytes - at;
+        if (chunk > DOCUMENT_IO_WINDOW) chunk = DOCUMENT_IO_WINDOW;
+        storage_lock();
+        int n = !cancelled(d) ? read(fd, payload + at, chunk) : -1;
+        storage_unlock();
+        if (n <= 0) { ok = false; break; }
+        at += (uint32_t)n;
+    }
+    storage_lock();
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    storage_unlock();
+    if (ok && !cancelled(d) && media_valid(path, d->generation))
+        ok = txt_toc_cache_apply(d, toc, &hdr, payload);
+    else ok = false;
+    epd_app_free(payload);
+    return ok;
+}
+
+static void txt_toc_cache_save(document_t *d, document_toc_t *toc)
+{
+    if (!d || !toc || toc->txt_disk_saved || d->source.external || cancelled(d)) return;
+    char path[STORAGE_PATH_MAX];
+    if (!txt_toc_cache_path(d, path, sizeof(path))) return;
+    size_t payload_bytes = 0;
+    uint32_t count = 0;
+    for (document_navigation_t *n = toc->first; n; n = n->next)
+    {
+        size_t tlen = strlen(n->text + n->title_at);
+        if (!tlen || tlen >= BOOK_TXT_TITLE_MAX) continue;
+        if (payload_bytes + 6u + tlen > DOCUMENT_INDEX_BYTES)
+        {
+            toc->txt_disk_saved = true;
+            return;
+        }
+        payload_bytes += 6u + tlen;
+        ++count;
+    }
+    uint8_t *payload = payload_bytes ? allocate(payload_bytes) : NULL;
+    if (payload_bytes && !payload) return;
+    size_t pos = 0;
+    for (document_navigation_t *n = toc->first; n; n = n->next)
+    {
+        size_t tlen = strlen(n->text + n->title_at);
+        if (!tlen || tlen >= BOOK_TXT_TITLE_MAX) continue;
+        uint32_t offset = n->record;
+        memcpy(payload + pos, &offset, sizeof(offset));
+        payload[pos + 4u] = (uint8_t)(n->level > 3u ? 3u : n->level);
+        payload[pos + 5u] = (uint8_t)tlen;
+        memcpy(payload + pos + 6u, n->text + n->title_at, tlen);
+        pos += 6u + tlen;
+    }
+    txt_toc_cache_header_t hdr = {
+        TXT_TOC_CACHE_MAGIC, TXT_TOC_CACHE_VERSION,
+        hash_bytes(2166136261u, d->file.path, strlen(d->file.path)),
+        d->file.size, d->file.modified, count, (uint32_t)payload_bytes,
+        (toc->txt_has_volume ? TXT_TOC_CACHE_FLAG_VOLUME : 0u) |
+        (toc->txt_budget_capped ? TXT_TOC_CACHE_FLAG_CAPPED : 0u), 0u
+    };
+    uint32_t sum = hash_bytes(2166136261u, &hdr, offsetof(txt_toc_cache_header_t, checksum));
+    if (payload_bytes) sum = hash_bytes(sum, payload, payload_bytes);
+    hdr.checksum = sum;
+    if (document_save_async(path, &hdr, sizeof(hdr), payload, payload_bytes))
+        toc->txt_disk_saved = true;
+    epd_app_free(payload);
+}
+
+typedef struct {
+    document_toc_t *toc;
+    bool budget_capped;
+} txt_scan_ctx_t;
+
+static int txt_scan_line_cb(void *user, uint64_t line_start, const char *utf8_line, size_t utf8_len)
+{
+    txt_scan_ctx_t *ctx = user;
+    if (line_start > UINT32_MAX) return 0;
+    book_txt_chapter_t chap;
+    if (!book_txt_chapter_match(utf8_line, utf8_len, &chap)) return 0;
+    if (chap.is_volume) ctx->toc->txt_has_volume = true;
+    uint8_t level = chap.is_volume ? 0u : (ctx->toc->txt_has_volume ? 1u : 0u);
+    if (txt_toc_append(ctx->toc, (uint32_t)line_start, chap.title, level) != BOOK_OK)
+    {
+        ctx->budget_capped = true;
+        ctx->toc->txt_budget_capped = true;
+        return 1;
+    }
+    return 0;
+}
+
+static void txt_host_nav_step(document_t *d)
+{
+    document_toc_t *toc = d ? d->toc_context : NULL;
+    if (!toc || !toc->txt_scan || toc->complete || cancelled(d)) return;
+    unsigned toc_before = toc->count;
+    if (!toc->txt_disk_checked)
+    {
+        toc->txt_disk_checked = true;
+        if (txt_toc_cache_load(d, toc))
+        {
+            rt_base_t key = rt_hw_interrupt_disable();
+            d->nav_state = DOCUMENT_NAV_DONE;
+            d->nav_result = BOOK_OK;
+            rt_hw_interrupt_enable(key);
+#if !defined(BUILD_DLMODULE) || (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+            rt_kprintf("[document] txt_toc_cache_hit id=%lu count=%u elapsed_ms=%u\n",
+                (unsigned long)d->serial, toc->count, elapsed_ms(d->opened_at));
+#endif
+            toc_ui_notify(d, toc_before, true);
+            if (worker_service) epd_service_ui_request(worker_service, 0);
+            return;
+        }
+    }
+    if (!d->file.size)
+    {
+        rt_base_t key = rt_hw_interrupt_disable();
+        toc_finish(toc);
+        d->nav_state = DOCUMENT_NAV_DONE;
+        d->nav_result = BOOK_OK;
+        rt_hw_interrupt_enable(key);
+        txt_toc_cache_save(d, toc);
+        toc_ui_notify(d, toc_before, true);
+        if (worker_service) epd_service_ui_request(worker_service, 0);
+        return;
+    }
+    uint8_t *buf = allocate(DOCUMENT_IO_WINDOW);
+    if (!buf) return;
+    storage_lock();
+    int fd = !cancelled(d) && media_valid(d->file.path, d->generation) ?
+        reader_file_open(d, d->file.path, O_RDONLY) : -1;
+    int open_err = errno;
+    if (fd < 0 && open_pressure(open_err) && !cancelled(d) && cache_inputs_release())
+    {
+        fd = reader_file_open(d, d->file.path, O_RDONLY);
+        open_err = errno;
+    }
+    storage_unlock();
+    if (fd < 0)
+    {
+        epd_app_free(buf);
+        if (!cancelled(d) && !open_pressure(open_err))
+        {
+            rt_base_t key = rt_hw_interrupt_disable();
+            d->nav_state = DOCUMENT_NAV_FAILED;
+            d->nav_result = BOOK_IO_ERROR;
+            rt_hw_interrupt_enable(key);
+            toc_ui_notify(d, toc_before, true);
+        }
+        return;
+    }
+
+    txt_scan_ctx_t ctx = {toc, false};
+    bool finished = false, io_failed = false;
+    unsigned rounds = d->nav_requested ? 8u : 2u;
+
+    if (!toc->txt_encoding_ready)
+    {
+        storage_lock();
+        int n = !cancelled(d) ? read(fd, buf, DOCUMENT_IO_WINDOW) : -1;
+        storage_unlock();
+        if (n < 0)
+        {
+            io_failed = !cancelled(d);
+        }
+        else
+        {
+            size_t sample_n = (size_t)n > 4096u ? 4096u : (size_t)n;
+            size_t bom_skip = 0;
+            book_txt_encoding_t enc = book_txt_detect_encoding(buf, sample_n, &bom_skip);
+            book_txt_scanner_init(&toc->txt_scanner, enc, (uint64_t)bom_skip);
+            toc->txt_encoding_ready = true;
+            if ((size_t)n > bom_skip)
+                book_txt_scanner_feed(&toc->txt_scanner, buf + bom_skip,
+                                      (size_t)n - bom_skip, txt_scan_line_cb, &ctx);
+            if (ctx.budget_capped || (size_t)n < DOCUMENT_IO_WINDOW ||
+                toc->txt_scanner.file_offset >= d->file.size)
+            {
+                if (!ctx.budget_capped)
+                    book_txt_scanner_finish(&toc->txt_scanner, txt_scan_line_cb, &ctx);
+                finished = true;
+            }
+            if (rounds > 1u) --rounds;
+        }
+    }
+
+    for (unsigned r = 0; !finished && !io_failed && r < rounds; ++r)
+    {
+        if (cancelled(d) || epd_reader_suspended() || txt_record_foreground_pending()) break;
+        if (toc->txt_scanner.file_offset >= d->file.size)
+        {
+            book_txt_scanner_finish(&toc->txt_scanner, txt_scan_line_cb, &ctx);
+            finished = true;
+            break;
+        }
+        storage_lock();
+        int n = -1;
+        if (!cancelled(d) && media_valid(d->file.path, d->generation) &&
+            lseek(fd, (off_t)toc->txt_scanner.file_offset, SEEK_SET) >= 0)
+            n = read(fd, buf, DOCUMENT_IO_WINDOW);
+        storage_unlock();
+        if (n < 0) { io_failed = !cancelled(d); break; }
+        if (n == 0)
+        {
+            book_txt_scanner_finish(&toc->txt_scanner, txt_scan_line_cb, &ctx);
+            finished = true;
+            break;
+        }
+        book_txt_scanner_feed(&toc->txt_scanner, buf, (size_t)n, txt_scan_line_cb, &ctx);
+        if (ctx.budget_capped || toc->txt_scanner.file_offset >= d->file.size)
+        {
+            if (!ctx.budget_capped)
+                book_txt_scanner_finish(&toc->txt_scanner, txt_scan_line_cb, &ctx);
+            finished = true;
+            break;
+        }
+    }
+
+    storage_lock();
+    close(fd);
+    storage_unlock();
+    epd_app_free(buf);
+
+    if (finished && !cancelled(d))
+    {
+        rt_base_t key = rt_hw_interrupt_disable();
+        toc_finish(toc);
+        d->nav_state = DOCUMENT_NAV_DONE;
+        d->nav_result = BOOK_OK;
+        rt_hw_interrupt_enable(key);
+        /* Always queue the async TOC snapshot; save_work() defers the actual
+         * SD write until persistence_allowed() && !audio_busy, so TOC scans
+         * completed while the TOC drawer holds prefetch=0 still persist. */
+        txt_toc_cache_save(d, toc);
+#if !defined(BUILD_DLMODULE) || (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+        rt_kprintf("[document] txt_toc_done id=%lu count=%u enc=%u vol=%u capped=%u elapsed_ms=%u\n",
+            (unsigned long)d->serial, toc->count, (unsigned)toc->txt_scanner.encoding,
+            (unsigned)toc->txt_has_volume, (unsigned)toc->txt_budget_capped,
+            elapsed_ms(d->opened_at));
+#endif
+        toc_ui_notify(d, toc_before, true);
+        if (worker_service) epd_service_ui_request(worker_service, 0);
+    }
+    else if (io_failed && !cancelled(d))
+    {
+        rt_base_t key = rt_hw_interrupt_disable();
+        d->nav_state = DOCUMENT_NAV_FAILED;
+        d->nav_result = BOOK_IO_ERROR;
+        rt_hw_interrupt_enable(key);
+        toc_ui_notify(d, toc_before, true);
+    }
+    else
+    {
+        toc_ui_notify(d, toc_before, false);
+    }
+}
+
 static void document_work_rejected(document_t *d, bool required, uint32_t revision,
                                    epd_activity_work_t *failed)
 {
@@ -2672,9 +3139,10 @@ bool document_worker_step(epd_service_t *service)
             if (p->note && !p->status.complete && !cancelled(p) && conversion_runnable(p))
                 { d = p; break; }
     document_t *navigation = navigation_candidate();
+    document_t *txt_nav = txt_navigation_candidate();
     /* At most eight background reads/index loads between bounded navigation
      * slices. Foreground reads, cancellation and notes retain precedence. */
-    if (!d && (!navigation || background_rounds < 8u)) {
+    if (!d && ((!navigation && !(txt_nav && txt_nav->nav_requested)) || background_rounds < 8u)) {
         rt_hw_interrupt_enable(key);
         if (record_work()) {
             record_idle_inputs_release();
@@ -2687,6 +3155,7 @@ bool document_worker_step(epd_service_t *service)
         }
         key = rt_hw_interrupt_disable();
         navigation = navigation_candidate();
+        txt_nav = txt_navigation_candidate();
     }
     document_t *target = NULL;
     bool nav_yield = false;
@@ -2719,6 +3188,7 @@ bool document_worker_step(epd_service_t *service)
             if (!epd_reader_suspended() && p->claimed && !cancelled(p) && image_pending(p)) { d = p; break; }
     if (!d && target) d = target;
     if (!d && navigation) d = navigation;
+    if (!d && txt_nav && txt_nav->nav_requested) d = txt_nav;
     if (!d && conversion_document && conversion_runnable(conversion_document)) d = conversion_document;
     if (!d)
         for (document_t *p = documents; p; p = p->next)
@@ -2731,7 +3201,8 @@ bool document_worker_step(epd_service_t *service)
         for (document_t *p = documents; p; p = p->next)
             if (p->status.complete && p->nav_state == DOCUMENT_NAV_PENDING && navigation_allowed(p))
                 { d = p; break; }
-    if (d && d == navigation) background_rounds = 0;
+    if (!d && txt_nav) d = txt_nav;
+    if (d && (d == navigation || d == txt_nav)) background_rounds = 0;
     worker_document = d;
     rt_hw_interrupt_enable(key);
 #if !defined(BUILD_DLMODULE) || (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
@@ -2866,6 +3337,8 @@ bool document_worker_step(epd_service_t *service)
     }
     if (activity_entered && !d->converting && d->status.complete && d->nav_state == DOCUMENT_NAV_PENDING &&
         !conversion_document && !note_conversion_document && navigation_allowed(d)) navigation_begin(d);
+    if (activity_entered && !d->converting && d->status.complete &&
+        d->format == DOCUMENT_TXT && txt_nav_allowed(d)) txt_host_nav_step(d);
     /* Opening the spool and compute pipe consumes temporary I/O credit.
      * Replenish it before the first step can request another file. */
     if (d->converting && ((conversion_in_progress && activity_entered) || cleanup ||
@@ -2902,6 +3375,7 @@ bool document_worker_step(epd_service_t *service)
                                  !(d->converting && conversion_runnable(d)) &&
                                  !(!d->work_deferred && persist && (d->finish_stage || (d->prefetch_enabled && d->cache_touch))) &&
                                  !adjacent_runnable(d) &&
+                                 !txt_nav_allowed(d) &&
                                  prefetch_document != d);
     epd_activity_work_t *finished = NULL;
     /* A live near-window demand can request more BODY blocks after a quiet
@@ -3194,13 +3668,19 @@ static document_t *document_open_at_internal(const bookshelf_item_t *file, const
     d->generation = storage_card_session();
     snprintf(d->status.title, sizeof(d->status.title), "%s", file->name);
     document_toc_t *spare = NULL;
-    if (d->body_first) {
+    if (d->body_first || file->format == BOOK_FORMAT_TXT) {
         key = rt_hw_interrupt_disable(); spare = toc_acquire_locked(d); rt_hw_interrupt_enable(key);
         if (!spare) {
             spare = allocate(sizeof(*spare));
-            if (!spare) { document_source_unpin(d); epd_app_free(d); open_error = READER_ERROR_SESSION_MEMORY;
-                snprintf(error, size, "目录上下文内存不足"); return NULL; }
-            memset(spare, 0, sizeof(*spare)); spare->references = 1; spare->bytes = sizeof(*spare);
+            if (!spare) {
+                if (d->body_first) {
+                    document_source_unpin(d); epd_app_free(d); open_error = READER_ERROR_SESSION_MEMORY;
+                    snprintf(error, size, "目录上下文内存不足"); return NULL;
+                }
+            } else {
+                memset(spare, 0, sizeof(*spare)); spare->references = 1; spare->bytes = sizeof(*spare);
+                if (file->format == BOOK_FORMAT_TXT) spare->txt_scan = true;
+            }
         }
     }
     key = rt_hw_interrupt_disable();
@@ -3213,6 +3693,8 @@ static document_t *document_open_at_internal(const bookshelf_item_t *file, const
             d->toc_context = toc_acquire_locked(d);
             if (!d->toc_context) { d->toc_context = spare; spare = NULL; }
         }
+        if (file->format == BOOK_FORMAT_TXT && d->toc_context)
+            d->nav_state = d->toc_context->complete ? DOCUMENT_NAV_DONE : DOCUMENT_NAV_PENDING;
         d->serial = ++sequence; d->demand = foreground ? d->serial : 0;
         d->next = documents; documents = d;
         if (foreground) conversion_preempt_locked(d);
@@ -3577,7 +4059,7 @@ void document_progress(document_t *d, document_progress_t *progress)
 unsigned document_toc_count(document_t *d)
 {
     if (!d || cancelled(d)) return 0;
-    if (d->toc_context && d->toc_context->count) return d->toc_context->count;
+    if (d->toc_context && (d->toc_context->count || d->toc_context->txt_scan)) return d->toc_context->count;
     if (d->body_first && (!toc_complete(d) || d->chapter_restore)) return d->explicit_toc_count;
     return d->explicit_toc_count ? d->explicit_toc_count : d->toc_count;
 }
@@ -3643,7 +4125,7 @@ int document_navigation_request(document_t *d)
     if (d->nav_deferred && !d->nav_requested) d->nav_deferred = false;
     int ready = d->toc_context && d->toc_context->complete ? 1 :
         d->nav_state == DOCUMENT_NAV_FAILED || d->nav_deferred ? -1 :
-        d->status.complete && (!d->body_first || toc_complete(d)) && !d->chapter_restore ? 1 : 0;
+        d->status.complete && ((!d->body_first && !d->toc_context) || toc_complete(d)) && !d->chapter_restore ? 1 : 0;
     bool changed = !ready && !d->nav_requested;
     if (changed) {
         d->demand = ++sequence;
@@ -3848,12 +4330,31 @@ static void adjacent_work(document_t *d)
     rt_hw_interrupt_enable(key);
 }
 
+document_t *document_byte_open(document_t *d, uint32_t file_byte, char *error, size_t size)
+{
+    if (!d || d->format != DOCUMENT_TXT || d->source.external || cancelled(d)) return NULL;
+    if (file_byte > d->file.size) file_byte = d->file.size;
+    document_anchor_t anchor = {BOOK_DOCUMENT_SOURCE_FILE_BYTE, UINT32_MAX, file_byte, 0};
+    return document_open_at(&d->file, &anchor, error, size);
+}
+
 document_t *document_toc_open(document_t *d, unsigned index, char *error, size_t size)
 {
     if (!d || cancelled(d)) return NULL;
     for (document_navigation_t *n = toc_head(d); n; n = n->next)
         if (navigation_is_toc(d, n) && !index--)
         {
+            if (d->format == DOCUMENT_TXT)
+            {
+                uint32_t offset = n->record;
+                if (!strncmp(n->text, "txt-byte-", 9))
+                {
+                    char *end = NULL;
+                    unsigned long parsed = strtoul(n->text + 9, &end, 10);
+                    if (end && *end == '\0' && parsed <= d->file.size) offset = (uint32_t)parsed;
+                }
+                return document_byte_open(d, offset, error, size);
+            }
             if (n->chapter == UINT32_MAX) return NULL;
             document_anchor_t anchor = {BOOK_DOCUMENT_SOURCE_BODY_UTF8, n->chapter, 0, 0};
             return document_open_at(&d->file, &anchor, error, size);
@@ -3863,7 +4364,7 @@ document_t *document_toc_open(document_t *d, unsigned index, char *error, size_t
 bool document_navigation_ready(document_t *d)
 { return d && !cancelled(d) && d->status.result == BOOK_OK &&
     ((d->toc_context && d->toc_context->complete) ||
-     (d->status.complete && (!d->body_first || toc_complete(d)) && !d->chapter_restore)); }
+     (d->status.complete && ((!d->body_first && !d->toc_context) || toc_complete(d)) && !d->chapter_restore)); }
 bool document_toc_entry(document_t *d, unsigned index, char *title, size_t title_size,
                         char *target, size_t target_size, unsigned *level)
 {
@@ -3956,6 +4457,33 @@ static bool toc_current_title(document_t *d, uint32_t record, char *title, size_
     document_toc_t *toc = d->toc_context;
     uint32_t revision = toc->revision, local_revision = d->navigation_revision, end = d->status.end;
     title[0] = 0;
+    if (d->format == DOCUMENT_TXT && toc->txt_scan) {
+        if (!d->title_valid || d->title_toc_revision != revision ||
+            d->title_record != record || d->title_end != end) {
+            document_anchor_t source = {0};
+            bool have_pos = document_source_position(d, record, 0, &source);
+            uint32_t byte_offset = have_pos ? source.offset : d->source_begin;
+            document_navigation_t *start = toc->first;
+            unsigned at = 0;
+            if (d->title_toc_revision == revision && d->title_node && d->title_node->record <= byte_offset) {
+                start = d->title_node;
+                at = d->title_index;
+            }
+            document_navigation_t *best = NULL;
+            unsigned chosen = 0;
+            for (document_navigation_t *n = start; n && n->record <= byte_offset; n = n->next, ++at) {
+                best = n;
+                chosen = at;
+            }
+            d->title_node = best; d->title_index = chosen;
+            d->title_revision = local_revision; d->title_toc_revision = revision;
+            d->title_record = record; d->title_end = end; d->title_valid = have_pos;
+        }
+        if (!d->title_node) return false;
+        snprintf(title, capacity, "%s", d->title_node->text + d->title_node->title_at);
+        if (index) *index = d->title_index;
+        return true;
+    }
     if (!d->title_valid || d->title_revision != local_revision ||
         d->title_toc_revision != revision || d->title_record != record || d->title_end != end) {
         const char *root = NULL;
@@ -3988,6 +4516,25 @@ static bool toc_current_title(document_t *d, uint32_t record, char *title, size_
     return true;
 }
 
+int document_toc_adjacent(document_t *d, uint32_t record, int direction, unsigned *target_index)
+{
+    if (!d || !direction || !target_index || cancelled(d) ||
+        d->format != DOCUMENT_TXT || !d->toc_context || !d->toc_context->txt_scan ||
+        !d->toc_context->count) return 0;
+    char dummy[4];
+    unsigned cur = 0;
+    bool found = toc_current_title(d, record, dummy, sizeof(dummy), &cur);
+    if (direction > 0)
+    {
+        if (!found) { *target_index = 0; return 1; }
+        if (cur + 1u < d->toc_context->count) { *target_index = cur + 1u; return 1; }
+        return -1;
+    }
+    if (!found) return -1;
+    if (cur > 0) { *target_index = cur - 1u; return 1; }
+    return -1;
+}
+
 bool document_current_title(document_t *d, uint32_t record, char *title, size_t capacity, unsigned *index)
 {
     if (!d || !title || !capacity || cancelled(d)) return false;
@@ -4005,7 +4552,7 @@ bool document_current_title(document_t *d, uint32_t record, char *title, size_t 
             if (!n->text[n->title_at]) {
                 if (n->record <= record && n->record < end && !strchr(n->text, '#') &&
                     strncmp(n->text, "mobi:", 5) && strncmp(n->text, "mobi-id:", 8) &&
-                    strncmp(n->text, "md-byte-", 8)) root = n->text;
+                    strncmp(n->text, "md-byte-", 8) && strncmp(n->text, "txt-byte-", 9)) root = n->text;
                 continue;
             }
             if (!navigation_is_toc(d, n)) continue;
@@ -4677,9 +5224,13 @@ static void chapter_restore_work(document_t *d)
             if (!record.length || record.length > DOCUMENT_TEXT_LIMIT ||
                 !document_reader_read(d->chapter_reader, d->chapter_scan + sizeof(record), anchor, record.length))
             { failure = BOOK_IO_ERROR; failed = true; break; }
+            const char *nul = memchr(anchor, 0, record.length);
+            if (d->segmented && d->format == DOCUMENT_TXT && record.kind == DOCUMENT_ANCHOR &&
+                nul && nul == anchor + record.length - 2 && !nul[1] && !strncmp(anchor, "txt-byte-", 9) &&
+                !location_append(d, d->chapter_scan, 0))
+            { failed = true; break; }
             if (!navigation_append(d, d->chapter_scan, record.kind, record.style, anchor, record.length, false))
             { failed = true; break; }
-            const char *nul = memchr(anchor, 0, record.length);
             if (record.kind == DOCUMENT_ANCHOR && nul && nul == anchor + record.length - 2 && !nul[1] &&
                 chapter_root(anchor, nul + 1, record.style))
                 chapter_append(d, d->chapter_scan);

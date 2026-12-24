@@ -29,6 +29,9 @@ void reader_compute_cancel(reader_compute_job_t *job);
 /* UI has no runnable or in-flight layout work. Release the remote session on
  * the existing worker; a new submit revokes this request. */
 void reader_compute_idle(void);
+/* Bind the active document service before worker_step runs so foreground
+ * reader_compute_create() cannot observe a stale stopping flag after resume. */
+void reader_compute_bind(epd_service_t *service);
 /* Run one bounded batch on the existing document service, never the UI.
  * The service may also call this between published conversion records. */
 bool reader_compute_worker_step(epd_service_t *service);

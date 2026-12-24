@@ -340,6 +340,18 @@ static int execute(reader_compute_job_t *job)
     return status;
 }
 
+void reader_compute_bind(epd_service_t *service)
+{
+    if (!service) return;
+    rt_base_t key = rt_hw_interrupt_disable();
+    if (!epd_service_cancelled(service) && !worker_busy &&
+        (!stopping || (!session && !admission && !active && !jobs))) {
+        owner = service;
+        stopping = false;
+    }
+    rt_hw_interrupt_enable(key);
+}
+
 bool reader_compute_worker_step(epd_service_t *service)
 {
     rt_base_t key = rt_hw_interrupt_disable();
