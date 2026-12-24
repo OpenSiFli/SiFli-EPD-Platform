@@ -370,7 +370,36 @@ int main(void)
     CHECK(last_ai_job.profile.header_count == 4);
     CHECK(live_blocks == 0 && live_bytes == 0);
 
-    /* 7. POST /api/weather/config save + remove under 64 KiB credit. */
+    /* 7. POST /api/ai/config sanitizes leading/trailing whitespace and redundant
+     *    "Bearer " prefix for Bearer auth, while only trimming spaces for x-api-key. */
+    const char *bearer_body =
+        "{\"operation\":\"save\",\"keep_secret\":false,\"profile\":{"
+        "\"id\":\"ds\",\"name\":\"DeepSeek\",\"protocol\":0,\"enabled\":true,"
+        "\"is_default\":true,\"endpoint\":\"https://api.deepseek.com/responses\","
+        "\"auth\":0,\"features\":2,\"secret\":\"  Bearer  bearer sk-clean-123 \\t\","
+        "\"models\":[{\"id\":\"deepseek-v4-pro\",\"capabilities\":7,\"max_output_tokens\":4096,\"token_field\":0}],"
+        "\"headers\":[],\"connect_ms\":0,\"send_idle_ms\":0,\"first_event_ms\":0,"
+        "\"read_idle_ms\":0,\"total_ms\":0}}";
+    reset_credit(64u * 1024u);
+    CHECK(portal_service_config_submit(PORTAL_SERVICE_AI, bearer_body, strlen(bearer_body), out, sizeof(out)) == 202);
+    CHECK(!strcmp(last_ai_job.profile.secret, "sk-clean-123"));
+    CHECK(live_blocks == 0 && live_bytes == 0);
+
+    const char *apikey_body =
+        "{\"operation\":\"save\",\"keep_secret\":false,\"profile\":{"
+        "\"id\":\"cl\",\"name\":\"Claude\",\"protocol\":2,\"enabled\":true,"
+        "\"is_default\":false,\"endpoint\":\"https://api.anthropic.com/v1/messages\","
+        "\"auth\":1,\"features\":0,\"secret\":\"  sk-ant-456  \","
+        "\"models\":[{\"id\":\"claude-sonnet\",\"capabilities\":3,\"max_output_tokens\":4096,\"token_field\":0}],"
+        "\"headers\":[{\"name\":\"anthropic-version\",\"value\":\"2023-06-01\"}],"
+        "\"connect_ms\":0,\"send_idle_ms\":0,\"first_event_ms\":0,"
+        "\"read_idle_ms\":0,\"total_ms\":0}}";
+    reset_credit(64u * 1024u);
+    CHECK(portal_service_config_submit(PORTAL_SERVICE_AI, apikey_body, strlen(apikey_body), out, sizeof(out)) == 202);
+    CHECK(!strcmp(last_ai_job.profile.secret, "sk-ant-456"));
+    CHECK(live_blocks == 0 && live_bytes == 0);
+
+    /* 8. POST /api/weather/config save + remove under 64 KiB credit. */
     const char *wx_save = "{\"operation\":\"save\",\"api_host\":\"abc.qweatherapi.com\",\"api_key\":\"test-key-123\",\"keep_key\":false}";
     reset_credit(64u * 1024u);
     CHECK(portal_service_config_submit(PORTAL_SERVICE_WEATHER, wx_save, strlen(wx_save), out, sizeof(out)) == 200);

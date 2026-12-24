@@ -72,6 +72,33 @@ static void copy_str(char *dst, size_t cap, const char *src)
     dst[n] = '\0';
 }
 
+static void sanitize_ai_secret_inplace(char *secret, bool strip_bearer)
+{
+    if (!secret || !*secret) return;
+    char *s = secret;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    if (strip_bearer)
+    {
+        while ((s[0] == 'B' || s[0] == 'b') &&
+               (s[1] == 'E' || s[1] == 'e') &&
+               (s[2] == 'A' || s[2] == 'a') &&
+               (s[3] == 'R' || s[3] == 'r') &&
+               (s[4] == 'E' || s[4] == 'e') &&
+               (s[5] == 'R' || s[5] == 'r') &&
+               (s[6] == ' ' || s[6] == '\t'))
+        {
+            s += 6;
+            while (*s == ' ' || *s == '\t') ++s;
+        }
+    }
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                       s[len - 1] == '\r' || s[len - 1] == '\n'))
+        --len;
+    if (s != secret && len > 0) memmove(secret, s, len);
+    secret[len] = '\0';
+}
+
 static int speech_name_to_idx(const char *name)
 {
     if (!name) return 0;
@@ -377,18 +404,6 @@ static bool parse_bundle_locked(const char *json_text, size_t len, uint32_t fall
                 f = cJSON_GetObjectItemCaseSensitive(item, "name");
                 copy_str(p->name, sizeof(p->name), cJSON_IsString(f) ? f->valuestring : p->id);
 
-                f = cJSON_GetObjectItemCaseSensitive(item, "secret");
-                if (!cJSON_IsString(f)) f = cJSON_GetObjectItemCaseSensitive(item, "api_key");
-                if (cJSON_IsString(f)) copy_str(p->secret, sizeof(p->secret), f->valuestring);
-                if (!p->secret[0]) continue; /* Skip unconfigured provider */
-
-                f = cJSON_GetObjectItemCaseSensitive(item, "preset");
-                if (cJSON_IsString(f)) copy_str(p->preset, sizeof(p->preset), f->valuestring);
-
-                f = cJSON_GetObjectItemCaseSensitive(item, "endpoint");
-                if (cJSON_IsString(f) && f->valuestring[0])
-                    copy_str(p->endpoint, sizeof(p->endpoint), f->valuestring);
-
                 f = cJSON_GetObjectItemCaseSensitive(item, "api_format");
                 if (cJSON_IsString(f) && f->valuestring[0])
                 {
@@ -401,6 +416,21 @@ static bool parse_bundle_locked(const char *json_text, size_t len, uint32_t fall
                 {
                     copy_str(p->api_format, sizeof(p->api_format), "openai_chat");
                 }
+
+                f = cJSON_GetObjectItemCaseSensitive(item, "secret");
+                if (!cJSON_IsString(f) || !f->valuestring[0]) f = cJSON_GetObjectItemCaseSensitive(item, "api_key");
+                if (cJSON_IsString(f)) copy_str(p->secret, sizeof(p->secret), f->valuestring);
+                bool is_anthropic = (strcmp(p->api_format, "anthropic") == 0 ||
+                                     strcmp(p->api_format, "messages") == 0);
+                sanitize_ai_secret_inplace(p->secret, !is_anthropic);
+                if (!p->secret[0]) continue; /* Skip unconfigured provider */
+
+                f = cJSON_GetObjectItemCaseSensitive(item, "preset");
+                if (cJSON_IsString(f)) copy_str(p->preset, sizeof(p->preset), f->valuestring);
+
+                f = cJSON_GetObjectItemCaseSensitive(item, "endpoint");
+                if (cJSON_IsString(f) && f->valuestring[0])
+                    copy_str(p->endpoint, sizeof(p->endpoint), f->valuestring);
 
                 if (!p->preset[0])
                     copy_str(p->preset, sizeof(p->preset), infer_preset(p->id, p->name, p->endpoint));

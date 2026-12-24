@@ -285,6 +285,32 @@ static bool read_uint(const ai_cjson *object, const char *name, uint32_t max, ui
     if ((double)n != v->valuedouble) return false;
     *out = n; return true;
 }
+static void sanitize_ai_secret_inplace(char *secret, ai_auth_t auth)
+{
+    if (!secret || !*secret) return;
+    char *s = secret;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    if (auth == AI_AUTH_BEARER)
+    {
+        while ((s[0] == 'B' || s[0] == 'b') &&
+               (s[1] == 'E' || s[1] == 'e') &&
+               (s[2] == 'A' || s[2] == 'a') &&
+               (s[3] == 'R' || s[3] == 'r') &&
+               (s[4] == 'E' || s[4] == 'e') &&
+               (s[5] == 'R' || s[5] == 'r') &&
+               (s[6] == ' ' || s[6] == '\t'))
+        {
+            s += 6;
+            while (*s == ' ' || *s == '\t') ++s;
+        }
+    }
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                       s[len - 1] == '\r' || s[len - 1] == '\n'))
+        --len;
+    if (s != secret && len > 0) memmove(secret, s, len);
+    secret[len] = '\0';
+}
 static bool parse_profile(const ai_cjson *root, ai_settings_job_t *job)
 {
     const ai_cjson *v = field(root, "profile");
@@ -308,6 +334,7 @@ static bool parse_profile(const ai_cjson *root, ai_settings_job_t *job)
         !read_uint(v,"read_idle_ms",900000,&p->read_idle_ms) ||
         !read_uint(v,"total_ms",900000,&p->total_ms)) return false;
     if (job->keep_secret && *p->secret) return false;
+    if (!job->keep_secret) sanitize_ai_secret_inplace(p->secret, p->auth);
     const ai_cjson *models = field(v, "models"), *headers = field(v, "headers");
     if (!ai_cjson_IsArray(models) || !ai_cjson_IsArray(headers)) return false;
     int count = ai_cjson_GetArraySize(models);

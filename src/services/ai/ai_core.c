@@ -65,6 +65,32 @@ static bool equal_ci(const char *a, const char *b)
     }
     return !*a && !*b;
 }
+static void sanitize_secret_inplace(char *secret, ai_auth_t auth)
+{
+    if (!secret || !*secret) return;
+    char *s = secret;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    if (auth == AI_AUTH_BEARER)
+    {
+        while ((s[0] == 'B' || s[0] == 'b') &&
+               (s[1] == 'E' || s[1] == 'e') &&
+               (s[2] == 'A' || s[2] == 'a') &&
+               (s[3] == 'R' || s[3] == 'r') &&
+               (s[4] == 'E' || s[4] == 'e') &&
+               (s[5] == 'R' || s[5] == 'r') &&
+               (s[6] == ' ' || s[6] == '\t'))
+        {
+            s += 6;
+            while (*s == ' ' || *s == '\t') ++s;
+        }
+    }
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                       s[len - 1] == '\r' || s[len - 1] == '\n'))
+        --len;
+    if (s != secret && len > 0) memmove(secret, s, len);
+    secret[len] = '\0';
+}
 static bool blocked(void)
 {
     return board_power_pending() || system_reset_blocks_apps() ||
@@ -183,7 +209,13 @@ epd_ai_error_t epd_ai_profile_list(epd_service_t *owner, epd_ai_profile_t *out,
     char id[32];
     if (!count || (capacity && !out) || !epd_service_identity(owner, id, sizeof(id)))
         return EPD_AI_INVALID;
-    return ai_config_list(id, out, capacity, count);
+    epd_ai_error_t error = ai_config_list(id, out, capacity, count);
+    if (error == EPD_AI_STORAGE && epd_service_is_worker(owner))
+    {
+        error = ai_config_init();
+        if (error == EPD_AI_OK) error = ai_config_list(id, out, capacity, count);
+    }
+    return error;
 }
 epd_ai_error_t epd_ai_profile_get(epd_service_t *owner, const char *id, epd_ai_profile_t *out)
 {
@@ -191,6 +223,11 @@ epd_ai_error_t epd_ai_profile_get(epd_service_t *owner, const char *id, epd_ai_p
     ai_profile_t *profile = NULL;
     if (!id || !out || !epd_service_identity(owner, app, sizeof(app))) return EPD_AI_INVALID;
     epd_ai_error_t error = ai_config_acquire(app, id, &profile);
+    if (error == EPD_AI_STORAGE && epd_service_is_worker(owner))
+    {
+        error = ai_config_init();
+        if (error == EPD_AI_OK) error = ai_config_acquire(app, id, &profile);
+    }
     if (error == EPD_AI_OK) *out = profile->public;
     profile_clear(profile);
     return error;
@@ -300,6 +337,7 @@ static void error_code(ai_call_t *call)
         const ai_cjson *object = ai_cjson_GetObjectItemCaseSensitive(root, "error");
         const ai_cjson *code = ai_cjson_GetObjectItemCaseSensitive(object, "code");
         if (!ai_cjson_IsString(code)) code = ai_cjson_GetObjectItemCaseSensitive(object, "type");
+        if (!ai_cjson_IsString(code)) code = ai_cjson_GetObjectItemCaseSensitive(root, "code");
         if (ai_cjson_IsString(code))
         {
             size_t n = 0;
@@ -350,6 +388,14 @@ epd_ai_error_t epd_ai_perform(epd_service_t *owner, const epd_ai_request_t *requ
     if (!watch_config(call)) { error = EPD_AI_INVALID; goto done; }
     error = ai_config_acquire(call->app, request->profile_id, &call->profile);
     if (error != EPD_AI_OK) goto done;
+    sanitize_secret_inplace(call->profile->secret, call->profile->auth);
+    if (!call->profile->secret[0])
+    {
+        snprintf(result->stage, sizeof(result->stage), "missing-secret");
+        snprintf(result->error_code, sizeof(result->error_code), "missing_api_key");
+        error = EPD_AI_AUTH;
+        goto done;
+    }
     if (request_cancelled(call))
     { error = EPD_AI_CANCELLED; goto done; }
     if (!network_available()) { error = EPD_AI_NO_NETWORK; goto done; }
