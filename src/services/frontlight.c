@@ -101,6 +101,12 @@ static bool access_output(bool apply)
                 FRONTLIGHT_HW_READY : FRONTLIGHT_HW_MISMATCH;
     }
     if (!mode_ok) state.hardware_status = FRONTLIGHT_HW_WRITE_ERROR;
+    bool ramping = false;
+    if (apply && state.hardware_status == FRONTLIGHT_HW_READY)
+    {
+        if (rt_device_control(device, FRONTLIGHT_CTRL_IS_RAMPING, &ramping) != RT_EOK)
+            ramping = false;
+    }
     if (rt_device_close(device) != RT_EOK)
         state.hardware_status = FRONTLIGHT_HW_CLOSE_ERROR;
     if (state.hardware_status != FRONTLIGHT_HW_READY) return false;
@@ -124,7 +130,7 @@ static bool access_output(bool apply)
             state.hardware_status = FRONTLIGHT_HW_WRITE_ERROR;
             return false;
         }
-        pending = busy;
+        pending = busy || (actual == 0 && ramping);
     }
     state.output_percent = actual;
     state.output_valid = true;
