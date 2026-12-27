@@ -3,6 +3,7 @@
 #include "epd_refresh.h"
 #include "epd_pinyin.h"
 #include "epd_app.h"
+#include "epd_memory_manager.h"
 #include "app_lv_proxy.h"
 #include "epd_i18n.h"
 #include "ui_voice_input.h"
@@ -26,6 +27,11 @@ typedef struct
     lv_obj_t *cursor_left, *cursor_right;
     lv_obj_t *feedback_target;
     lv_obj_t *previous, *next, *candidate[CANDIDATES];
+    lv_obj_t *popup, *popup_label, *popup_label_bold;
+    lv_timer_t *popup_hide_timer, *pipe_idle_timer;
+    lv_obj_t *pipe_screen;
+    bool pipe_held;
+    uint32_t popup_button;
     epd_keyboard_config_t config;
     epd_pinyin_t pinyin;
     epd_pinyin_candidate_t choices[CANDIDATES + 1];
@@ -53,6 +59,8 @@ static uint32_t identity;
 static void render(keyboard_t *kb);
 static void target_event(lv_event_t *event);
 static void feedback_target_event(lv_event_t *event);
+static void kb_popup_hide_now(keyboard_t *kb);
+static void kb_pipe_release(keyboard_t *kb);
 
 static void feedback_target_publish(keyboard_t *kb)
 {
@@ -243,6 +251,8 @@ static void finish(keyboard_t *kb, lv_event_code_t code)
         select_candidate(kb, 0);
         return;
     }
+    kb_popup_hide_now(kb);
+    kb_pipe_release(kb);
     epd_pinyin_reset(&kb->pinyin);
     kb->offset = 0;
     render(kb);
@@ -345,35 +355,254 @@ static void switch_language(keyboard_t *kb)
     render(kb);
 }
 
-static bool feedback_area(keyboard_t *kb, uint32_t button, lv_area_t *area)
+#define KB_PIPE_IDLE_MS 1800u
+/* Hold the keycap popup briefly after finger release (~140 ms, matching the
+ * reference demo's ~130-150 ms post-release / ~200 ms total dwell) so 18B
+ * e-ink drive reaches crisp black and the user clearly sees the typed key;
+ * pressing any next key or bar control replaces/hides it immediately. */
+#define KB_POPUP_RELEASE_HOLD_MS 140u
+
+static void kb_popup_hide_now(keyboard_t *kb)
 {
+    if (!kb) return;
+    if (kb->popup_hide_timer) lv_timer_pause(kb->popup_hide_timer);
+    kb->popup_button = LV_BUTTONMATRIX_BUTTON_NONE;
+    if (kb->popup && !lv_obj_has_flag(kb->popup, LV_OBJ_FLAG_HIDDEN))
+        lv_obj_add_flag(kb->popup, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void kb_popup_hide_cb(lv_timer_t *timer)
+{
+    keyboard_t *kb = lv_timer_get_user_data(timer);
+    lv_timer_pause(timer);
+    kb_popup_hide_now(kb);
+}
+
+static void kb_pipe_release(keyboard_t *kb)
+{
+    if (!kb) return;
+    if (kb->pipe_idle_timer) lv_timer_pause(kb->pipe_idle_timer);
+    if (kb->pipe_held)
+    {
+        lv_obj_t *scr = kb->pipe_screen;
+        kb->pipe_held = false;
+        kb->pipe_screen = NULL;
+        if (scr) epd_app_animation_end(scr);
+    }
+}
+
+static void kb_pipe_idle_cb(lv_timer_t *timer)
+{
+    keyboard_t *kb = lv_timer_get_user_data(timer);
+    lv_timer_pause(timer);
+    kb_popup_hide_now(kb);
+    kb_pipe_release(kb);
+}
+
+static void kb_pipe_touch(keyboard_t *kb)
+{
+    if (!kb) return;
+    lv_obj_t *scr = lv_obj_get_screen(&kb->obj);
+    if (!scr || scr != lv_screen_active()) return;
+    if (kb->pipe_held && !epd_app_animation_ready())
+    {
+        lv_obj_t *prev_scr = kb->pipe_screen;
+        kb->pipe_held = false;
+        kb->pipe_screen = NULL;
+        if (prev_scr) epd_app_animation_end(prev_scr);
+    }
+    if (!kb->pipe_held)
+    {
+        /* Full-rail 18B/18W/0pre pipe saturates black & white cleanly with zero
+         * ghosting; suppress post-idle GL16 settle so stopping typing never flickers. */
+        if (epd_app_animation_begin_ex(scr, EPD_PIPE_FLAG_NO_SETTLE | EPD_PIPE_FLAG_NO_POLISH))
+        {
+            kb->pipe_held = true;
+            kb->pipe_screen = scr;
+        }
+    }
+    if (kb->pipe_held)
+    {
+        if (!kb->pipe_idle_timer)
+        {
+            epd_memory_owner_t prev = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
+            kb->pipe_idle_timer = lv_timer_create(kb_pipe_idle_cb, KB_PIPE_IDLE_MS, kb);
+            if (prev != EPD_MEMORY_OWNER_INVALID) epd_memory_owner_leave_trusted(prev);
+        }
+        if (kb->pipe_idle_timer)
+        {
+            lv_timer_set_period(kb->pipe_idle_timer, KB_PIPE_IDLE_MS);
+            lv_timer_reset(kb->pipe_idle_timer);
+            lv_timer_resume(kb->pipe_idle_timer);
+        }
+    }
+}
+
+static void kb_overlay_cleanup(keyboard_t *kb)
+{
+    kb_pipe_release(kb);
+    epd_memory_owner_t prev = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
+    if (kb->popup_hide_timer) { lv_timer_delete(kb->popup_hide_timer); kb->popup_hide_timer = NULL; }
+    if (kb->pipe_idle_timer) { lv_timer_delete(kb->pipe_idle_timer); kb->pipe_idle_timer = NULL; }
+    if (kb->popup) { lv_obj_delete(kb->popup); kb->popup = NULL; kb->popup_label = NULL; kb->popup_label_bold = NULL; }
+    if (prev != EPD_MEMORY_OWNER_INVALID) epd_memory_owner_leave_trusted(prev);
+    kb->popup_button = LV_BUTTONMATRIX_BUTTON_NONE;
+}
+
+static bool kb_popup_eligible(const char *text)
+{
+    if (!text || !text[0]) return false;
+    if (!strcmp(text, " ") || !strcmp(text, "空格") || !strcmp(text, "space") ||
+        !strcmp(text, "中/EN") || !strcmp(text, "EN/中") ||
+        !strcmp(text, "符") || !strcmp(text, "Sym") ||
+        !strcmp(text, "123") || !strcmp(text, "ABC") ||
+        !strcmp(text, "1/2") || !strcmp(text, "2/2") ||
+        !strcmp(text, "分词") || !strcmp(text, "Enter") ||
+        !strcmp(text, "+/-") ||
+        !strcmp(text, LV_SYMBOL_BACKSPACE) || !strcmp(text, LV_SYMBOL_NEW_LINE) ||
+        !strcmp(text, LV_SYMBOL_UP) || !strcmp(text, LV_SYMBOL_OK) ||
+        !strcmp(text, LV_SYMBOL_CLOSE) || !strcmp(text, LV_SYMBOL_KEYBOARD) ||
+        !strcmp(text, LV_SYMBOL_LEFT) || !strcmp(text, LV_SYMBOL_RIGHT))
+        return false;
+    return true;
+}
+
+static void kb_popup_show(keyboard_t *kb, uint32_t btn_id)
+{
+    if (!kb || !kb->keys || lv_obj_has_flag(&kb->obj, LV_OBJ_FLAG_HIDDEN)) return;
     lv_buttonmatrix_t *matrix = (lv_buttonmatrix_t *)kb->keys;
-    if (button >= matrix->btn_cnt) return false;
-    *area = matrix->button_areas[button];
+    if (btn_id == LV_BUTTONMATRIX_BUTTON_NONE || btn_id >= matrix->btn_cnt)
+    {
+        kb_popup_hide_now(kb);
+        return;
+    }
+    if (lv_buttonmatrix_has_button_ctrl(kb->keys, btn_id, LV_BUTTONMATRIX_CTRL_HIDDEN) ||
+        lv_buttonmatrix_has_button_ctrl(kb->keys, btn_id, LV_BUTTONMATRIX_CTRL_DISABLED))
+    {
+        kb_popup_hide_now(kb);
+        return;
+    }
+    const char *text = lv_buttonmatrix_get_button_text(kb->keys, btn_id);
+    if (!kb_popup_eligible(text))
+    {
+        kb_popup_hide_now(kb);
+        return;
+    }
+    if (!kb->popup)
+    {
+        lv_obj_t *top = lv_layer_top();
+        if (!top) return;
+        epd_memory_owner_t prev = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
+        lv_display_t *disp = lv_display_get_default();
+        if (disp) lv_display_enable_invalidation(disp, false);
+        kb->popup = lv_obj_create(top);
+        if (kb->popup)
+        {
+            /* Place at index 0 (below ui_nav_gesture's nav.root at -1) and hide
+             * with invalidation paused so creating the popup NEVER triggers a
+             * full-screen lv_layer_top() reorder or (0,0) phantom dirty area. */
+            lv_obj_move_to_index(kb->popup, 0);
+            lv_obj_add_flag(kb->popup, LV_OBJ_FLAG_HIDDEN);
+            epd_app_object_init(kb->popup);
+            lv_obj_remove_flag(kb->popup, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_remove_flag(kb->popup, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(kb->popup, LV_OBJ_FLAG_IGNORE_LAYOUT);
+            lv_obj_set_style_bg_color(kb->popup, lv_color_white(), 0);
+            lv_obj_set_style_bg_opa(kb->popup, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_color(kb->popup, lv_color_black(), 0);
+            lv_obj_set_style_border_width(kb->popup, LV_MAX(4, epd_ui_px(4)), 0);
+            lv_obj_set_style_radius(kb->popup, epd_ui_px(12), 0);
+            lv_obj_set_style_pad_all(kb->popup, 0, 0);
+            const lv_font_t *pop_font = epd_app_font_style(EPD_FONT_HEADLINE, EPD_FONT_STYLE_BOLD);
+            kb->popup_label = lv_label_create(kb->popup);
+            lv_obj_set_style_text_color(kb->popup_label, lv_color_black(), 0);
+            lv_obj_set_style_text_font(kb->popup_label, pop_font, 0);
+            lv_obj_align(kb->popup_label, LV_ALIGN_CENTER, 0, 0);
+            /* Vertical +1 px companion pass complements horizontal synthetic bold
+             * so both horizontal and vertical strokes read distinctly heavy on 1-bit E-Ink. */
+            kb->popup_label_bold = lv_label_create(kb->popup);
+            lv_obj_set_style_text_color(kb->popup_label_bold, lv_color_black(), 0);
+            lv_obj_set_style_text_font(kb->popup_label_bold, pop_font, 0);
+            lv_obj_align(kb->popup_label_bold, LV_ALIGN_CENTER, 0, 1);
+        }
+        if (disp) lv_display_enable_invalidation(disp, true);
+        if (prev != EPD_MEMORY_OWNER_INVALID) epd_memory_owner_leave_trusted(prev);
+    }
+    if (!kb->popup || !kb->popup_label) return;
+    if (kb->popup_hide_timer) lv_timer_pause(kb->popup_hide_timer);
+
+    const lv_font_t *pop_font = epd_app_font_style(EPD_FONT_HEADLINE, EPD_FONT_STYLE_BOLD);
+    font_if_changed(kb->popup_label, pop_font, 0);
+    if (kb->popup_label_bold) font_if_changed(kb->popup_label_bold, pop_font, 0);
+
     lv_area_t origin;
     lv_obj_get_coords(kb->keys, &origin);
-    lv_area_move(area, origin.x1, origin.y1);
-    area->x1 += epd_ui_px(8); area->x2 -= epd_ui_px(8);
-    area->y2 -= epd_ui_px(5); area->y1 = area->y2 - epd_ui_px(3) + 1;
-    return area->x1 <= area->x2 && area->y1 <= area->y2;
+    const lv_area_t *area = &matrix->button_areas[btn_id];
+    int32_t key_w = lv_area_get_width(area);
+    int32_t pop_w = LV_MAX(key_w + epd_ui_px(14), epd_ui_px(72));
+    int32_t pop_h = epd_ui_px(86);
+    int32_t cx = origin.x1 + (area->x1 + area->x2) / 2;
+    int32_t disp_w = lv_display_get_horizontal_resolution(lv_display_get_default());
+    int32_t margin = epd_ui_px(6);
+    int32_t px = cx - pop_w / 2;
+    if (px < margin) px = margin;
+    if (px + pop_w > disp_w - margin) px = disp_w - margin - pop_w;
+    int32_t py = origin.y1 + area->y1 - pop_h - epd_ui_px(6);
+    if (py < epd_ui_px(4)) py = epd_ui_px(4);
+
+    if (strcmp(lv_label_get_text(kb->popup_label), text) != 0)
+    {
+        lv_label_set_text(kb->popup_label, text);
+        if (kb->popup_label_bold) lv_label_set_text(kb->popup_label_bold, text);
+    }
+    if (lv_obj_get_width(kb->popup) != pop_w || lv_obj_get_height(kb->popup) != pop_h)
+        lv_obj_set_size(kb->popup, pop_w, pop_h);
+    if (lv_obj_get_x(kb->popup) != px || lv_obj_get_y(kb->popup) != py)
+        lv_obj_set_pos(kb->popup, px, py);
+    /* Resolve final popup coords BEFORE unhiding so LVGL never invalidates
+     * the stale previous popup box or initial (0,0) box on first show! */
+    if (lv_obj_has_flag(kb->popup, LV_OBJ_FLAG_HIDDEN))
+    {
+        lv_obj_update_layout(kb->popup);
+        lv_obj_remove_flag(kb->popup, LV_OBJ_FLAG_HIDDEN);
+    }
+    kb->popup_button = btn_id;
 }
 
-static void feedback_invalidate(keyboard_t *kb, uint32_t button)
+static void kb_popup_schedule_hide(keyboard_t *kb)
 {
-    lv_area_t area;
-    if (feedback_area(kb, button, &area)) lv_obj_invalidate_area(kb->keys, &area);
+    if (!kb || !kb->popup || lv_obj_has_flag(kb->popup, LV_OBJ_FLAG_HIDDEN)) return;
+    if (!kb->popup_hide_timer)
+    {
+        epd_memory_owner_t prev = epd_memory_owner_enter_trusted(EPD_MEMORY_OWNER_SYSTEM);
+        kb->popup_hide_timer = lv_timer_create(kb_popup_hide_cb, KB_POPUP_RELEASE_HOLD_MS, kb);
+        if (prev != EPD_MEMORY_OWNER_INVALID) epd_memory_owner_leave_trusted(prev);
+    }
+    if (kb->popup_hide_timer)
+    {
+        lv_timer_set_period(kb->popup_hide_timer, KB_POPUP_RELEASE_HOLD_MS);
+        lv_timer_reset(kb->popup_hide_timer);
+        lv_timer_resume(kb->popup_hide_timer);
+    }
+    else kb_popup_hide_now(kb);
 }
 
-static void feedback_draw(lv_event_t *event)
+static void keys_touch_event(lv_event_t *event)
 {
     keyboard_t *kb = lv_event_get_user_data(event);
-    lv_area_t area;
-    if (!feedback_area(kb, kb->feedback_button, &area)) return;
-    lv_draw_rect_dsc_t rect;
-    lv_draw_rect_dsc_init(&rect);
-    rect.bg_color = lv_color_black();
-    rect.bg_opa = LV_OPA_COVER;
-    lv_draw_rect(lv_event_get_layer(event), &rect, &area);
+    lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESSING)
+    {
+        kb_pipe_touch(kb);
+        uint32_t btn = lv_buttonmatrix_get_selected_button(kb->keys);
+        if (code == LV_EVENT_PRESSED || btn != kb->popup_button)
+            kb_popup_show(kb, btn);
+    }
+    else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
+    {
+        kb_popup_schedule_hide(kb);
+        if (kb->pipe_held) kb_pipe_touch(kb);
+    }
 }
 
 static void keys_event(lv_event_t *event)
@@ -384,11 +613,8 @@ static void keys_event(lv_event_t *event)
     const char *text = lv_buttonmatrix_get_button_text(kb->keys, index);
     if (!text) return;
     if (lv_buttonmatrix_has_button_ctrl(kb->keys, index, LV_BUTTONMATRIX_CTRL_DISABLED)) return;
-    if (kb->feedback_button != index) {
-        feedback_invalidate(kb, kb->feedback_button);
-        kb->feedback_button = index;
-        feedback_invalidate(kb, index);
-    }
+    kb->feedback_button = index;
+    kb_pipe_touch(kb);
     epd_refresh_request_interaction();
     if (!strcmp(text, LV_SYMBOL_OK)) { finish(kb, LV_EVENT_READY); return; }
     if (!strcmp(text, LV_SYMBOL_CLOSE) || !strcmp(text, LV_SYMBOL_KEYBOARD)) {
@@ -493,7 +719,8 @@ static void button_event(lv_event_t *event)
 {
     keyboard_t *kb = lv_event_get_user_data(event);
     lv_obj_t *button = lv_event_get_current_target(event);
-    if (button == kb->close) { finish(kb, LV_EVENT_CANCEL); return; }
+    if (button == kb->close) { kb_popup_hide_now(kb); kb_pipe_release(kb); finish(kb, LV_EVENT_CANCEL); return; }
+    kb_pipe_touch(kb);
     if (button == kb->cursor_left || button == kb->cursor_right) {
         if (kb->target) {
             if (button == kb->cursor_left) lv_textarea_cursor_left(kb->target);
@@ -526,12 +753,19 @@ static void flat(lv_obj_t *obj, lv_style_selector_t part)
         lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, selector);
         lv_obj_set_style_text_color(obj, lv_color_hex(states[i] & LV_STATE_DISABLED ? 0x666666 : 0x000000), selector);
         lv_obj_set_style_border_width(obj, part == LV_PART_ITEMS ? ((states[i] & LV_STATE_CHECKED) ? 2 : 1) : 0, selector);
-        lv_obj_set_style_border_color(obj, lv_color_hex((states[i] & LV_STATE_CHECKED) ? 0x000000 : 0x666666), selector);
+        lv_obj_set_style_border_color(obj, lv_color_hex(0x000000), selector);
         lv_obj_set_style_shadow_width(obj, 0, selector);
         lv_obj_set_style_outline_width(obj, 0, selector);
     }
-    lv_obj_set_style_bg_color(obj, lv_color_hex(0xcccccc), part | LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, part | LV_STATE_PRESSED);
+    if (part != LV_PART_ITEMS) {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(0x000000), part | LV_STATE_PRESSED);
+        lv_obj_set_style_text_color(obj, lv_color_hex(0xffffff), part | LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, part | LV_STATE_PRESSED);
+    }
+    /* For LV_PART_ITEMS, intentionally omit any LV_STATE_PRESSED style override
+     * so LVGL's update_obj_state() sees LV_STYLE_STATE_CMP_SAME and does NOT
+     * invalidate the entire 35-key matrix on every press/release; tactile visual
+     * feedback is provided instantaneously by the floating keycap popup. */
     lv_obj_set_style_radius(obj, epd_ui_px(12), part);
 }
 
@@ -608,8 +842,14 @@ static void key_icons_draw(lv_event_t *event)
         const char *text = lv_buttonmatrix_get_button_text(kb->keys, i);
         if (!key_icon(text)) continue;
         const lv_area_t *area = &matrix->button_areas[i];
-        int32_t x = origin.x1 + (area->x1 + area->x2) / 2;
-        int32_t y = origin.y1 + (area->y1 + area->y2) / 2;
+        lv_area_t icon_area = {
+            origin.x1 + area->x1, origin.y1 + area->y1,
+            origin.x1 + area->x2, origin.y1 + area->y2
+        };
+        if (icon_area.x2 < layer->_clip_area.x1 || icon_area.x1 > layer->_clip_area.x2 ||
+            icon_area.y2 < layer->_clip_area.y1 || icon_area.y1 > layer->_clip_area.y2) continue;
+        int32_t x = (icon_area.x1 + icon_area.x2) / 2;
+        int32_t y = (icon_area.y1 + icon_area.y2) / 2;
         int32_t s = LV_MIN(epd_ui_px(16), LV_MIN(lv_area_get_width(area), lv_area_get_height(area)) / 3);
         lv_draw_line_dsc_t line;
         lv_draw_line_dsc_init(&line);
@@ -647,6 +887,11 @@ static void key_icons_draw(lv_event_t *event)
     }
 }
 
+static void button_press_event(lv_event_t *event)
+{
+    kb_popup_hide_now(lv_event_get_user_data(event));
+}
+
 static lv_obj_t *button(keyboard_t *kb, const char *text)
 {
     lv_obj_t *obj = lv_button_create(&kb->obj);
@@ -655,6 +900,7 @@ static lv_obj_t *button(keyboard_t *kb, const char *text)
     lv_obj_set_style_bg_color(obj, lv_color_hex(KEY_CANVAS_BACKGROUND), 0);
     lv_obj_set_style_pad_all(obj, 0, 0);
     lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICK_FOCUSABLE);
+    lv_obj_add_event_cb(obj, button_press_event, LV_EVENT_PRESSED, kb);
     lv_obj_add_event_cb(obj, button_event, LV_EVENT_CLICKED, kb);
     lv_obj_t *label = lv_label_create(obj);
     lv_label_set_text(label, text);
@@ -743,6 +989,7 @@ static void composition_render(keyboard_t *kb, int32_t width, const lv_font_t *f
 static void preedit_event(lv_event_t *event)
 {
     keyboard_t *kb = lv_event_get_user_data(event);
+    kb_popup_hide_now(kb);
     lv_indev_t *indev = lv_event_get_indev(event);
     if (!indev || !kb->pinyin.text[0]) return;
     lv_point_t point, size;
@@ -787,6 +1034,10 @@ static void render(keyboard_t *kb)
     int32_t control_w = LV_MIN(epd_ui_touch(72), LV_MAX(1, w / 7));
     bool voice_allowed = kb->config.mode == EPD_KEYBOARD_TEXT && kb->config.voice && kb->target &&
                          !lv_textarea_get_password_mode(kb->target) && !lv_textarea_get_accepted_chars(kb->target);
+    /* Start top-bar buttons 1 px below headroom so their opaque background never
+     * covers the 1 px top divider line drawn by root_event at y = headroom. */
+    int32_t bar_y = headroom + 1;
+    int32_t bar_h = LV_MAX(1, bar - 1);
     lv_obj_t *controls[] = {kb->close, kb->voice, kb->cursor_right, kb->cursor_left};
     int32_t x = w - inset;
     for (unsigned i = 0; i < sizeof(controls) / sizeof(controls[0]); ++i) {
@@ -794,8 +1045,8 @@ static void render(keyboard_t *kb)
         visible(controls[i], !composing && allowed);
         if (allowed) {
             x -= control_w;
-            lv_obj_set_pos(controls[i], x, headroom);
-            lv_obj_set_size(controls[i], control_w, bar);
+            lv_obj_set_pos(controls[i], x, bar_y);
+            lv_obj_set_size(controls[i], control_w, bar_h);
         }
     }
     enable(kb->voice, epd_keyboard_allows_voice(kb->keys));
@@ -822,16 +1073,16 @@ static void render(keyboard_t *kb)
         font_if_changed(label, i == 0 ? epd_app_font_style(EPD_FONT_BODY, EPD_FONT_STYLE_BOLD) : font, 0);
         int32_t left = start + choices_w * i / CANDIDATES;
         int32_t width = choices_w * (i + 1) / CANDIDATES - choices_w * i / CANDIDATES;
-        lv_obj_set_pos(kb->candidate[i], left, headroom);
-        lv_obj_set_size(kb->candidate[i], width, bar);
+        lv_obj_set_pos(kb->candidate[i], left, bar_y);
+        lv_obj_set_size(kb->candidate[i], width, bar_h);
         lv_obj_set_width(label, LV_MAX(1, width - epd_ui_px(12)));
         lv_obj_center(label);
     }
     visible(kb->previous, composing && kb->offset != 0);
     visible(kb->next, composing);
     enable(kb->previous, kb->offset != 0); enable(kb->next, kb->count > CANDIDATES);
-    lv_obj_set_pos(kb->previous, 0, headroom); lv_obj_set_size(kb->previous, arrow, bar);
-    lv_obj_set_pos(kb->next, w - arrow, headroom); lv_obj_set_size(kb->next, arrow, bar);
+    lv_obj_set_pos(kb->previous, 0, bar_y); lv_obj_set_size(kb->previous, arrow, bar_h);
+    lv_obj_set_pos(kb->next, w - arrow, bar_y); lv_obj_set_size(kb->next, arrow, bar_h);
     kb->layout_busy = false;
 }
 
@@ -871,11 +1122,14 @@ static void root_event(lv_event_t *event)
         background.bg_color = lv_color_hex(0x666666);
         lv_draw_rect(lv_event_get_layer(event), &background, &area);
     } else if (code == LV_EVENT_DELETE) {
+        kb_overlay_cleanup(kb);
         epd_refresh_input_objects(&kb->obj, NULL, false);
         if (kb->target) lv_obj_remove_event_cb_with_user_data(kb->target, target_event, kb);
         feedback_target_detach(kb);
         kb->target = NULL;
     } else if (code == LV_EVENT_CANCEL) {
+        kb_popup_hide_now(kb);
+        kb_pipe_release(kb);
         epd_pinyin_reset(&kb->pinyin);
         kb->offset = 0;
         render(kb);
@@ -914,6 +1168,7 @@ lv_obj_t *epd_keyboard_create(lv_obj_t *parent, lv_obj_t *textarea, const epd_ke
     keyboard_t *kb = (keyboard_t *)root;
     kb->identity = ++identity;
     kb->feedback_button = LV_BUTTONMATRIX_BUTTON_NONE;
+    kb->popup_button = LV_BUTTONMATRIX_BUTTON_NONE;
     epd_refresh_input_objects(root, NULL, true);
     epd_app_object_init(root);
     lv_obj_set_style_pad_all(root, 0, 0);
@@ -931,12 +1186,15 @@ lv_obj_t *epd_keyboard_create(lv_obj_t *parent, lv_obj_t *textarea, const epd_ke
     flat(kb->keys, LV_PART_ITEMS);
     lv_keyboard_set_popovers(kb->keys, false);
     lv_obj_remove_event_cb(kb->keys, lv_keyboard_def_event_cb);
+    lv_obj_add_event_cb(kb->keys, keys_touch_event, LV_EVENT_PRESSED, kb);
+    lv_obj_add_event_cb(kb->keys, keys_touch_event, LV_EVENT_PRESSING, kb);
+    lv_obj_add_event_cb(kb->keys, keys_touch_event, LV_EVENT_RELEASED, kb);
+    lv_obj_add_event_cb(kb->keys, keys_touch_event, LV_EVENT_PRESS_LOST, kb);
     lv_obj_add_event_cb(kb->keys, keys_event, LV_EVENT_VALUE_CHANGED, kb);
     lv_obj_add_event_cb(kb->keys, keys_long_press, LV_EVENT_LONG_PRESSED, kb);
     lv_obj_add_flag(kb->keys, LV_OBJ_FLAG_SEND_DRAW_TASK_EVENTS);
     lv_obj_add_event_cb(kb->keys, key_icons_draw, LV_EVENT_DRAW_TASK_ADDED, kb);
     lv_obj_add_event_cb(kb->keys, key_icons_draw, LV_EVENT_DRAW_MAIN_END, kb);
-    lv_obj_add_event_cb(kb->keys, feedback_draw, LV_EVENT_DRAW_MAIN_END, kb);
     kb->preedit = lv_label_create(root);
     lv_label_set_long_mode(kb->preedit, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_bg_color(kb->preedit, lv_color_hex(KEY_BACKGROUND), 0);

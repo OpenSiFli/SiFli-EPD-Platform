@@ -1252,6 +1252,7 @@ void ui_shell_init(void)
         }
     }
     ui_nav_gesture_init(navigation_gesture);
+    if (ui_nav_gesture_hint()) epd_refresh_input_objects(ui_nav_gesture_hint(), NULL, true);
     for (lv_indev_t *indev = lv_indev_get_next(NULL); indev; indev = lv_indev_get_next(indev))
         if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER)
         {
@@ -1531,7 +1532,9 @@ bool ui_shell_process_power(void)
 
 uint32_t ui_shell_next_delay(uint32_t default_ms)
 {
-    if (!shell.initialized || !shell.hud_hide_at) return default_ms;
+    if (!shell.initialized) return default_ms;
+    if (shell.action != ACTION_NONE || shell.gesture != UI_SHELL_NONE) return 0u;
+    if (!shell.hud_hide_at) return default_ms;
     int32_t rem = (int32_t)(shell.hud_hide_at - lv_tick_get());
     uint32_t delay = rem > 0 ? (uint32_t)rem : 0u;
     return delay < default_ms ? delay : default_ms;

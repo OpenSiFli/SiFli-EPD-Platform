@@ -285,14 +285,36 @@ rt_err_t storage_release_complete(uint32_t release_id)
 
 bool storage_info(storage_volume_t v, storage_info_t *info)
 {
+    static bool flash_cache_valid;
+    static uint32_t flash_cache_vol_rev;
+    static storage_info_t flash_cache_info;
+
     memset(info, 0, sizeof(*info));
     storage_lock();
+    if (v == STORAGE_FLASH && flash_mounted && flash_cache_valid &&
+        flash_cache_vol_rev == storage_volume_revision(STORAGE_FLASH))
+    {
+        *info = flash_cache_info;
+        storage_unlock();
+        return info->mounted;
+    }
+    uint32_t flash_rev = (v == STORAGE_FLASH) ? storage_volume_revision(STORAGE_FLASH) : 0u;
     struct statfs fs;
     if (storage_available(v) && dfs_statfs(storage_root(v), &fs) == 0)
     {
         info->mounted = true;
         info->total = (uint64_t)fs.f_blocks * fs.f_bsize;
         info->used = (uint64_t)(fs.f_blocks - fs.f_bfree) * fs.f_bsize;
+        if (v == STORAGE_FLASH && flash_rev == storage_volume_revision(STORAGE_FLASH))
+        {
+            flash_cache_info = *info;
+            flash_cache_vol_rev = flash_rev;
+            flash_cache_valid = true;
+        }
+    }
+    else if (v == STORAGE_FLASH)
+    {
+        flash_cache_valid = false;
     }
     storage_unlock();
     return info->mounted;

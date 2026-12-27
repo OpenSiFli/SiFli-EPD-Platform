@@ -126,6 +126,7 @@ typedef struct
     lv_obj_t *grid_layer;
     lv_obj_t *page_layers[UI_HOME_MAX_PAGES];
     bool page_built[UI_HOME_MAX_PAGES];
+    uint32_t page_widget_sig[UI_HOME_MAX_PAGES];
     lv_obj_t *dock_bar;
     lv_obj_t *edit_bar;
     lv_obj_t *move_banner;
@@ -366,10 +367,10 @@ static void home_detach_subtree_refs(home_state_t *home, lv_obj_t *root)
     }
     if (!has_canvas) return;
     lv_draw_wait_for_finish();
-    for (unsigned i = 0; i < home->tracked_canvas_count; ++i)
+    for (unsigned i = 0; i < home->tracked_canvas_count; )
     {
         home_canvas_slot_t *cs = &home->tracked_canvases[i];
-        if (!cs->img || !home_obj_in_subtree(cs->img, root)) continue;
+        if (!cs->img || !home_obj_in_subtree(cs->img, root)) { ++i; continue; }
         lv_image_set_src(cs->img, NULL);
         if (cs->pixels)
         {
@@ -377,7 +378,10 @@ static void home_detach_subtree_refs(home_state_t *home, lv_obj_t *root)
             lv_image_header_cache_drop(&cs->dsc);
             epd_app_free(cs->pixels);
         }
-        memset(cs, 0, sizeof(*cs));
+        --home->tracked_canvas_count;
+        if (i < home->tracked_canvas_count)
+            memmove(cs, cs + 1, (home->tracked_canvas_count - i) * sizeof(*cs));
+        memset(&home->tracked_canvases[home->tracked_canvas_count], 0, sizeof(*cs));
     }
 }
 
@@ -401,26 +405,6 @@ static void home_press_clear(home_state_t *home, bool restore_style)
         home->press_is_dock = false;
         home->press_released_tick = 0;
     }
-}
-
-static void home_press_begin(home_state_t *home, lv_obj_t *visual_obj, bool is_dock)
-{
-    if (!home || !visual_obj || home->edit_mode || home->drag_active ||
-        (current && current->popup) || pending_page != NAV_IDLE || home->deferred_act)
-        return;
-    if (home->press_target == visual_obj) return;
-    home_press_clear(home, true);
-    home->press_target = visual_obj;
-    home->press_is_dock = is_dock;
-    home->press_released_tick = 0;
-    /* Register as monochrome input region BEFORE mutating style so LVGL's
-     * synchronous invalidation uses fast CHANGE_INPUT instead of 391 ms GL_FAST. */
-    epd_refresh_input_objects(visual_obj, NULL, true);
-    home->press_input_reg = true;
-    lv_obj_set_style_border_width(visual_obj, is_dock ? 3 : 4, 0);
-    lv_obj_set_style_border_color(visual_obj, BLOOM_COLOR_INK, 0);
-    lv_obj_invalidate(visual_obj);
-    epd_refresh_request_interaction();
 }
 
 static void home_press_bar_draw(lv_event_t *event)
@@ -499,6 +483,7 @@ static void home_invalidate_page_cache(home_state_t *home)
     if (!home) return;
     memset(home->page_layers, 0, sizeof(home->page_layers));
     memset(home->page_built, 0, sizeof(home->page_built));
+    memset(home->page_widget_sig, 0, sizeof(home->page_widget_sig));
 }
 
 static void home_clear_layers(home_state_t *home)
@@ -1024,14 +1009,6 @@ static const char *home_item_title(const home_state_t *home, unsigned idx)
     return it->widget_id[0] ? it->widget_id : it->app_id;
 }
 
-static lv_obj_t *home_item_visual(home_state_t *home, unsigned idx, lv_obj_t *target)
-{
-    if (!home || !target || idx >= home->layout.item_count) return target;
-    if (home->layout.items[idx].kind == UI_HOME_ITEM_WIDGET) return target;
-    lv_obj_t *plate = lv_obj_get_child(target, 0);
-    return plate ? plate : target;
-}
-
 static bool home_page_has_other_items(const home_state_t *home, unsigned page, int exclude_idx)
 {
     for (unsigned i = 0; i < home->layout.item_count; ++i)
@@ -1413,18 +1390,10 @@ static void home_item_event(lv_event_t *event)
     if (code == LV_EVENT_SHORT_CLICKED)
     {
         int act = HOME_ACT_OPEN_ITEM_BASE - (int)idx;
-        if (!home->edit_mode && home->moving_idx < 0 && !home->deferred_act)
-        {
-            home_press_begin(home, home_item_visual(home, idx, target_obj), false);
-            home->deferred_act = act;
-            home->deferred_sub = epd_refresh_submission();
-            home->deferred_tick = lv_tick_get();
-        }
-        else
-        {
-            home_press_clear(home, true);
-            pending_page = act;
-        }
+        home_press_clear(home, false);
+        home->deferred_act = 0;
+        pending_page = act;
+        epd_power_notify();
     }
     else if (code == LV_EVENT_LONG_PRESSED)
     {
@@ -1443,7 +1412,6 @@ static void home_dock_event(lv_event_t *event)
         return;
     unsigned slot = (unsigned)(uintptr_t)lv_event_get_user_data(event);
     lv_event_code_t code = lv_event_get_code(event);
-    lv_obj_t *obj = lv_event_get_current_target_obj(event);
     if (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESS_LOST || code == LV_EVENT_RELEASED)
     {
         if (code == LV_EVENT_PRESS_LOST) home_press_clear(home, true);
@@ -1457,18 +1425,10 @@ static void home_dock_event(lv_event_t *event)
     if (code == LV_EVENT_SHORT_CLICKED)
     {
         int act = HOME_ACT_OPEN_DOCK_BASE - (int)slot;
-        if (!home->deferred_act)
-        {
-            home_press_begin(home, obj, true);
-            home->deferred_act = act;
-            home->deferred_sub = epd_refresh_submission();
-            home->deferred_tick = lv_tick_get();
-        }
-        else
-        {
-            home_press_clear(home, true);
-            pending_page = act;
-        }
+        home_press_clear(home, false);
+        home->deferred_act = 0;
+        pending_page = act;
+        epd_power_notify();
     }
     else if (code == LV_EVENT_LONG_PRESSED)
     {
@@ -2405,6 +2365,24 @@ static void home_rebuild_grid_for_drag(home_state_t *home)
     if (home->drag_ghost) lv_obj_move_foreground(home->drag_ghost);
 }
 
+static uint32_t home_page_widget_signature(const home_state_t *home, unsigned page)
+{
+    if (!home) return 0u;
+    uint32_t h = 2166136261u;
+    for (unsigned i = 0; i < home->layout.item_count; ++i)
+    {
+        const ui_home_item_t *it = &home->layout.items[i];
+        if (it->page == page && it->kind == UI_HOME_ITEM_WIDGET &&
+            strcmp(it->app_id, "system") != 0)
+        {
+            uint32_t r = epd_widget_app_revision(it->app_id);
+            h = (h ^ (i + 1u)) * 16777619u;
+            h = (h ^ r) * 16777619u;
+        }
+    }
+    return h;
+}
+
 /* Build a single page container inside grid_layer. When hidden == true (idle
  * pre-warm), invalidation is suppressed while setting HIDDEN so background
  * pre-warming causes zero EPD redraws and makes subsequent page flips < 1 ms. */
@@ -2426,6 +2404,7 @@ static void home_build_page_layer(home_state_t *home, unsigned page, bool hidden
 
     home->page_layers[page] = layer;
     home->page_built[page] = true;
+    home->page_widget_sig[page] = home_page_widget_signature(home, page);
 
     int x0 = home->grid_x0;
     int cell_w = home->grid_cell_w;
@@ -2493,6 +2472,9 @@ static void home_switch_page(home_state_t *home, unsigned prev_page)
     home->deferred_act = 0;
     if (current) current->popup_previous_focus = NULL;
 
+    bool want_3d = !home->edit_mode && home->page != prev_page &&
+                   !ui_shell_modal_visible() && epd_app_transition_capture();
+
     if (prev_page < UI_HOME_MAX_PAGES && home->page_layers[prev_page] &&
         lv_obj_is_valid(home->page_layers[prev_page]))
         lv_obj_add_flag(home->page_layers[prev_page], LV_OBJ_FLAG_HIDDEN);
@@ -2511,6 +2493,13 @@ static void home_switch_page(home_state_t *home, unsigned prev_page)
     home_metrics_t m;
     home_compute_metrics(&m);
     home_render_pager(home, m.width, m.pager_y, m.pager_h, home->layout.page_count ? home->layout.page_count : 1u);
+
+    if (want_3d)
+    {
+        int dir = home->page > prev_page ? 1 : -1;
+        if (epd_app_transition_play(current->screen, EPD_TRANS_3D_CUBE, dir, 190u))
+            return;
+    }
 
     /* Invalidate the full screen (matching drv_epic's full-screen ow_area) so
      * LVGL merges grid_layer + home_pager into ONE fast overwrite EPIC pass
@@ -3501,6 +3490,19 @@ static void home_update_media_widget(home_state_t *home)
     }
 }
 
+static bool home_page_has_app_widget(const home_state_t *home, unsigned page)
+{
+    if (!home) return false;
+    for (unsigned i = 0; i < home->layout.item_count; ++i)
+    {
+        const ui_home_item_t *it = &home->layout.items[i];
+        if (it->page == page && it->kind == UI_HOME_ITEM_WIDGET &&
+            strcmp(it->app_id, "system") != 0)
+            return true;
+    }
+    return false;
+}
+
 static void home_refresh(bool restore)
 {
     home_state_t *home = home_state();
@@ -3509,13 +3511,52 @@ static void home_refresh(bool restore)
     uint32_t wrev = epd_widget_revision();
 
     if (home->ready && !changed && home->locale_revision == epd_locale_revision() &&
+        home->scale_revision == epd_ui_scale_revision() &&
+        home->content_bottom == ui_shell_content_bottom() && !restore)
+    {
+        if (home->widget_revision != wrev)
+        {
+            home->widget_revision = wrev;
+            uint32_t cur_sig = home_page_widget_signature(home, home->page);
+            if (home->page < UI_HOME_MAX_PAGES &&
+                home_page_has_app_widget(home, home->page) &&
+                home->page_widget_sig[home->page] != cur_sig)
+            {
+                home_press_clear(home, false);
+                home->deferred_act = 0;
+                home_drag_cancel_ex(home, false);
+                home_release_canvases(home);
+                home_invalidate_page_cache(home);
+                home_clear_widget_refs(home);
+                if (home->grid_layer) lv_obj_clean(home->grid_layer);
+                home_build_page_layer(home, home->page, false);
+            }
+            else
+            {
+                for (unsigned p = 0; p < UI_HOME_MAX_PAGES; ++p)
+                {
+                    if (p == home->page || !home->page_built[p]) continue;
+                    if (home->page_widget_sig[p] == home_page_widget_signature(home, p)) continue;
+                    if (home->page_layers[p] && lv_obj_is_valid(home->page_layers[p]))
+                    {
+                        home_detach_subtree_refs(home, home->page_layers[p]);
+                        lv_obj_delete(home->page_layers[p]);
+                    }
+                    home->page_layers[p] = NULL;
+                    home->page_built[p] = false;
+                }
+            }
+        }
+        if (home_has_visible_clock(home))
+            home_update_clock_widget(home);
+        home_update_media_widget(home);
+        return;
+    }
+
+    if (home->ready && !changed && home->locale_revision == epd_locale_revision() &&
         home->widget_revision == wrev)
     {
-        if (restore || home->scale_revision != epd_ui_scale_revision() ||
-            home->content_bottom != ui_shell_content_bottom())
-            home_rebuild(home);
-        else
-            home_update_media_widget(home);
+        home_rebuild(home);
         return;
     }
 
@@ -3542,7 +3583,7 @@ static void home_refresh(bool restore)
 
 void home_resume(void)
 {
-    home_refresh(true);
+    home_refresh(false);
 }
 
 void home_pause(void)
@@ -3550,7 +3591,11 @@ void home_pause(void)
     home_state_t *home = home_state();
     if (!home) return;
     popup_close();
-    home_clear_layers(home);
+    home_press_clear(home, true);
+    home->deferred_act = 0;
+    home_drag_cancel_ex(home, false);
+    if (storage_changing() || storage_release_requested())
+        home_clear_layers(home);
 }
 
 void home_stop(void)

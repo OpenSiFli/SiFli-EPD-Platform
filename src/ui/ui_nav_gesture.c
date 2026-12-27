@@ -1,7 +1,11 @@
 #include "ui_nav_gesture.h"
+#if defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE
+#include <rtthread.h>
+#endif
 
 enum { SIDE_WIDTH = 38, BOTTOM_HEIGHT = 36, TOP_HEIGHT = 64,
-       BACK_DISTANCE = 64, HOME_DISTANCE = 72, HOLD_MS = 350, HOLD_SLOP = 12 };
+       BACK_DISTANCE = 64, HOME_DISTANCE = 72, HOLD_MS = 350, HOLD_SLOP = 12,
+       HINT_DELAY_MS = 180 };
 static struct {
     lv_obj_t *root, *handle, *hint, *screen, *contact_screen;
     lv_indev_t *input;
@@ -52,6 +56,11 @@ static void preview(ui_nav_action_t action)
     nav.preview = action;
     show(nav.hint, action != UI_NAV_NONE);
     lv_obj_invalidate(nav.hint);
+}
+
+lv_obj_t *ui_nav_gesture_hint(void)
+{
+    return nav.hint;
 }
 
 static void hint_draw(lv_event_t *event)
@@ -139,20 +148,27 @@ static void pointer_read(lv_indev_t *input, lv_indev_data_t *data)
     }
     bool armed = forward >= px(nav.bottom_start ? HOME_DISTANCE : BACK_DISTANCE) && forward * 2 > cross * 3;
     ui_nav_action_t action = UI_NAV_NONE;
+    ui_nav_action_t shown_preview = UI_NAV_NONE;
     if (armed) {
         if (!nav.reached || LV_ABS(point.x - nav.anchor.x) > px(HOLD_SLOP) ||
             LV_ABS(point.y - nav.anchor.y) > px(HOLD_SLOP)) {
             nav.anchor = point; nav.quiet_since = lv_tick_get();
         }
         nav.reached = true;
-        action = !nav.bottom_start ? UI_NAV_BACK : lv_tick_elaps(nav.quiet_since) >= HOLD_MS ? UI_NAV_RECENT : UI_NAV_HOME;
+        uint32_t quiet_ms = lv_tick_elaps(nav.quiet_since);
+        action = !nav.bottom_start ? UI_NAV_BACK : quiet_ms >= HOLD_MS ? UI_NAV_RECENT : UI_NAV_HOME;
+        /* Suppress the 60x60 hint overlay during quick swipes so it never fires
+         * a blocking EPD refresh right before finger lift; show only on hold. */
+        if (down && action != UI_NAV_RECENT && quiet_ms >= HINT_DELAY_MS)
+            shown_preview = action;
     } else nav.reached = false;
-    preview(action);
+    preview(shown_preview);
     if (!down || action == UI_NAV_RECENT) {
         bool claimed = nav.claimed;
         ui_nav_gesture_cancel();
         if (claimed) { lv_indev_reset(input, NULL); lv_indev_wait_release(input); }
-        if (action != UI_NAV_NONE && nav.dispatch) nav.dispatch(action);
+        if (action != UI_NAV_NONE && nav.dispatch)
+            nav.dispatch(action);
     }
 }
 

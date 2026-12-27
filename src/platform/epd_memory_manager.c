@@ -268,6 +268,7 @@ static void capacity_changed(void)
 
 void epd_memory_dispatch_changes(void)
 {
+    if (!manager.capacity_pending || !manager.capacity_notify) return;
     epd_memory_capacity_notify_t notify = NULL;
     rt_base_t level = lock_manager();
     if (!level && !rt_interrupt_get_nest() && !rt_critical_level() &&
@@ -2309,12 +2310,14 @@ epd_memory_result_t epd_memory_try_change(const epd_memory_change_t *c)
             if (!budget_room(d, c->backend, delta)) {
                 reason = EPD_MEMORY_REJECT_LIMIT; result = EPD_MEMORY_LIMIT; goto done;
             }
-            wanted[c->backend] = delta;
-            (void)now_locked();
-            /* Ordinary allocations are normal work; only explicit credits
-             * classify speculative work as nearby or optional. */
-            if (fairness_blocks(d, wanted, EPD_MEMORY_PRIORITY_NORMAL, UINT64_MAX, NULL)) {
-                reason = EPD_MEMORY_REJECT_FAIRNESS; result = EPD_MEMORY_WAITING; goto done;
+            if (manager.wait_count) {
+                wanted[c->backend] = delta;
+                (void)now_locked();
+                /* Ordinary allocations are normal work; only explicit credits
+                 * classify speculative work as nearby or optional. */
+                if (fairness_blocks(d, wanted, EPD_MEMORY_PRIORITY_NORMAL, UINT64_MAX, NULL)) {
+                    reason = EPD_MEMORY_REJECT_FAIRNESS; result = EPD_MEMORY_WAITING; goto done;
+                }
             }
         }
         /* Every standard hook preserves every other unconsumed reservation.
@@ -2323,7 +2326,7 @@ epd_memory_result_t epd_memory_try_change(const epd_memory_change_t *c)
             reason = EPD_MEMORY_REJECT_RESERVED; result = EPD_MEMORY_NO_CAPACITY; goto done;
         }
         if (live_credit) adjust(d, c->backend, UNUSED, delta, false);
-        else note_bypass(d, wanted, EPD_MEMORY_PRIORITY_NORMAL, UINT64_MAX, NULL);
+        else if (manager.wait_count) note_bypass(d, wanted, EPD_MEMORY_PRIORITY_NORMAL, UINT64_MAX, NULL);
         adjust(d, c->backend, ALLOCATING, delta, true);
     }
     ++d->pending_calls; /* Pins even zero-byte/shrinking in-place changes. */

@@ -43,6 +43,11 @@ static bool file_exists(const char *path)
 bool oobe_init(void)
 {
     if (s_oobe.initialized) return true;
+#if defined(EPD_SKIP_OOBE) && EPD_SKIP_OOBE
+    s_oobe.completed = true;
+    s_oobe.initialized = true;
+    return true;
+#endif
     if (system_reset_blocks_apps() || app_recovery_active())
     {
         s_oobe.completed = false;

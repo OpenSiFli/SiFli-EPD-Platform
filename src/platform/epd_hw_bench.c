@@ -499,6 +499,191 @@ static int cmd_hw_accel_bench(int argc, char **argv)
         rt_kprintf("[EPIC_FMT_SW] %s ARGB8888->GRAY8 & ARGB8888->GRAY4\n", ok ? "PASS" : "FAIL");
     }
 
+    /* 10. EPIC L2 3x3 matrix probe (L8->RGB565, identity, mirror, diag, L1 vs PSRAM, CM_ENG) */
+    {
+        const uint16_t W = 684u, H = 128u, ST = 704u;
+        uint8_t *smem = epd_app_alloc((size_t)ST * H + 64u, EPD_APP_PSRAM);
+        uint8_t *s565mem = epd_app_alloc((size_t)ST * H * 2u + 64u, EPD_APP_PSRAM);
+        uint8_t *dmem = epd_app_alloc((size_t)ST * H + 64u, EPD_APP_PSRAM);
+        bool ok = false;
+        bool auto_ok = false, id_ok = false, mirror_ok = false, diag_ok = false, cm_ok = false;
+        uint32_t us_cvt = 0, us_id = 0, us_band = 0, us_full = 0, us_l1 = 0;
+        uint8_t cm_nocm = 0, cm_sample = 0;
+        int m_bad_x = -1, m_bad_y = -1, m_exp = 0, m_got = 0;
+        int i_bad_x = -1, i_bad_y = -1, i_exp = 0, i_got = 0;
+        if (smem && s565mem && dmem)
+        {
+            uint8_t *src = (uint8_t *)RT_ALIGN((uintptr_t)smem, 32u);
+            uint16_t *src565 = (uint16_t *)RT_ALIGN((uintptr_t)s565mem, 32u);
+            uint8_t *dst = (uint8_t *)RT_ALIGN((uintptr_t)dmem, 32u);
+            for (uint16_t y = 0; y < H; ++y)
+                for (uint16_t x = 0; x < W; ++x)
+                    src[(size_t)y * ST + x] = (uint8_t)(((x * 7u + y * 13u) ^ (x >> 2)) & 0xFFu);
+
+            const float m_id[9] = {
+                1.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f,
+                0.0f, 0.0f, 1.0f
+            };
+
+            /* 10a-0. Auto-L8 path (src_rgb565=false): L8 -> temp RGB565 -> L2 -> GRAY8 */
+            epd_epic_matrix_l8_t acfg = {
+                .src = src, .src_w = W, .src_h = 32u, .src_stride = ST,
+                .src_x = 0, .src_y = 0, .matrix_3x3 = m_id,
+                .bg = NULL, .bg_stride = 0, .bg_gray = 0xAAu,
+                .alpha = 255u, .color_matrix = NULL, .src_dcache_clean = true,
+                .src_rgb565 = false,
+            };
+            memset(dst, 0x55, (size_t)ST * 32u);
+            auto_ok = epd_image_epic_matrix_l8(&acfg, dst, 0, 0, W, 32u, ST);
+            for (uint16_t y = 0; y < 32u && auto_ok; ++y)
+            {
+                for (uint16_t x = 0; x < W; ++x)
+                {
+                    int diff = (int)dst[(size_t)y * ST + x] - (int)src[(size_t)y * ST + x];
+                    if (diff < -6 || diff > 6) { auto_ok = false; break; }
+                }
+            }
+
+            /* Pre-convert full 684x128 L8 -> RGB565 once via EPIC L0/VL */
+            uint32_t t0 = HAL_DBG_DWT_GetCycles();
+            bool r_cvt = epd_image_l8_to_rgb565(src, W, H, ST, src565, W, H, ST, true);
+            us_cvt = dwt_us(t0, HAL_DBG_DWT_GetCycles());
+
+            /* 10a. Identity transform (direct RGB565 -> L2 -> GRAY8) */
+            epd_epic_matrix_l8_t cfg = {
+                .src = src565, .src_w = W, .src_h = H, .src_stride = ST,
+                .src_x = 0, .src_y = 0, .matrix_3x3 = m_id,
+                .bg = NULL, .bg_stride = 0, .bg_gray = 0xAAu,
+                .alpha = 255u, .color_matrix = NULL, .src_dcache_clean = false,
+                .src_rgb565 = true,
+            };
+            memset(dst, 0x55, (size_t)ST * H);
+            t0 = HAL_DBG_DWT_GetCycles();
+            bool r_id = r_cvt && epd_image_epic_matrix_l8(&cfg, dst, 0, 0, W, 32u, ST);
+            us_id = dwt_us(t0, HAL_DBG_DWT_GetCycles());
+            id_ok = r_id;
+            for (uint16_t y = 0; y < 32u && id_ok; ++y)
+            {
+                for (uint16_t x = 0; x < W; ++x)
+                {
+                    uint8_t exp = src[(size_t)y * ST + x];
+                    uint8_t got = dst[(size_t)y * ST + x];
+                    int diff = (int)got - (int)exp;
+                    if (diff < -6 || diff > 6)
+                    {
+                        id_ok = false; i_bad_x = x; i_bad_y = y; i_exp = exp; i_got = got;
+                        break;
+                    }
+                }
+            }
+
+            /* 10b. Horizontal mirror: x' = (W - 1) - x, y' = y */
+            const float m_hmirror[9] = {
+                -1.0f, 0.0f, (float)(W - 1u),
+                 0.0f, 1.0f, 0.0f,
+                 0.0f, 0.0f, 1.0f
+            };
+            cfg.matrix_3x3 = m_hmirror;
+            memset(dst, 0x55, (size_t)ST * H);
+            t0 = HAL_DBG_DWT_GetCycles();
+            bool r_b = r_cvt && epd_image_epic_matrix_l8(&cfg, dst, 0, 0, W, 32u, ST);
+            us_band = dwt_us(t0, HAL_DBG_DWT_GetCycles());
+            mirror_ok = r_b;
+            for (uint16_t y = 0; y < 32u && mirror_ok; ++y)
+            {
+                for (uint16_t x = 2u; x + 2u < W; ++x)
+                {
+                    uint8_t exp = src[(size_t)y * ST + (W - 1u - x)];
+                    uint8_t got = dst[(size_t)y * ST + x];
+                    int diff = (int)got - (int)exp;
+                    if (diff < -6 || diff > 6)
+                    {
+                        mirror_ok = false; m_bad_x = x; m_bad_y = y; m_exp = exp; m_got = got;
+                        break;
+                    }
+                }
+            }
+
+            /* 10c. Diagonal reflection across x=y on 128x128 (self-inverse M^2=I) */
+            const float m_diag[9] = {
+                0.0f, 1.0f, 0.0f,
+                1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f
+            };
+            cfg.src_w = 128u; cfg.src_h = 128u; cfg.matrix_3x3 = m_diag;
+            memset(dst, 0x55, (size_t)ST * H);
+            bool r_d = r_cvt && epd_image_epic_matrix_l8(&cfg, dst, 0, 0, 128u, 128u, ST);
+            diag_ok = r_d;
+            for (uint16_t y = 2u; y < 126u && diag_ok; ++y)
+            {
+                for (uint16_t x = 2u; x < 126u; ++x)
+                {
+                    uint8_t exp = src[(size_t)x * ST + y];
+                    uint8_t got = dst[(size_t)y * ST + x];
+                    int diff = (int)got - (int)exp;
+                    if (diff < -6 || diff > 6) { diag_ok = false; break; }
+                }
+            }
+
+            /* 10d. Full 684x128 mirror throughput + L1 SRAM source speed check */
+            memset(src, 200u, (size_t)ST * 32u);
+            (void)epd_image_l8_to_rgb565(src, W, 32u, ST, src565, W, 32u, ST, true);
+            cfg.src_w = W; cfg.src_h = H; cfg.matrix_3x3 = m_hmirror;
+            cfg.color_matrix = NULL;
+            t0 = HAL_DBG_DWT_GetCycles();
+            bool r_f = epd_image_epic_matrix_l8(&cfg, dst, 0, 0, W, H, ST);
+            us_full = dwt_us(t0, HAL_DBG_DWT_GetCycles());
+            cm_nocm = dst[16u * ST + 64u];
+
+            uint8_t *l1_s = rt_malloc(256u * 32u * 2u + 64u);
+            if (l1_s)
+            {
+                uint16_t *l1p = (uint16_t *)RT_ALIGN((uintptr_t)l1_s, 32u);
+                const uint16_t g180 = (uint16_t)(((180u >> 3) << 11) | ((180u >> 2) << 5) | (180u >> 3));
+                for (size_t i = 0; i < 256u * 32u; ++i) l1p[i] = g180;
+                const float m_id256[9] = { -1.0f, 0.0f, 255.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+                epd_epic_matrix_l8_t l1cfg = {
+                    .src = l1p, .src_w = 256u, .src_h = 32u, .src_stride = 256u,
+                    .src_x = 0, .src_y = 0, .matrix_3x3 = m_id256,
+                    .bg = NULL, .bg_stride = 0, .bg_gray = 0xAAu,
+                    .alpha = 255u, .color_matrix = NULL, .src_dcache_clean = false,
+                    .src_rgb565 = true,
+                };
+                t0 = HAL_DBG_DWT_GetCycles();
+                (void)epd_image_epic_matrix_l8(&l1cfg, dst, 0, 0, 256u, 32u, ST);
+                us_l1 = dwt_us(t0, HAL_DBG_DWT_GetCycles());
+                rt_free(l1_s);
+            }
+
+            /* 10e. CM_ENG on L2 check (SF32LB57X hardware row order: [R, G, B, A]) */
+            const float cm_half[20] = {
+                0.5f, 0.0f, 0.0f, 0.0f, 64.0f,
+                0.0f, 0.5f, 0.0f, 0.0f, 64.0f,
+                0.0f, 0.0f, 0.5f, 0.0f, 64.0f,
+                0.0f, 0.0f, 0.0f, 1.0f,  0.0f,
+            };
+            cfg.matrix_3x3 = m_id;
+            cfg.color_matrix = cm_half;
+            bool r_cm = epd_image_epic_matrix_l8(&cfg, dst, 0, 0, 128u, 32u, ST);
+            cm_sample = dst[16u * ST + 64u];
+            cm_ok = r_cm && (cm_sample >= 158u && cm_sample <= 170u);
+
+            ok = auto_ok && id_ok && mirror_ok && diag_ok && r_f && cm_ok;
+        }
+        epd_app_free(smem);
+        epd_app_free(s565mem);
+        epd_app_free(dmem);
+        if (!ok) ++fails;
+        rt_kprintf("[EPIC_L2] %s auto=%d cvt=%u us id=%d(%d,%d:%d!=%d %u us) mirror=%d(%d,%d:%d!=%d %u us) diag=%d 684x128=%u us l1_256x32=%u us nocm=%u cm=%d(val=%u)\n",
+                   ok ? "PASS" : "FAIL",
+                   auto_ok ? 1 : 0, (unsigned)us_cvt,
+                   id_ok ? 1 : 0, i_bad_x, i_bad_y, i_got, i_exp, (unsigned)us_id,
+                   mirror_ok ? 1 : 0, m_bad_x, m_bad_y, m_got, m_exp, (unsigned)us_band,
+                   diag_ok ? 1 : 0, (unsigned)us_full, (unsigned)us_l1,
+                   (unsigned)cm_nocm, cm_ok ? 1 : 0, (unsigned)cm_sample);
+    }
+
     rt_kprintf("=== HW_ACCEL_BENCH DONE: fails=%d ===\n", fails);
     return fails ? -1 : 0;
 }

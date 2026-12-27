@@ -45,4 +45,39 @@ bool epd_image_epic_gray_transform(const uint8_t *src, unsigned src_stride,
 bool epd_image_ezip_lz4_decompress(const uint8_t *input, size_t input_size,
                                    uint8_t *output, size_t output_size,
                                    size_t output_capacity);
+
+/* Hardware EPIC L0/VL L8 -> RGB565 conversion (with optional scale).
+ * Required when feeding grayscale images into SF32LB57X EPIC L2 matrix engine
+ * (L2 hardware does not have an L8 CLUT path; RGB565 preserves 64 gray levels
+ * with zero alpha overhead). dst_stride_px is in pixels (>= dst_w). */
+bool epd_image_l8_to_rgb565(const uint8_t *src, uint16_t src_w, uint16_t src_h,
+                            uint16_t src_stride,
+                            uint16_t *dst, uint16_t dst_w, uint16_t dst_h,
+                            uint16_t dst_stride_px, bool src_dcache_clean);
+
+/* Hardware EPIC L2 3x3 affine/homography matrix transform into an L8 output
+ * rectangle [dst_x..dst_x+dst_w-1] x [dst_y..dst_y+dst_h-1].
+ * Automatically stripes wide outputs into <= 448 px columns (SF32LB57X 512-px
+ * line-buffer safety). Set src_rgb565=true when cfg->src is already RGB565
+ * (zero per-frame conversion); when false, converts L8 -> RGB565 automatically.
+ * color_matrix uses SF32LB57X hardware row order [R, G, B, A] (4x5 floats). */
+typedef struct
+{
+    const void *src;           /* L8 bytes (src_rgb565=false) or RGB565 pixels (src_rgb565=true) */
+    uint16_t src_w, src_h;
+    uint16_t src_stride;       /* Row stride in pixels */
+    int16_t src_x, src_y;
+    const float *matrix_3x3;   /* Row-major 3x3 forward transform: src canvas -> dst canvas */
+    const uint8_t *bg;         /* Optional L8 background covering dst rect (NULL -> solid bg_gray) */
+    uint16_t bg_stride;
+    uint8_t bg_gray;
+    uint8_t alpha;             /* 0..255 (255 = opaque) */
+    const float *color_matrix; /* Optional 4x5 CM_ENG [R,G,B,A] color matrix (20 floats) or NULL */
+    bool src_dcache_clean;
+    bool src_rgb565;
+} epd_epic_matrix_l8_t;
+
+bool epd_image_epic_matrix_l8(const epd_epic_matrix_l8_t *cfg,
+                              uint8_t *dst, int16_t dst_x, int16_t dst_y,
+                              uint16_t dst_w, uint16_t dst_h, uint16_t dst_stride);
 #endif

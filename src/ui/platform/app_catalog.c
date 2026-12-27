@@ -35,8 +35,13 @@
 
 static epd_app_entry_t *entries;
 static unsigned entry_count;
+static uint32_t entries_catalog_revision = UINT32_MAX;
+static uint32_t entries_storage_revision = UINT32_MAX;
 static uint32_t catalog_revision;
 static uint32_t background_revision = UINT32_MAX;
+static uint32_t preverify_catalog_revision = UINT32_MAX;
+static uint32_t preverify_storage_revision = UINT32_MAX;
+static unsigned preverify_index;
 typedef struct
 {
     char id[RT_NAME_MAX], root[96];
@@ -45,7 +50,7 @@ typedef struct
     size_t peak;
 } app_load_estimate_t;
 L2_RET_BSS_SECT_BEGIN(app_load_estimates)
-static app_load_estimate_t load_estimates[4] L2_RET_BSS_SECT(app_load_estimates);
+static app_load_estimate_t load_estimates[16] L2_RET_BSS_SECT(app_load_estimates);
 L2_RET_BSS_SECT_END
 static unsigned load_estimate_next;
 
@@ -208,6 +213,24 @@ bool app_catalog_lockscreen_available(const char *id)
     return available;
 }
 
+static bool catalog_find_cached(const char *id, storage_volume_t volume, epd_app_entry_t *out)
+{
+    if (!id || !out || !entries || !entry_count ||
+        entries_catalog_revision != app_catalog_revision() ||
+        entries_storage_revision != storage_revision())
+        return false;
+    for (unsigned i = 0; i < entry_count; ++i)
+    {
+        if (entries[i].volume == volume && !entries[i].resources_only &&
+            !strcmp(entries[i].id, id))
+        {
+            *out = entries[i];
+            return !builtin_id(id);
+        }
+    }
+    return false;
+}
+
 static bool module_open_requested(const char *id, app_entity_info *info, bool explicit_enter)
 {
     info->entry_func = info->user_data = 0;
@@ -230,8 +253,14 @@ static bool module_open_requested(const char *id, app_entity_info *info, bool ex
     char root[96];
     if (found) found = storage_app_path(root, sizeof(root), id, STORAGE_APP_CODE, "");
     storage_unlock();
-    app_package_status_t status = found ?
-        package_read_status(storage_app_directory(volume), id, &entry, NULL) : APP_PACKAGE_IO_ERROR;
+    app_package_status_t status = APP_PACKAGE_IO_ERROR;
+    if (found)
+    {
+        if (catalog_find_cached(id, volume, &entry))
+            status = APP_PACKAGE_OK;
+        else
+            status = package_read_status(storage_app_directory(volume), id, &entry, NULL);
+    }
     size_t load_peak = 0;
     app_package_revision_t load_revision;
     bool load_revision_valid = status == APP_PACKAGE_OK && app_package_revision(root, id, NULL, &load_revision);
@@ -247,7 +276,8 @@ static bool module_open_requested(const char *id, app_entity_info *info, bool ex
     if (path_length <= 0 || (size_t)path_length >= sizeof(path)) return false;
     /* Only a new ELF load needs headroom; reusing a module must not discard
      * its reader's warm cache on every page entry. */
-    if (!dlmodule_find(id)) ui_reader_font_cache_reserve(load_peak);
+    bool was_loaded = dlmodule_find(id) != NULL;
+    if (!was_loaded) ui_reader_font_cache_reserve(load_peak);
     struct rt_dlmodule *module = app_module_open(path, id);
     if (!module)
     {
@@ -306,6 +336,47 @@ void app_catalog_init(void)
 void app_catalog_background_resume(void)
 {
     background_revision = UINT32_MAX;
+}
+
+bool app_catalog_preverify_step(void)
+{
+    if (!entries || !entry_count || oobe_blocks_apps() ||
+        app_memory_pressure_background_blocked() ||
+        app_recovery_check_dynamic() != RT_EOK ||
+        storage_changing() || app_installer_busy() || app_service_stopping())
+        return false;
+    uint32_t crev = app_catalog_revision();
+    uint32_t srev = storage_revision();
+    if (entries_catalog_revision != crev || entries_storage_revision != srev)
+        return false;
+    if (preverify_catalog_revision != crev || preverify_storage_revision != srev)
+    {
+        preverify_catalog_revision = crev;
+        preverify_storage_revision = srev;
+        preverify_index = 0;
+    }
+    while (preverify_index < entry_count)
+    {
+        const epd_app_entry_t *e = &entries[preverify_index++];
+        if (!e->id[0] || e->resources_only || builtin_id(e->id) ||
+            dlmodule_find(e->id) || app_installer_blocks(e->id) ||
+            app_service_app_stopping(e->id))
+            continue;
+        storage_lock();
+        storage_volume_t volume;
+        bool found = storage_app_locate(e->id, &volume);
+        char root[96];
+        if (found) found = storage_app_path(root, sizeof(root), e->id, STORAGE_APP_CODE, "");
+        storage_unlock();
+        if (!found) continue;
+        size_t load_peak = 0;
+        app_package_revision_t rev;
+        bool rev_valid = app_package_revision(root, e->id, NULL, &rev);
+        if (app_package_verify(root, e->id, false, &load_peak) == APP_PACKAGE_OK && rev_valid)
+            remember_load_required(root, e->id, load_peak, &rev);
+        break;
+    }
+    return preverify_index < entry_count;
 }
 
 void app_catalog_process(void)
@@ -501,6 +572,8 @@ bool app_catalog_refresh(void)
     epd_app_free(entries);
     entries = next;
     entry_count = count;
+    entries_catalog_revision = app_catalog_revision();
+    entries_storage_revision = storage_revision();
     return true;
 }
 

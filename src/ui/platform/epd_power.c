@@ -1225,7 +1225,8 @@ void epd_power_wait(uint32_t delay)
      * the post-interaction window has elapsed and the display is idle. */
     if (state == POWER_ACTIVE && shutdown_state == SHUTDOWN_IDLE)
     {
-        uint32_t panel_idle_ms = epd_refresh_fast_ui_active() ? FAST_UI_STANDBY_IDLE_MS : TOUCH_STANDBY_IDLE_MS;
+        uint32_t panel_idle_ms = (epd_refresh_fast_ui_active() || epd_refresh_input_visible())
+            ? FAST_UI_STANDBY_IDLE_MS : TOUCH_STANDBY_IDLE_MS;
 #ifdef EPD_FOREGROUND_STANDBY
         if (bsp_touch_disabled()) panel_idle_ms = FOREGROUND_STANDBY_IDLE_MS;
 #endif

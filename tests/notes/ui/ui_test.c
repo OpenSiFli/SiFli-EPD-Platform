@@ -70,6 +70,12 @@ static unsigned rt_hw_interrupt_disable(void){return 0;}
 static void rt_hw_interrupt_enable(unsigned level){assert(!level);}
 static input_scope_t *active_scope(void){return &input_scope;}
 static lv_group_t *epd_app_input_group(lv_obj_t *owner){input_scope.owner=input_scope.screen=owner;return input_scope.group;}
+#define EPD_PIPE_FLAG_TURBO (1u << 0)
+#define EPD_PIPE_FLAG_NO_SETTLE (1u << 2)
+#define EPD_PIPE_FLAG_NO_POLISH (1u << 3)
+static bool epd_app_animation_begin_ex(lv_obj_t *scr, uint32_t flags) {(void)scr;(void)flags;return true;}
+static bool epd_app_animation_ready(void) {return true;}
+static void epd_app_animation_end(lv_obj_t *scr) {(void)scr;}
 static void epd_refresh_request_interaction(void){}
 static void epd_refresh_input_objects(lv_obj_t *kbd,lv_obj_t *editor,bool enabled) {(void)kbd;(void)editor;(void)enabled;}
 static void gui_app_exec_now(void){}

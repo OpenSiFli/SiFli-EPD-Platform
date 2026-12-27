@@ -547,7 +547,8 @@ typedef struct
     app_package_revision_t revision;
     size_t peak;
 } verification_cache_t;
-static verification_cache_t verification_cache[8];
+#define VERIFICATION_CACHE_SIZE 24u
+static verification_cache_t verification_cache[VERIFICATION_CACHE_SIZE];
 static unsigned verification_next;
 
 static app_package_status_t package_verify(const char *root, const char *id, bool all_files,
@@ -780,7 +781,7 @@ static app_package_status_t verify_cached(const char *root, const char *id, cons
         strcpy(cached.library, library ? library : "");
         cached.revision = after; cached.peak = peak; cached.valid = true;
         level = rt_hw_interrupt_disable();
-        verification_cache[verification_next++ % 8] = cached;
+        verification_cache[verification_next++ % VERIFICATION_CACHE_SIZE] = cached;
         rt_hw_interrupt_enable(level);
         if (load_peak) *load_peak = peak;
     }
@@ -882,13 +883,8 @@ static bool firmware_symbol_exported(const char *name)
 #if defined(EPD_HOST_SYMBOL_RESOLVER)
     return EPD_HOST_SYMBOL_RESOLVER(name);
 #elif defined(RT_USING_MODULE) && !defined(EPD_HOST_TEST) && defined(__GNUC__) && !defined(__CC_ARM)
-    extern int __rtmsymtab_start;
-    extern int __rtmsymtab_end;
-    const struct rt_module_symtab *begin = (const struct rt_module_symtab *)&__rtmsymtab_start;
-    const struct rt_module_symtab *end = (const struct rt_module_symtab *)&__rtmsymtab_end;
-    for (const struct rt_module_symtab *it = begin; it != end; ++it)
-        if (it->name && strcmp(it->name, name) == 0) return true;
-    return false;
+    extern rt_uint32_t dlmodule_kernel_symbol_find(const char *sym_str);
+    return name && dlmodule_kernel_symbol_find(name) != 0u;
 #else
     (void)name;
     return true;

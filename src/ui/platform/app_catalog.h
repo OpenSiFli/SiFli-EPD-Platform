@@ -41,6 +41,10 @@ bool app_catalog_is_builtin(const char *id);
 bool app_catalog_is_system_app(const char *id);
 void app_catalog_init(void);
 void app_catalog_process(void);
+/* UI thread (idle): pre-verify one unverified dynamic app package so its first
+ * launch hits the verification cache with 0 ms SHA-256 overhead. Returns true
+ * while more apps remain queued for pre-verification. */
+bool app_catalog_preverify_step(void);
 /* UI thread: rescan background packages after the pressure recovery delay. */
 void app_catalog_background_resume(void);
 /* UI thread: last verified ELF file + LOAD span, with memory-only revision

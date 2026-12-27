@@ -354,7 +354,7 @@ static void test_epd_lock(void)
     epd_lock_process();
     CHECK(!epd_lock_active());
     CHECK(!host_frontlight_locked && !host_refresh_locked);
-    CHECK(host_refresh_unlock_fast == fast_before);
+    CHECK(host_refresh_unlock_fast == fast_before + 1);
     CHECK(host_current_page == UI_PAGE_HOME);
 
     /* 6. Built-in lock prepare failure rolls back frontlight & refresh lock flags */

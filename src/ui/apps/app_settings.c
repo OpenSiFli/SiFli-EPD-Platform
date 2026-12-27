@@ -72,6 +72,9 @@ typedef struct
 {
     lv_obj_t *row, *badge, *icon, *title, *value, *divider;
     int target;
+    int32_t laid_card_w, laid_rx, laid_row_h;
+    char last_title[48];
+    char last_val[48];
 } hero_row_t;
 
 typedef struct
@@ -89,6 +92,9 @@ typedef struct
     system_info_t info;
     bool info_valid;
     bool initial_position_pending;
+    bool hero_initialized;
+    bool hero_skip_first_resume;
+    bool hero_ota_badge;
     lv_obj_t *device_name, *rename, *name_editor, *name_input, *name_keyboard;
     system_reset_target_t reset_target;
     uint32_t reset_revision, reset_locale, reset_scale, reset_popup_serial;
@@ -301,7 +307,6 @@ static void hero_settings_create(settings_page_t *view)
 
             hr->icon = icon_create(hr->badge, icons[idx], 0, 0);
             lv_obj_remove_flag(hr->icon, LV_OBJ_FLAG_CLICKABLE);
-            lv_image_set_inner_align(hr->icon, LV_IMAGE_ALIGN_CONTAIN);
 
             hr->title = label_create(hr->row, "", 0, 0, 1, epd_app_font_role(EPD_FONT_SUBTITLE));
             lv_label_set_long_mode(hr->title, LV_LABEL_LONG_DOT);
@@ -446,9 +451,15 @@ static void hero_settings_layout(settings_page_t *view)
             lv_obj_set_pos(hr->badge, epd_ui_px(20), (row_h - badge_s) / 2);
             lv_obj_set_size(hr->badge, badge_s, badge_s);
             lv_obj_set_size(hr->icon, icon_s, icon_s);
+            const lv_image_dsc_t *idsc = (const lv_image_dsc_t *)lv_image_get_src(hr->icon);
+            lv_image_align_t ialign = (idsc && icon_s == (int32_t)idsc->header.w &&
+                                       icon_s == (int32_t)idsc->header.h)
+                                      ? LV_IMAGE_ALIGN_CENTER : LV_IMAGE_ALIGN_CONTAIN;
+            lv_image_set_inner_align(hr->icon, ialign);
             lv_obj_center(hr->icon);
 
-            hero_row_layout_text(hr, card_w, rx, row_h, lv_label_get_text(hr->title), lv_label_get_text(hr->value));
+            if (view->hero_initialized)
+                hero_row_layout_text(hr, card_w, rx, row_h, hr->last_title, hr->last_val);
 
             if (hr->divider)
             {
@@ -528,14 +539,36 @@ static void hero_settings_update(settings_page_t *view)
     };
     for (unsigned i = 0; i < HERO_ROW_COUNT; ++i)
     {
-        hero_row_layout_text(&view->hero_rows[i], view->hero_card_w, view->hero_rx, view->hero_row_h,
-                             titles[i], vals[i]);
-        text_update(view->hero_rows[i].title, titles[i]);
-        text_update(view->hero_rows[i].value, vals[i]);
+        hero_row_t *hr = &view->hero_rows[i];
+        const char *t = titles[i] ? titles[i] : "";
+        const char *v = vals[i] ? vals[i] : "";
+        bool geom_changed = hr->laid_card_w != view->hero_card_w ||
+                            hr->laid_rx != view->hero_rx ||
+                            hr->laid_row_h != view->hero_row_h;
+        bool text_changed = strcmp(hr->last_title, t) != 0 ||
+                            strcmp(hr->last_val, v) != 0;
+        if (!view->hero_initialized || geom_changed || text_changed)
+        {
+            hero_row_layout_text(hr, view->hero_card_w, view->hero_rx, view->hero_row_h, t, v);
+            if (text_changed || !view->hero_initialized)
+            {
+                text_update(hr->title, t);
+                text_update(hr->value, v);
+                snprintf(hr->last_title, sizeof(hr->last_title), "%s", t);
+                snprintf(hr->last_val, sizeof(hr->last_val), "%s", v);
+            }
+            hr->laid_card_w = view->hero_card_w;
+            hr->laid_rx = view->hero_rx;
+            hr->laid_row_h = view->hero_row_h;
+        }
     }
     /* Highlight L2 Firmware Update badge cleanly in ink black when update is waiting */
-    lv_obj_set_style_text_color(view->hero_rows[7].value,
-                                ota_badge ? BLOOM_COLOR_INK : BLOOM_COLOR_INK_SUB, 0);
+    if (!view->hero_initialized || view->hero_ota_badge != ota_badge)
+    {
+        view->hero_ota_badge = ota_badge;
+        lv_obj_set_style_text_color(view->hero_rows[7].value,
+                                    ota_badge ? BLOOM_COLOR_INK : BLOOM_COLOR_INK_SUB, 0);
+    }
 }
 
 static void list_selected(int key, void *context)
@@ -726,6 +759,8 @@ static void settings_list_create(lv_obj_t *screen)
         hero_settings_create(view);
         settings_layout(view);
         hero_settings_update(view);
+        view->hero_initialized = true;
+        view->hero_skip_first_resume = true;
         return;
     }
     if (current->id == UI_PAGE_ABOUT)
@@ -1158,6 +1193,12 @@ void settings_resume(void)
     if (current->id == UI_PAGE_SETTINGS && view->hero_card)
     {
         if (current->popup) { current->locale_retry = true; return; }
+        if (view->hero_skip_first_resume)
+        {
+            view->hero_skip_first_resume = false;
+            view->poll_tick = lv_tick_get();
+            return;
+        }
         settings_layout(view);
         hero_settings_update(view);
         view->poll_tick = lv_tick_get();

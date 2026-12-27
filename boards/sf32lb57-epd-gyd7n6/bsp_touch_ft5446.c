@@ -26,8 +26,8 @@
 #define FT_CTRL_AUTO_MONITOR    (0x01)
 #define FT_ID_G_TIMEENTERMONITOR (0x87)
 #define FT_ID_G_PERIODMONITOR   (0x89)
-#define FT_DEFAULT_TIMEENTERMONITOR (1)
-#define FT_DEFAULT_PERIODMONITOR    (80)
+#define FT_DEFAULT_TIMEENTERMONITOR (5)
+#define FT_DEFAULT_PERIODMONITOR    (30)
 #define FT_ID_G_MODE            (0xA4)
 #define FT_G_MODE_POLLING       (0x00)
 #define FT_G_MODE_TRIGGER       (0x01)
@@ -57,6 +57,7 @@ static bool touch_supply_suspended;
 static volatile bool touch_poll_standby;
 static volatile bool touch_standby_woke;
 static volatile bool touch_poll_wake_track;
+static volatile bool touch_contact_active;
 static volatile bool touch_irq_allowed;
 static bool touch_irq_attached;
 static rt_uint32_t touch_irq_mode;
@@ -88,7 +89,7 @@ bool bsp_touch_ft5446_active(void)
 {
     rt_base_t level = rt_hw_interrupt_disable();
     bool active = touch_state == TOUCH_ACTIVE && !touch_sleeping &&
-                  (touch_irq_allowed || touch_poll_standby) && !touch_power_owner;
+                  (touch_irq_allowed || touch_contact_active || touch_poll_standby) && !touch_power_owner;
     rt_hw_interrupt_enable(level);
     return active;
 }
@@ -280,6 +281,7 @@ static rt_err_t touch_reset_config_once_locked(void)
     touch_poll_standby = false;
     touch_standby_woke = false;
     touch_poll_wake_track = false;
+    touch_contact_active = false;
     /* Optional monitor configuration must not disable otherwise usable input. */
     return RT_EOK;
 }
@@ -328,6 +330,7 @@ static rt_err_t touch_sleep_locked(void)
     touch_poll_standby = false;
     touch_standby_woke = false;
     touch_poll_wake_track = false;
+    touch_contact_active = false;
     touch_state = TOUCH_FAULT;
     err = was_active ? touch_mask_irq_locked() : touch_reset_config_locked();
     if (err != RT_EOK) return err;
@@ -460,7 +463,8 @@ rt_err_t bsp_touch_ft5446_set_poll_standby(bool enabled, bool notify_contact)
             err = RT_EOK;
             goto DONE;
         }
-        if (touch_state != TOUCH_ACTIVE || touch_sleeping || !touch_enabled || !ft_bus)
+        if (touch_state != TOUCH_ACTIVE || touch_sleeping || !touch_enabled || !ft_bus ||
+            touch_contact_active)
         {
             err = -RT_EBUSY;
             goto DONE;
@@ -657,11 +661,10 @@ static rt_err_t read_point(touch_msg_t p_msg)
 
     if (touch_sleeping || touch_poll_standby || touch_state != TOUCH_ACTIVE)
     {
+        touch_contact_active = false;
         err = RT_EEMPTY;
         goto DONE;
     }
-    err = touch_enable_irq_locked();
-    if (err != RT_EOK) goto ERROR_HANDLE;
 
     if (!ft_bus || read_regs(FT_TD_STATUS, sizeof(report), report) != RT_EOK)
         goto ERROR_HANDLE;
@@ -669,11 +672,20 @@ static rt_err_t read_point(touch_msg_t p_msg)
     uint8_t contacts = report[0];
     unsigned event = report[1] >> 6;
     /* A reserved TD_STATUS bit, unused contact ID or release ends the read. */
-    err = RT_EEMPTY;
     if (!contacts || (contacts & 0xf0u) || (report[3] >> 4) == 0x0fu ||
         (event != 0 && event != 2))
     {
         touch_poll_wake_track = false;
+        touch_contact_active = false;
+        err = touch_enable_irq_locked();
+        if (err != RT_EOK) goto ERROR_HANDLE;
+#ifdef TOUCH_IRQ_PIN
+        /* If a brand-new touch arrived while IRQ was masked during polling,
+         * wake tpread immediately instead of waiting for the next scan pulse. */
+        if (rt_pin_read(TOUCH_IRQ_PIN) == PIN_LOW)
+            rt_sem_release(driver.isr_sem);
+#endif
+        err = RT_EEMPTY;
         goto DONE;
     }
 
@@ -685,11 +697,19 @@ static rt_err_t read_point(touch_msg_t p_msg)
 #ifdef RT_USING_FINSH
     ++probe_contacts;
 #endif
-    if (contacts > 1 || touch_poll_wake_track) err = RT_EOK;
+    /* Keep polling while any finger stays on the glass (IRQ masked to prevent
+     * spurious semaphore buildup), guaranteeing prompt TOUCH_EVENT_UP within
+     * one sample tick on fast taps with zero extra idle power when lifted. */
+    touch_contact_active = true;
+    touch_irq_allowed = false;
+    err = RT_EOK;
     goto DONE;
 
 ERROR_HANDLE:
     touch_poll_wake_track = false;
+    touch_contact_active = false;
+    if (touch_state == TOUCH_ACTIVE && !touch_sleeping && !touch_poll_standby)
+        (void)touch_enable_irq_locked();
     LOG_E("Error, return Up event, x = %d, y = %d\n", p_msg->x, p_msg->y);
 
     err = RT_ERROR;
@@ -752,6 +772,7 @@ static rt_err_t deinit(void)
     touch_poll_standby = false;
     touch_standby_woke = false;
     touch_poll_wake_track = false;
+    touch_contact_active = false;
     touch_supply_suspended = false;
     touch_state = TOUCH_OFF;
     touch_recovery_attempts = 0;

@@ -10,6 +10,7 @@
 #include "platform/epd_pkg_service_internal.h"
 #include "platform/epd_app.h"
 #include "platform/epd_input.h"
+#include "platform/epd_power.h"
 #include "platform/epd_refresh.h"
 #include "platform/app_card.h"
 #include "ui_shell.h"
@@ -848,6 +849,14 @@ void launcher_process(void)
     portal_process();
     app_catalog_process();
     home_process();
+    if (current && current->foreground && current->id == UI_PAGE_HOME &&
+        !current->popup && pending_page == NAV_IDLE && epd_refresh_idle() &&
+        !ui_shell_locked() && !ui_navigation_busy() && !storage_changing() &&
+        !oobe_blocks_apps() && !system_reset_blocks_apps() && !app_installer_busy())
+    {
+        if (app_catalog_preverify_step())
+            epd_power_notify();
+    }
     lock_process();
     ui_shell_process();
     if (!current || !current->foreground) return;

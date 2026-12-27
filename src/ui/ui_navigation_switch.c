@@ -27,7 +27,7 @@
 #define DBG_LVL DBG_INFO
 #include <rtdbg.h>
 
-#define NAV_POLL_MS 50u
+#define NAV_POLL_MS 10u
 #define NAV_TIMEOUT_MS 15000u
 #define NAV_MEMORY_MS 5000u
 /* Must accommodate all simultaneously loaded/retiring dynamic apps during rapid switching,
@@ -515,8 +515,13 @@ void ui_navigation_process(void)
     app_memory_load_begin(&load);
     load.target = target.content;
     load.retire_gui = reservation != NULL;
-    int result = intent_runapp(&target);
-    gui_app_exec_now();
+    int result = RT_EOK;
+    bool already_active_home = !new_gui && !strcmp(target.content, "Main") && gui_app_is_actived("Main");
+    if (!already_active_home)
+    {
+        result = intent_runapp(&target);
+        gui_app_exec_now();
+    }
     app_memory_load_end(&load);
     if (reservation)
     {

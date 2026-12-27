@@ -13,12 +13,14 @@ sys.path.insert(0, os.path.abspath('../tools'))
 # Build profile switches:
 #   TEST_DEBUG=1    -> IDLE sleep (keeps UART RX awake) + EPD_DEBUG_CONSOLE=1
 #   DEBUG_CONSOLE=1 -> Enables platform MSH debug/diag commands (same build_id as release)
+#   SKIP_OOBE=1     -> Marks OOBE completed at boot for fast test iteration (dev/test only)
 #   RELEASE_SLIM=1  -> Strips FinSH/MSH, BT_FINSH, RYM, HAL/LVGL asserts & logs, memtrace
 test_debug = ARGUMENTS.get('TEST_DEBUG') == '1'
 release_slim = ARGUMENTS.get('RELEASE_SLIM') == '1'
+skip_oobe = ARGUMENTS.get('SKIP_OOBE') == '1'
 debug_console = test_debug or (ARGUMENTS.get('DEBUG_CONSOLE') == '1')
-if release_slim and (test_debug or ARGUMENTS.get('DEBUG_CONSOLE') == '1'):
-    raise ValueError('RELEASE_SLIM=1 cannot be combined with TEST_DEBUG=1 or DEBUG_CONSOLE=1')
+if release_slim and (test_debug or skip_oobe or ARGUMENTS.get('DEBUG_CONSOLE') == '1'):
+    raise ValueError('RELEASE_SLIM=1 cannot be combined with TEST_DEBUG=1, SKIP_OOBE=1 or DEBUG_CONSOLE=1')
 
 if release_slim:
     import building as _epd_building
@@ -85,6 +87,8 @@ if release_slim:
     env.Append(CPPDEFINES=['EPD_RELEASE_SLIM=1'])
 if ARGUMENTS.get('INPUT_TEST') == '1':
     env.Append(CPPDEFINES=['EPD_INPUT_TEST_ENABLED=1'])
+if ARGUMENTS.get('HW_BENCH') == '1':
+    env.Append(CPPDEFINES=['EPD_HW_BENCH=1'])
 if ARGUMENTS.get('APP_RECOVERY') == '1':
     env.Append(CPPDEFINES=['APP_RECOVERY=1'])
 # Platform-owned memory/thread/object isolation switches (decoupled from SDK Kconfig).

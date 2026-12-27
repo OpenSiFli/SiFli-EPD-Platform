@@ -23,6 +23,7 @@
 static struct rt_event wake_event;
 static rt_thread_t worker_thread, gui_thread;
 static bool starting, initialized;
+static volatile bool wake_pending;
 typedef struct {
     epd_memory_owner_t owner;
     bool desired, published;
@@ -311,9 +312,10 @@ bool epd_operation_runtime_owner_drained(epd_memory_owner_t owner)
 void epd_operation_runtime_wake(void)
 {
     rt_base_t level = rt_hw_interrupt_disable();
-    bool ready = initialized;
+    bool send = initialized && !wake_pending;
+    if (send) wake_pending = true;
     rt_hw_interrupt_enable(level);
-    if (ready) rt_event_send(&wake_event, RUNTIME_WAKE);
+    if (send) rt_event_send(&wake_event, RUNTIME_WAKE);
 }
 bool epd_operation_runtime_executors(epd_operation_executor_t *execute,
                                      epd_operation_executor_t *deliver,
@@ -382,6 +384,9 @@ static void run(void *unused)
 {
     (void)unused;
     for (;;) {
+        rt_base_t level = rt_hw_interrupt_disable();
+        wake_pending = false;
+        rt_hw_interrupt_enable(level);
         size_t actions = epd_operation_runtime_worker_pump(RUNTIME_OPERATION_BATCH, 1);
         if (actions >= RUNTIME_OPERATION_BATCH) { rt_thread_yield(); continue; }
         uint32_t timeout = epd_operation_runtime_next_timeout_ticks(UINT32_MAX);

@@ -17,8 +17,8 @@
 #include <time.h>
 
 #define LOCK_SUMMARY_COUNT 5u
-#define LOCK_SWIPE_UNLOCK_PCT 30
-#define LOCK_SWIPE_MIN_PX 120
+#define LOCK_SWIPE_UNLOCK_PCT 22
+#define LOCK_SWIPE_MIN_PX 96
 #define LOCK_CLOCK_WIDTH (WIDTH - 2 * epd_ui_px(24) + 1)
 #define LOCK_CLOCK_HEIGHT epd_ui_px(201)
 #define LOCK_CLOCK_SIZE ((unsigned)epd_ui_px(180))

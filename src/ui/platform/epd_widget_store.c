@@ -45,13 +45,47 @@ typedef struct
 } widget_canvas_header_t;
 
 static volatile uint32_t widget_rev = 1u;
+typedef struct
+{
+    char app_id[32];
+    uint32_t rev;
+} widget_app_rev_t;
+static widget_app_rev_t widget_app_revs[16];
+static unsigned widget_app_rev_count;
 
-static void widget_bump_revision(void)
+static void widget_bump_revision(const char *app_id)
 {
     rt_base_t level = rt_hw_interrupt_disable();
     ++widget_rev;
     if (!widget_rev) widget_rev = 1u;
+    if (app_id && app_id[0])
+    {
+        unsigned i;
+        for (i = 0; i < widget_app_rev_count; ++i)
+            if (!strcmp(widget_app_revs[i].app_id, app_id))
+            {
+                if (++widget_app_revs[i].rev == 0u) widget_app_revs[i].rev = 1u;
+                break;
+            }
+        if (i == widget_app_rev_count && widget_app_rev_count < 16u)
+        {
+            snprintf(widget_app_revs[i].app_id, sizeof(widget_app_revs[i].app_id), "%s", app_id);
+            widget_app_revs[i].rev = 1u;
+            ++widget_app_rev_count;
+        }
+    }
     rt_hw_interrupt_enable(level);
+}
+
+uint32_t epd_widget_app_revision(const char *app_id)
+{
+    if (!app_id || !app_id[0]) return 0u;
+    uint32_t rev = 0u;
+    rt_base_t level = rt_hw_interrupt_disable();
+    for (unsigned i = 0; i < widget_app_rev_count; ++i)
+        if (!strcmp(widget_app_revs[i].app_id, app_id)) { rev = widget_app_revs[i].rev; break; }
+    rt_hw_interrupt_enable(level);
+    return rev;
 }
 
 static bool widget_id_safe(const char *s, size_t max_len)
@@ -117,7 +151,7 @@ bool epd_widget_publish(const char *app_id, const char *widget_id,
 #endif
     if (!storage_record_save(path, WIDGET_SNAP_MAGIC, WIDGET_SNAP_VERSION, &rec, sizeof(rec)))
         return false;
-    widget_bump_revision();
+    widget_bump_revision(app_id);
     return true;
 }
 RTM_EXPORT(epd_widget_publish);
@@ -206,7 +240,7 @@ bool epd_widget_publish_canvas(const char *app_id, const char *widget_id,
         }
     }
     storage_unlock();
-    if (ok) widget_bump_revision();
+    if (ok) widget_bump_revision(app_id);
     return ok;
 }
 RTM_EXPORT(epd_widget_publish_canvas);
@@ -225,7 +259,7 @@ bool epd_widget_clear(const char *app_id, const char *widget_id)
         unlink(p_l8);
     }
     storage_unlock();
-    if (ok) widget_bump_revision();
+    if (ok) widget_bump_revision(app_id);
     return ok;
 }
 RTM_EXPORT(epd_widget_clear);

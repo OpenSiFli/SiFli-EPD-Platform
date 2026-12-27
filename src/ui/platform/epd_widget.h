@@ -67,6 +67,7 @@ bool epd_widget_clear(const char *app_id, const char *widget_id);
 
 /* Platform / Launcher read APIs. */
 uint32_t epd_widget_revision(void);
+uint32_t epd_widget_app_revision(const char *app_id);
 bool epd_widget_read(const char *app_id, const char *widget_id,
                      epd_widget_snapshot_t *out);
 bool epd_widget_read_canvas(const char *app_id, const char *widget_id,
