@@ -430,13 +430,23 @@ static void driver_p0_checks(void)
         }
         epd_wave_submit_frame(EPD_DRAW_MODE_AUTO);
         {
-            uint8_t px = 15;
+            /* Covered untouched black pixel at (0,0) must stay HOLD (no gray_repaint flash!). */
+            mixed[at(0)] = 0x00u;
+            uint8_t px = 0;
             LCD_WriteMultiplePixels(&lcd, &px, 0, 0, 0, 0);
+        }
+        CHECK(ref57_wave_get_selected_mode() == WAVE_MODE_PARTIAL &&
+              epd_wave_gray_repaint_indices() == NULL && mixed[at(0)] == 0x00u);
+        for (uint32_t f = 0; f < ref57_wave_get_frames(); ++f) {
+            ref57_wave_fill_lut(lut_buf, f);
+            CHECK((lut_buf[0x00u] & 3u) == 0u);
         }
         drain();
         CHECK(frame_succeeded && ref57_wave_get_selected_mode() == WAVE_MODE_PARTIAL);
         CHECK(auto_gl16_hits == 1u && last_erased_white == 6000u &&
-              panel_stats.frame_count + panel_stats.skipped_frames == 48u);
+              panel_stats.frame_count + panel_stats.skipped_frames == 48u &&
+              mixed[at(0)] == 0x00u);
+        mixed[at(0)] = 0xffu;
 
         /* 3) Consecutive dense reader turn (erased ~ drawn): stays fast 29f GL16_FAST. */
         for (unsigned i = 0; i < 20000u; ++i) {
@@ -572,14 +582,23 @@ static void driver_p0_checks(void)
           panel_stats.frame_count == 37 && mixed[at(0)] == 0xff && polish_slot == 0);
 
     /* Mixed settle (real pixel change + fast-erased polish) picks a free polish slot (0xEF)
-     * without disturbing real transitions, and still enforces strict Sigma-DC == 0 on polish. */
+     * without disturbing real transitions or flashing untouched covered black pixels. */
     request(1, 0, EPD_DRAW_MODE_A2); drain();
     request(1, 15, EPD_DRAW_MODE_A2); drain();
     CHECK(fast_polish_pending && mixed[at(1)] == 0xff);
+    mixed[at(3)] = 0x00u;
+    epd_gray_cover_span(frame_coverage, &coverage_dirty, at(3), 1u);
     request(2, 0, EPD_DRAW_MODE_AUTO); /* Real W->B on pixel 2 + polish on pixel 1! */
-    CHECK(polish_slot == 0xef && mixed[at(1)] == 0xef && mixed[at(2)] == 0xf0);
+    CHECK(polish_slot == 0xef && mixed[at(1)] == 0xef && mixed[at(2)] == 0xf0 &&
+          epd_wave_gray_repaint_indices() == NULL && mixed[at(3)] == 0x00u);
+    for (uint32_t f = 0; f < ref57_wave_get_frames(); ++f) {
+        epd_wave_table_fill_lut(check_lut, f);
+        apply_polish_lut_override(check_lut, f);
+        CHECK((check_lut[0x00u] & 3u) == 0u);
+    }
     drain();
-    CHECK(frame_succeeded && mixed[at(1)] == 0xff && mixed[at(2)] == 0x00 && polish_slot == 0);
+    CHECK(frame_succeeded && mixed[at(1)] == 0xff && mixed[at(2)] == 0x00 &&
+          mixed[at(3)] == 0x00u && polish_slot == 0);
 
     /* Cold (<10 C) auto-fallback from A2_ULTRA to vendor DU (Mode 1). */
     epd_wave_set_temperature(5);
@@ -672,11 +691,13 @@ static void driver_p0_checks(void)
     /* sf=3: BOTH pixels active simultaneously! (0,0) is BLACK (age 2), (1,0) is WHITE (age 0), (2,0) is HOLD! */
     eof(); CHECK(pipe_subframe == 3 && (lut[mixed[0]] & 3u) == 1u &&
                  (lut[mixed[1]] & 3u) == 2u && (lut[mixed[2]] & 3u) == 0u);
-    /* Mid-flight reversal on (0,0): flip to WHITE at birth_sf=4 (after 3 of 4 BLACK phases). */
+    /* Mid-flight rail-convergent reversal on (0,0): after 3 +B pulses (sf=1,2,3),
+     * S-curve reversal (2*3+2 = 8 >= qw=7) immediately launches full 7 -W pulses! */
     epd_display_pipe_l8_landscape(&white_px, 1, 0, 0, 0, 0);
     epd_display_pipe_commit();
+    CHECK(mixed[0] == pipe_encode_w(4u));
     eof(); CHECK(pipe_subframe == 4 && (lut[mixed[0]] & 3u) == 2u && (lut[mixed[1]] & 3u) == 2u);
-    /* Request clean stop and drain tail until pipeline exits. */
+    /* Request clean stop and drain tail cleanly. */
     epd_display_pipe_request_stop(true);
     unsigned guard = 0;
     while (epd_display_pipe_active()) {
@@ -693,42 +714,43 @@ static void driver_p0_checks(void)
     drain();
     CHECK(frame_succeeded && ref57_wave_get_selected_mode() == 5 && panel_stats.frame_count == 37 &&
           mixed[0] == 0xff && mixed[1] == 0xff && mixed[2] == 0x55);
-    /* Verify strict zero-DC default pipeline (4B vs 3B+7W -> Sigma-DC == 0), tear-free
-     * mid-flight W->B->W reversal (never back-dated into currently scanning subframe cur_sf),
-     * eager retirement across > PIPE_EPOCHS (140 subframes) with zero wraparound re-fire,
-     * and auto-idle watchdog (< PIPE_EPOCHS)! */
+    /* Verify strict zero-DC default pipeline (4B vs 3B+7W -> Sigma-DC == 0), instant
+     * Coulomb-balanced mid-flight W->B->W reversal (+2B immediately reverses with -2W -> 0 DC!),
+     * eager wrap-proof retirement across > 2*PIPE_EPOCHS (140 subframes) with zero wraparound
+     * re-fire, and auto-idle watchdog! */
     memset(mixed, 0xff, sizeof(mixed));
     CHECK(epd_display_pipe_begin(0, 0, 0));
     CHECK(pipe_drive_b == 4 && pipe_drive_w == 7 && pipe_pre_b == 3 &&
           (int)pipe_drive_b + (int)pipe_pre_b - (int)pipe_drive_w == 0);
     epd_display_pipe_l8_landscape(&black_px, 1, 0, 0, 0, 0); /* birth=1 */
     epd_display_pipe_commit();
-    eof(); CHECK(pipe_subframe == 1 && (lut[mixed[0]] & 3u) == 1u); /* +1B */
-    eof(); CHECK(pipe_subframe == 2 && (lut[mixed[0]] & 3u) == 1u); /* +2B */
-    /* Reverse to WHITE at sf=2: MUST NOT be active in cur_sf=2 (zero mid-scan tearing),
-     * then launches cleanly at birth_sf=3 with full +3B pre-shake + -7W crisp erase! */
+    unsigned tot_b = 0, tot_w = 0;
+    eof(); CHECK(pipe_subframe == 1 && (lut[mixed[0]] & 3u) == 1u); ++tot_b; /* +1B */
+    eof(); CHECK(pipe_subframe == 2 && (lut[mixed[0]] & 3u) == 1u); ++tot_b; /* +2B */
+    /* Reverse to WHITE at sf=2: S-curve rail-convergent reversal launches W_END for
+     * 2*2 + 2 = 6 -W pulses from birth_e=3 (sf=3..8) straight into the 0xFF white stop! */
     epd_display_pipe_l8_landscape(&white_px, 1, 0, 0, 0, 0);
     epd_display_pipe_commit();
-    CHECK((lut[mixed[0]] & 3u) == 0u); /* Tear-free: HOLD during currently scanning sf=2! */
-    unsigned rev_b = 0, rev_w = 0;
-    for (unsigned s = 3; s <= 14; ++s) {
+    CHECK(mixed[0] == pipe_encode_w_end((3u + 6u) % PIPE_EPOCHS));
+    for (unsigned s = 3; s <= 12; ++s) {
         eof();
+        epd_display_pipe_commit();
         uint32_t c = lut[mixed[0]] & 3u;
-        if (c == 1u) ++rev_b; else if (c == 2u) ++rev_w;
+        if (c == 1u) ++tot_b; else if (c == 2u) ++tot_w;
     }
-    CHECK(rev_b == pipe_pre_b && rev_w == pipe_drive_w);
-    /* Reverse back to BLACK, then continue committing past PIPE_EPOCHS (140 subframes):
-     * pixel (0,0) must retire cleanly to 0xff and NEVER wrap around to re-fire at sf=123! */
+    CHECK(tot_b == 2u && tot_w == 6u && mixed[0] == 0xffu);
+    /* Continue committing well past 2 * PIPE_EPOCHS (140 subframes): pixel (0,0) must stay
+     * cleanly retired at 0xff and NEVER wrap around to re-fire! */
     epd_display_pipe_l8_landscape(&black_px, 1, 1, 0, 1, 0);
     epd_display_pipe_commit();
-    for (unsigned s = 15; s <= 140; ++s) {
+    for (unsigned s = 13; s <= 140; ++s) {
         eof();
         if ((s % 10u) == 0u) {
             uint8_t toggle = ((s / 10u) & 1u) ? 0x00u : 0xffu;
             epd_display_pipe_l8_landscape(&toggle, 1, 2, 0, 2, 0);
             epd_display_pipe_commit();
         }
-        if (s >= 20) CHECK(mixed[0] == 0xffu && (lut[mixed[0]] & 3u) == 0u); /* Eagerly retired; never re-fires after wrap! */
+        CHECK(mixed[0] == 0xffu && (lut[mixed[0]] & 3u) == 0u);
     }
     /* Do NOT call pipe_request_stop: verify auto-idle watchdog shuts pipeline down cleanly (< PIPE_EPOCHS)! */
     uint32_t last_commit = pipe_last_commit_sf;
@@ -752,17 +774,19 @@ static void driver_p0_checks(void)
     CHECK(mixed[(PANEL_HEIGHT - 1u - 74u) * PANEL_WIDTH + 10u] == pipe_encode_b(1));
     CHECK(mixed[(PANEL_HEIGHT - 1u - 6u) * PANEL_WIDTH + 10u] == 0xff);
     eof();
-    /* Flip x=38 back to white while leaving x=5,74 black -> only x=38 updates! */
+    /* Flip x=38 back to white at sf=1 (after 1 +B pulse) -> pre==0 emits full W_END (7W)
+     * from birth_e=2 (zero partial-gray ghosting), then flipping back to black restores B_END! */
     prow[33] = 0xff;
     epd_display_pipe_l8_portrait(prow, 70, 5, 10, 74, 10);
     epd_display_pipe_commit();
+    uint32_t idx38 = (PANEL_HEIGHT - 1u - 38u) * PANEL_WIDTH + 10u;
     CHECK(mixed[(PANEL_HEIGHT - 1u - 5u) * PANEL_WIDTH + 10u] == pipe_encode_b(1));
-    CHECK(mixed[(PANEL_HEIGHT - 1u - 38u) * PANEL_WIDTH + 10u] != pipe_encode_b(1));
-    CHECK((mixed[(PANEL_HEIGHT - 1u - 38u) * PANEL_WIDTH + 10u] & 0x80u) != 0u);
-    /* Verify clean stop & retirement sets final black/white pixels and polish mask. */
+    CHECK(mixed[idx38] == pipe_encode_w(2));
+    /* Flipping x=38 back to black restores B_END into the 0x00 black stop! */
     prow[33] = 0x00;
     epd_display_pipe_l8_portrait(prow, 70, 5, 10, 74, 10);
     epd_display_pipe_commit();
+    CHECK(mixed[idx38] == pipe_encode_b(2));
     epd_display_pipe_request_stop(false);
     guard = 0;
     while (epd_display_pipe_active()) {
@@ -888,7 +912,405 @@ static void driver_p0_checks(void)
     }
     CHECK(frame_succeeded && fast_polish_pending && mixed[0] == 0xffu);
     clear_fast_polish();
-    puts("PASS: 85.4 Hz Ring-LUT pipeline bijection, 16-gray preservation, concurrent overlap, mid-flight reversal, auto-polish and ingest barrier");
+
+    /* Verify 8x8 Bayer ordered dithering (portrait + landscape) and direct capsule stroke:
+     * 1) pure white (255) & pure black (0) preserve uniform tiles;
+     * 2) mid-gray (128) dithers to ~50% black / 50% white in an 8x8 tile;
+     * 3) changing a 32x32 tile from gray=160 to gray=210 is NOT skipped by pipe_tiles;
+     * 4) direct capsule stroke draws exact rounded segment without corrupting neighboring pixels. */
+    {
+        uint8_t tile_gray[32 * 32];
+        memset(mixed, 0xff, sizeof(mixed));
+        CHECK(epd_display_pipe_begin(0, 0, 0)); /* A2_ULTRA Turbo default: 4B/7W+3pre */
+        CHECK(pipe_drive_b == 4u && pipe_drive_w == 7u && pipe_pre_b == 3u);
+        epd_display_pipe_set_dither(true);
+        memset(tile_gray, 128u, sizeof(tile_gray));
+        epd_display_pipe_l8_portrait(tile_gray, 32u, 0, 0, 31, 31);
+        epd_display_pipe_commit();
+        /* Count black-launching vs white pixels in the 32x32 portrait tile (1024 px -> exactly 512 black). */
+        unsigned black_128 = 0u;
+        for (unsigned x = 0; x < 32; ++x)
+            for (unsigned y = 0; y < 32; ++y)
+                if (mixed[(PANEL_HEIGHT - 1u - x) * PANEL_WIDTH + y] != 0xffu) ++black_128;
+        CHECK(black_128 == 512u);
+        /* Raise gray to 208 (>128, both >128 in MSB!) — dither tile cache MUST detect change and lighten pixels. */
+        memset(tile_gray, 208u, sizeof(tile_gray));
+        epd_display_pipe_l8_portrait(tile_gray, 32u, 0, 0, 31, 31);
+        epd_display_pipe_commit();
+        epd_display_pipe_request_stop(false);
+        while (epd_display_pipe_active()) {
+            if (!finishing) eof();
+            else pump_finish();
+        }
+        unsigned black_208 = 0u;
+        for (unsigned x = 0; x < 32; ++x)
+            for (unsigned y = 0; y < 32; ++y)
+                if (mixed[(PANEL_HEIGHT - 1u - x) * PANEL_WIDTH + y] == 0x00u) ++black_208;
+        /* For 208: thresholds > 208 in 2..254 step 4 are 210,214,...,254 -> 12/64 black -> 192/1024 black. */
+        CHECK(black_208 == 192u);
+        /* Direct capsule stroke in portrait mode: horizontal segment (40,40)->(60,40), radius=3. */
+        memset(mixed, 0xff, sizeof(mixed));
+        CHECK(epd_display_pipe_begin(0, 0, 0));
+        epd_display_pipe_stroke_portrait(40, 40, 60, 40, 3, false, 0, 0, PANEL_HEIGHT - 1, PANEL_WIDTH - 1);
+        epd_display_pipe_commit();
+        epd_display_pipe_request_stop(false);
+        while (epd_display_pipe_active()) {
+            if (!finishing) eof();
+            else pump_finish();
+        }
+        CHECK(mixed[(PANEL_HEIGHT - 1u - 50u) * PANEL_WIDTH + 40u] == 0x00u);
+        CHECK(mixed[(PANEL_HEIGHT - 1u - 50u) * PANEL_WIDTH + 43u] == 0x00u);
+        CHECK(mixed[(PANEL_HEIGHT - 1u - 50u) * PANEL_WIDTH + 44u] == 0xffu);
+        CHECK(mixed[(PANEL_HEIGHT - 1u - 37u) * PANEL_WIDTH + 40u] == 0x00u);
+        CHECK(mixed[(PANEL_HEIGHT - 1u - 36u) * PANEL_WIDTH + 40u] == 0xffu);
+        clear_fast_polish();
+
+        /* Full-rail vendor Mode 6 pipeline (18B / 18W / 0pre): 0 ms pre-flash on
+         * erase, strictly zero-DC, and saturates white rail without dirtying fast_polish_pending. */
+        memset(mixed, 0x00, sizeof(mixed));
+        mixed[1] = 0xffu;
+        CHECK(epd_display_pipe_begin(18, 18, 0));
+        CHECK(pipe_drive_b == 18u && pipe_drive_w == 18u && pipe_pre_b == 0u);
+        uint8_t px_wb[2] = {0xffu, 0x00u};
+        epd_display_pipe_l8_landscape(px_wb, 2, 0, 0, 1, 0);
+        epd_display_pipe_commit();
+        epd_display_pipe_request_stop(false);
+        unsigned w_drives = 0u, b_drives = 0u;
+        while (epd_display_pipe_active()) {
+            if (!finishing) {
+                uint32_t c0 = lut[mixed[0]] & 3u;
+                uint32_t c1 = lut[mixed[1]] & 3u;
+                CHECK(c0 != 1u); /* Zero black pre-pulse on B->W erase! */
+                CHECK(c1 != 2u); /* Zero white pre-pulse on W->B draw! */
+                if (c0 == 2u) ++w_drives;
+                if (c1 == 1u) ++b_drives;
+                eof();
+            } else {
+                pump_finish();
+            }
+        }
+        CHECK(frame_succeeded && w_drives == 18u && b_drives == 18u &&
+              mixed[0] == 0xffu && mixed[1] == 0x00u && !fast_polish_pending);
+
+        /* 4-Band Rail-Convergent End-Epoch Production Profile (18B draw, 4B+22W erase):
+         * 1) Proportional W_END (6W from birth_e, 0 pre) on light antialiased gray (0xCC -> W)
+         * 2) 0-overdrive settle on near-black (0x11 -> B)
+         * 3) Full W_PRE (4B+22W) on dark gray (0x55 -> W)
+         * 4) Moving 2 px border (W -> +2B -> -6W = 70 ms into 0xFF white stop, ZERO scratches!)
+         * 5) Overlapping/wiggled Page B text (0x00 -> W_PRE -> B):
+         *    - Interrupted during pre_b (age=2, age_at_birth=3 <= 4) -> settles 0x00 in 0 ms!
+         *    - Interrupted early in -W (age=6, w_fired=3) -> 8 +B pulses (93 ms, NOT 0!)
+         *    - Interrupted deep in -W (age=11, w_fired=8) -> full 18 +B pulses!
+         * 6) Async hardware DMA delta=2 check: B_END(20) reversed at cur_e=1 (birth_e=3) emits
+         *    4 -W pulses (NEVER cancels to 0xFF while PSRAM fires +1B on sf=2!)
+         * 7) Zero-flash post-pipe rail-clamp settle: pure -10W on white (0 +B flash!) & pure
+         *    +10B on black (0 -W blink!) inside GL16_FAST with polish_slot == 0! */
+        memset(mixed, 0xff, sizeof(mixed));
+        mixed[0] = 0xccu; /* light gray -> W: proportional W_END (6W, 0 pre) */
+        mixed[1] = 0x11u; /* near-black -> B: settle 0x00 directly (0 overdrive) */
+        mixed[2] = 0x55u; /* dark gray  -> W: full W_PRE (4B+22W) */
+        mixed[3] = 0xffu; /* moving 2 px border: W -> +2B -> -6W into 0xFF stop! */
+        mixed[4] = 0x00u; /* text hit during pre_b -> 0x00 in 0 ms! */
+        mixed[5] = 0x00u; /* text hit at age=6 (w_fired=3) -> +8B into 0x00 stop! */
+        mixed[6] = 0x00u; /* text hit at age=11 (w_fired=8) -> full +18B! */
+        CHECK(epd_display_pipe_begin(18, 22, 4));
+        CHECK(pipe_drive_b == 18u && pipe_drive_w == 22u && pipe_pre_b == 4u &&
+              pipe_shadow_b == 3u && pipe_shadow_w == 9u && !pipe_needs_polish());
+        /* Direct regression test for hardware delta=2 D-cache race (Frame 0 birth=2 -> Frame 1 cur=1, birth=3). */
+        pipe_build_trans_lut(1u, 3u, 0u);
+        CHECK(pipe_to_w[pipe_encode_b_end(20u)] == pipe_encode_w_end(7u));
+        CHECK(pipe_to_w[pipe_encode_b_end(21u)] == pipe_encode_w_end(5u));
+        uint8_t row7[7] = {0xffu, 0x00u, 0xffu, 0x00u, 0xffu, 0xffu, 0xffu};
+        epd_display_pipe_l8_landscape(row7, 7, 0, 0, 6, 0);
+        epd_display_pipe_commit();
+        CHECK(mixed[0] == pipe_encode_w_end((1u + 6u) % PIPE_EPOCHS) &&
+              mixed[1] == 0x00u &&
+              mixed[2] == pipe_encode_w(1) &&
+              mixed[3] == pipe_encode_b(1) &&
+              mixed[4] == pipe_encode_w(1) &&
+              mixed[5] == pipe_encode_w(1) &&
+              mixed[6] == pipe_encode_w(1));
+        unsigned b0 = 0, w0 = 0, b1 = 0, w1 = 0, b2 = 0, w2 = 0;
+        unsigned b3 = 0, w3 = 0, b4 = 0, w4 = 0, b5 = 0, w5 = 0, b6 = 0, w6 = 0;
+        for (unsigned s = 1; s <= 35; ++s) {
+            eof();
+            uint32_t c0 = lut[mixed[0]] & 3u, c1 = lut[mixed[1]] & 3u;
+            uint32_t c2 = lut[mixed[2]] & 3u, c3 = lut[mixed[3]] & 3u;
+            uint32_t c4 = lut[mixed[4]] & 3u, c5 = lut[mixed[5]] & 3u, c6 = lut[mixed[6]] & 3u;
+            if (c0 == 1u) ++b0; else if (c0 == 2u) ++w0;
+            if (c1 == 1u) ++b1; else if (c1 == 2u) ++w1;
+            if (c2 == 1u) ++b2; else if (c2 == 2u) ++w2;
+            if (c3 == 1u) ++b3; else if (c3 == 2u) ++w3;
+            if (c4 == 1u) ++b4; else if (c4 == 2u) ++w4;
+            if (c5 == 1u) ++b5; else if (c5 == 2u) ++w5;
+            if (c6 == 1u) ++b6; else if (c6 == 2u) ++w6;
+            if (s == 2) {
+                /* Border leaves pixel 3 after 2 +B pulses -> 6 -W rail-convergent reversal! */
+                epd_display_pipe_l8_landscape(&white_px, 1, 3, 0, 3, 0);
+                epd_display_pipe_commit();
+                CHECK(mixed[3] == pipe_encode_w_end((3u + 6u) % PIPE_EPOCHS));
+            }
+            if (s == 3) {
+                /* Page B text hits pixel 4 during pre_b (age=2) -> instant 0x00 in 0 ms! */
+                epd_display_pipe_l8_landscape(&black_px, 1, 4, 0, 4, 0);
+                epd_display_pipe_commit();
+                CHECK(mixed[4] == 0x00u);
+            }
+            if (s == 7) {
+                /* Page B text hits pixel 5 at age=6 (3 -W fired after clamped +4B) -> 8 +B recovery! */
+                epd_display_pipe_l8_landscape(&black_px, 1, 5, 0, 5, 0);
+                epd_display_pipe_commit();
+                CHECK(mixed[5] == pipe_encode_b_end((8u + 8u) % PIPE_EPOCHS));
+            }
+            if (s == 12) {
+                /* Page B text hits pixel 6 at age=11 (8 -W fired) -> full 18 +B black saturation! */
+                epd_display_pipe_l8_landscape(&black_px, 1, 6, 0, 6, 0);
+                epd_display_pipe_commit();
+                CHECK(mixed[6] == pipe_encode_b(13u));
+            }
+            if ((s & 1u) == 0u) epd_display_pipe_commit();
+        }
+        epd_display_pipe_request_stop(false);
+        while (epd_display_pipe_active()) {
+            if (!finishing) eof();
+            else pump_finish();
+        }
+        CHECK(frame_succeeded && !fast_polish_pending && pipe_clamp_pending);
+        CHECK(b0 == 0u  && w0 == 6u  && mixed[0] == 0xffu);
+        CHECK(b1 == 0u  && w1 == 0u  && mixed[1] == 0x00u);
+        CHECK(b2 == 4u  && w2 == 22u && mixed[2] == 0xffu);
+        CHECK(b3 == 2u  && w3 == 6u  && mixed[3] == 0xffu); /* Border trail gone in 70 ms, 3x white stop! */
+        CHECK(b4 == 3u  && w4 == 0u  && mixed[4] == 0x00u); /* Pre-shake text hit -> 0 ms settle! */
+        CHECK(b5 == 12u && w5 == 3u  && mixed[5] == 0x00u); /* Early -W text hit -> 8B black stop! */
+        CHECK(b6 == 22u && w6 == 8u  && mixed[6] == 0x00u); /* Deep -W text hit -> full 18B black stop! */
+
+        /* Verify zero-flash post-pipe rail-clamp settle inside GL16_FAST (0 +B flash on white,
+         * 0 -W blink on black, polish_slot == 0, exact 0xFF / 0x00 settlement!). */
+        epd_display_clear_fast_polish();
+        request(0, 15, EPD_DRAW_MODE_AUTO);
+        CHECK(ref57_wave_get_selected_mode() == EPD_WAVE_GL16_FAST &&
+              polish_slot == 0u && pipe_clamp_w_slot != 0u && pipe_clamp_b_slot != 0u);
+        unsigned cw_b = 0, cw_w = 0, cb_b = 0, cb_w = 0;
+        while (drawing) {
+            if (!finishing) {
+                uint32_t cw = lut[pipe_clamp_w_slot] & 3u;
+                uint32_t cb = lut[pipe_clamp_b_slot] & 3u;
+                if (cw == 1u) ++cw_b; else if (cw == 2u) ++cw_w;
+                if (cb == 1u) ++cb_b; else if (cb == 2u) ++cb_w;
+                eof();
+            } else {
+                pump_finish();
+            }
+        }
+        CHECK(frame_succeeded && cw_b == 0u && cw_w == PIPE_CLAMP_PHASES &&
+              cb_w == 0u && cb_b == PIPE_CLAMP_PHASES &&
+              mixed[0] == 0xffu && mixed[1] == 0x00u && !pipe_clamp_pending);
+
+        /* Persistent 1-bit page lift (no self-erasing SHADOW band) + production dithered
+         * motion profile 12B/12W/0pre with a short 3-sf erase-first stagger:
+         * - Erasing old black text (ink_idx) launches W_END (12W, 0 pre-black!) IMMEDIATELY at sf=1!
+         * - Drawing new black text (new_idx) launches B_END (12B) 3 sf LATER (sf=4)
+         * - Untouched white paper outside the cast shadow (pap_idx) stays idle 0xFF. */
+        memset(mixed, 0xff, sizeof(mixed));
+        /* Put old black ink at portrait (x=20, y=10), idle white paper at (20, 11), new black ink at (20, 12). */
+        uint32_t ink_idx = (PANEL_HEIGHT - 1u - 20u) * PANEL_WIDTH + 10u;
+        uint32_t pap_idx = (PANEL_HEIGHT - 1u - 20u) * PANEL_WIDTH + 11u;
+        uint32_t new_idx = (PANEL_HEIGHT - 1u - 20u) * PANEL_WIDTH + 12u;
+        mixed[ink_idx] = 0x00u;
+        mixed[pap_idx] = 0xffu;
+        mixed[new_idx] = 0xffu;
+        CHECK(epd_display_pipe_begin(12, 12, 0));
+        static uint8_t pg_top[32 * 32], pg_bot[32 * 32];
+        memset(pg_top, 0xff, sizeof(pg_top));
+        memset(pg_bot, 0xff, sizeof(pg_bot));
+        pg_top[10 * 32 + 20] = 0x00u; /* old black dot on top page at (20, 10) -> erased! */
+        pg_bot[12 * 32 + 20] = 0x00u; /* new black dot on bot page at (20, 12) -> staggered +3 sf! */
+        epd_display_curl_page_t tp = { pg_top, 32, 32, 32, 0, 0, NULL, 0 };
+        epd_display_curl_page_t bp = { pg_bot, 32, 32, 32, 0, 0, NULL, 0 };
+        epd_display_curl_geom_t cg;
+        memset(&cg, 0, sizeof(cg));
+        cg.width = 32; cg.height = 32;
+        cg.nx_fp = 1 << 14; cg.ny_fp = 0; cg.d0_fp = 18 << 14; /* s(x=20) = +2 px -> inside shadow_back! */
+        cg.shadow_back = 16; cg.shadow_flap = 8;
+        memset(cg.shadow_back_lut, 255u, sizeof(cg.shadow_back_lut)); /* no shadow -> exact page content */
+        cg.negative = false;
+        CHECK(epd_display_pipe_curl_frame(false, 0, 0, &cg, NULL, 1, &tp, &bp) > 0u);
+        epd_display_pipe_commit();
+        CHECK(mixed[ink_idx] == pipe_encode_w(1));      /* Old text -> immediate 12W (0 pre-black!) */
+        CHECK(mixed[pap_idx] == 0xffu);                 /* Idle white paper untouched */
+        CHECK(mixed[new_idx] == pipe_encode_b(4));      /* New text -> staggered +3 sf (starts sf=4!) */
+        unsigned ib = 0, iw = 0, sb = 0, sw = 0, nb = 0, nw = 0;
+        epd_display_pipe_request_stop(false);
+        while (epd_display_pipe_active()) {
+            if (!finishing) {
+                uint32_t ci = lut[mixed[ink_idx]] & 3u, cs = lut[mixed[pap_idx]] & 3u;
+                uint32_t cn = lut[mixed[new_idx]] & 3u;
+                if (pipe_subframe >= 1u && pipe_subframe <= 3u)
+                    CHECK(ci == 2u && cn == 0u); /* Old text erasing while new text holds 3 sf! */
+                if (ci == 1u) ++ib; else if (ci == 2u) ++iw;
+                if (cs == 1u) ++sb; else if (cs == 2u) ++sw;
+                if (cn == 1u) ++nb; else if (cn == 2u) ++nw;
+                eof();
+            } else {
+                pump_finish();
+            }
+        }
+        CHECK(frame_succeeded && ib == 0u && iw == 12u && mixed[ink_idx] == 0xffu);
+        CHECK(sb == 0u && sw == 0u && mixed[pap_idx] == 0xffu);
+        CHECK(nb == 12u && nw == 0u && mixed[new_idx] == 0x00u);
+
+        /* Dense cast shadow is a PERSISTENT dithered black (never a self-erasing SHADOW pulse):
+         * shadowed white paper drives B_END and stays 0x00 after the pipe stops. */
+        memset(mixed, 0xff, sizeof(mixed));
+        CHECK(epd_display_pipe_begin(12, 12, 0));
+        memset(cg.shadow_back_lut, 0u, sizeof(cg.shadow_back_lut));
+        CHECK(epd_display_pipe_curl_frame(false, 0, 0, &cg, NULL, 1, &tp, &bp) > 0u);
+        epd_display_pipe_commit();
+        CHECK(mixed[pap_idx] == pipe_encode_b(4));
+        epd_display_pipe_request_stop(false);
+        while (epd_display_pipe_active()) {
+            if (!finishing) eof();
+            else pump_finish();
+        }
+        CHECK(frame_succeeded && mixed[pap_idx] == 0x00u);
+        clear_fast_polish(); /* 12W motion profile records polish; NO_POLISH callers clear it. */
+
+        /* Production dithered motion profile 26B/26W/0pre (~93% of 55 Hz GC16/DU white rail):
+         * - Zero-PSRAM-heap aliasing of pipe_curl_bp inside prepared_pixels (!pipe_curl_bp_owned)
+         * - Old ink gets FULL 26 -W pulses even after a slow-drag shadow/crease B_END reversal!
+         * - No post-pipe pipe_clamp needed (!pipe_clamp_pending), strict 0 DC, !fast_polish_pending! */
+        memset(mixed, 0xff, sizeof(mixed));
+        mixed[ink_idx] = 0x00u;
+        CHECK(epd_display_pipe_begin(26, 26, 0));
+        CHECK(pipe_drive_b == 26u && pipe_drive_w == 26u && pipe_pre_b == 0u && !pipe_needs_polish());
+        memset(cg.shadow_back_lut, 255u, sizeof(cg.shadow_back_lut));
+        CHECK(epd_display_pipe_curl_frame(false, 0, 0, &cg, NULL, 1, &tp, &bp) > 0u);
+        CHECK(pipe_curl_bp == (pipe_curl_bp_t *)prepared_pixels && !pipe_curl_bp_owned);
+        epd_display_pipe_commit();
+        CHECK(!pipe_clamp_pending);
+        CHECK(mixed[new_idx] == pipe_encode_b(4));
+        /* Verify slow-drag reversal regression: B_END interrupted after 2 +B pulses at pre==0
+         * MUST emit full 26W (w_full) instead of truncating to 6W and freezing gray ghosting! */
+        pipe_build_trans_lut(3u, 5u, 3u);
+        CHECK(pipe_to_w[pipe_encode_b_end((3u + 26u) % PIPE_EPOCHS)] == pipe_encode_w(5u));
+        unsigned w26 = 0, b26i = 0, b26 = 0, w26n = 0;
+        epd_display_pipe_request_stop(false);
+        while (epd_display_pipe_active()) {
+            if (!finishing) {
+                uint32_t ci = lut[mixed[ink_idx]] & 3u, cn = lut[mixed[new_idx]] & 3u;
+                if (ci == 2u) ++w26; else if (ci == 1u) ++b26i;
+                if (cn == 1u) ++b26; else if (cn == 2u) ++w26n;
+                eof();
+            } else {
+                pump_finish();
+            }
+        }
+        CHECK(frame_succeeded && w26 == 26u && b26i == 0u && mixed[ink_idx] == 0xffu);
+        CHECK(b26 == 26u && w26n == 0u && mixed[new_idx] == 0x00u && !fast_polish_pending && !pipe_clamp_pending);
+
+        /* Regression test for rapid Pinyin candidate overlap (20B/20W/0pre keyboard pipe):
+         * 1) For b_stagger == 0 & pre == 0, ALL 60 Band-0 B_END epochs (including past=25..37
+         *    where rem_at_birth >= qb+2) MUST emit w_full erase, NEVER 0xFF zero-pulse cancel!
+         * 2) An unretired left-side portrait pixel (high row = candidate slots 0..2) overwritten
+         *    with white at past=27 MUST receive all 20 -W erase pulses (0 leftover solid black!).
+         * 3) When b_stagger == 3 (26B/26W page lift), ONLY the narrow future stagger window
+         *    (qb+2 <= rem_at_birth <= qb+3) cancels to 0xFF; past=25..28 still emits w_full! */
+        memset(mixed, 0xff, sizeof(mixed));
+        CHECK(epd_display_pipe_begin(20, 20, 0));
+        CHECK(pipe_drive_b == 20u && pipe_drive_w == 20u && pipe_pre_b == 0u && pipe_max_b_stagger == 0u);
+        uint8_t blk_tile = 0x00u, wht_tile = 0xffu;
+        uint32_t slot0_idx = (PANEL_HEIGHT - 1u - 10u) * PANEL_WIDTH + 100u;
+        epd_display_pipe_l8_portrait(&blk_tile, 1, 10, 100, 10, 100);
+        epd_display_pipe_commit();
+        /* Verify LUT directly for async HW delta=2 across ALL 60 Band-0 epochs. */
+        pipe_build_trans_lut(10u, 12u, 0u);
+        for (uint32_t ep = 0u; ep < PIPE_EPOCHS; ++ep)
+            CHECK(pipe_to_w[pipe_encode_b_end(ep)] == pipe_encode_w(12u));
+        /* Advance 48 subframes (birth=1, end=21 -> past=27 at sf=48) without pumping commit():
+         * pipe_open_batch() must retire stale blocks and/or emit full 20 -W pulses on overwrite! */
+        for (unsigned s = 1; s <= 48; ++s) eof();
+        epd_display_pipe_l8_portrait(&wht_tile, 1, 10, 100, 10, 100);
+        epd_display_pipe_commit();
+        CHECK(mixed[slot0_idx] != 0xffu); /* Must be actively erasing via W_END, NOT 0xFF! */
+        unsigned kb_w = 0u, kb_b = 0u;
+        epd_display_pipe_request_stop(false);
+        while (epd_display_pipe_active()) {
+            if (!finishing) {
+                uint32_t c = lut[mixed[slot0_idx]] & 3u;
+                if (c == 2u) ++kb_w; else if (c == 1u) ++kb_b;
+                eof();
+            } else {
+                pump_finish();
+            }
+        }
+        CHECK(frame_succeeded && kb_b == 0u && kb_w == 20u && mixed[slot0_idx] == 0xffu);
+
+        /* Verify bounded stagger cancel on 26B/26W/0pre (b_stagger == 3, delta == 2):
+         * - Future staggered B_END at rem=30 (rem_at_birth=28) & rem=31 (rem_at_birth=29) -> 0xFF cancel.
+         * - Expired unretired B_END at past=25..28 (rem=35..32, rem_at_birth=33..30) -> w_full! */
+        CHECK(epd_display_pipe_begin(26, 26, 0));
+        pipe_build_trans_lut(10u, 12u, 3u);
+        CHECK(pipe_max_b_stagger == 3u);
+        CHECK(pipe_to_w[pipe_encode_b_end((10u + 30u) % PIPE_EPOCHS)] == 0xffu);
+        CHECK(pipe_to_w[pipe_encode_b_end((10u + 31u) % PIPE_EPOCHS)] == 0xffu);
+        for (uint32_t past = 1u; past <= 28u; ++past)
+            CHECK(pipe_to_w[pipe_encode_b_end((10u + PIPE_EPOCHS - past) % PIPE_EPOCHS)] == pipe_encode_w(12u));
+        epd_display_pipe_request_stop(false);
+        while (epd_display_pipe_active()) {
+            if (!finishing) eof();
+            else pump_finish();
+        }
+        CHECK(frame_succeeded);
+
+        /* Full-Screen 12,996-Block Wrap-Around Torture Test (> 3 * PIPE_EPOCHS = 200 subframes):
+         * Flip ALL 831,744 pixels to white, then pump commit() every 4 subframes (48 ms cadence)
+         * for 200 subframes -> EVERY block must retire before age 48 with ZERO double-firing! */
+        memset(mixed, 0x00, sizeof(mixed));
+        CHECK(epd_display_pipe_begin(18, 22, 4));
+        static uint8_t white_row[PANEL_WIDTH];
+        memset(white_row, 0xff, sizeof(white_row));
+        for (uint16_t y = 0; y < PANEL_HEIGHT; ++y)
+            epd_display_pipe_l8_landscape(white_row, PANEL_WIDTH, 0, y, PANEL_WIDTH - 1, y);
+        epd_display_pipe_commit();
+        uint8_t dummy_px = 0x00u;
+        for (unsigned s = 1; s <= 200; ++s) {
+            eof();
+            if ((s % 4u) == 0u) epd_display_pipe_commit();
+            if ((s % 25u) == 0u) {
+                /* Keep pipeline alive across > 3 epoch wraps using a corner pixel */
+                dummy_px ^= 0xffu;
+                epd_display_pipe_l8_landscape(&dummy_px, 1, 0, 0, 0, 0);
+                epd_display_pipe_commit();
+            }
+            if (s >= 48u) {
+                /* Spot-check pixels across first, middle and last blocks: MUST be retired 0xff & HOLD! */
+                CHECK(mixed[128] == 0xffu && (lut[mixed[128]] & 3u) == 0u);
+                CHECK(mixed[sizeof(mixed) / 2u] == 0xffu && (lut[mixed[sizeof(mixed) / 2u]] & 3u) == 0u);
+                CHECK(mixed[sizeof(mixed) - 1u] == 0xffu && (lut[mixed[sizeof(mixed) - 1u]] & 3u) == 0u);
+            }
+        }
+        epd_display_pipe_request_stop(false);
+        while (epd_display_pipe_active()) {
+            if (!finishing) eof();
+            else pump_finish();
+        }
+        CHECK(frame_succeeded && mixed[sizeof(mixed) - 1u] == 0xffu && !fast_polish_pending);
+
+        /* One-shot 1-bit landing quantization (page-lift settle): AA grays snap to the
+         * pipe's 1-bit ink (L8 >= 128 -> 15) in prepared nibbles and auto-clear on discard. */
+        if (!prepared_pixels) CHECK(epd_display_prepare_init());
+        epd_display_set_prepare_binary(true);
+        uint8_t aa_row[5] = {0x60u, 0x90u, 0xffu, 0x7fu, 0x80u};
+        epd_display_prepare_l8_landscape(aa_row, 5, 11, 5, 15, 5);
+        static const uint8_t want_nib[5] = {0u, 15u, 15u, 0u, 15u};
+        for (unsigned k = 0; k < 5u; ++k) {
+            uint32_t o = 5u * PANEL_WIDTH + 11u + k;
+            CHECK(((prepared_pixels[o >> 1] >> ((o & 1u) * 4u)) & 15u) == want_nib[k]);
+        }
+        epd_display_discard_prepared();
+        CHECK(!prepare_binary);
+    }
+    puts("PASS: 85.4 Hz 4-band Coulomb-balanced End-Epoch Ring-LUT pipeline, SHADOW/W_END/W_PRE, wrap-proof retirement, Bayer dither, direct stroke and ingest barrier");
 }
 static void driver_rail_checks(void)
 {

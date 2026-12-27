@@ -25,7 +25,7 @@ else()
     set(DRIVER_CASE chunk_frame reader_landscape_prepared app_switch_prepared input_status_prepared
         animation_pipe_prepared animation_pipe_abort_paths_prepared animation_pipe_idle_and_watchdog_prepared
         animation_busy_status_mixed_prepared animation_refcount_and_app_scope_prepared slider_pipe_prepared
-        unlock_fast_settle_prepared l8_rapid_turn_stays_auto_prepared
+        direct_pipe_prepared unlock_fast_settle_prepared l8_rapid_turn_stays_auto_prepared
         retry_success retry_stop
         retry_success_prepared retry_stop_prepared retry_stop_locked
         retry_stop_locked_prepared retry_newer_dirty retry_newer_prepared

@@ -45,21 +45,63 @@ void epd_display_direct_l8_landscape(const uint8_t *pixels, uint32_t stride,
                                      uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
 void epd_display_discard_prepared(void);
 void epd_display_submit_prepared(EpdDrawMode mode);
+/* One-shot: quantize the next prepared/direct frame to 1-bit (L8 >= 128 -> white).
+ * Auto-cleared on submit/discard. Used for the silent page-lift landing frame. */
+void epd_display_set_prepare_binary(bool enable);
 
 /* Pixel-level 85.4 Hz Ring-LUT pipeline engine for 30-42+ Hz UI animations.
  * Preserves untouched 16-gray pixels via non-diagonal ring states and records
  * erased dark pixels for automatic zero-flash GL16_FAST settle polish. */
 bool epd_display_pipe_begin(uint8_t drive_b, uint8_t drive_w, uint8_t pre_b);
 bool epd_display_pipe_active(void);
+void epd_display_pipe_set_dither(bool enable);
 void epd_display_pipe_l8_portrait(const uint8_t *pixels, uint32_t stride,
                                   uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
 void epd_display_pipe_l8_landscape(const uint8_t *pixels, uint32_t stride,
                                    uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
+void epd_display_pipe_stroke_portrait(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                      uint16_t radius, bool want_white,
+                                      int32_t clip_x0, int32_t clip_y0,
+                                      int32_t clip_x1, int32_t clip_y1);
+void epd_display_pipe_stroke_landscape(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                       uint16_t radius, bool want_white,
+                                       int32_t clip_x0, int32_t clip_y0,
+                                       int32_t clip_x1, int32_t clip_y1);
+typedef struct
+{
+    int32_t width, height;
+    int32_t nx_fp, ny_fp, d0_fp;
+    int32_t radius, radius_fp, pi_r_fp, inv_r_q15;
+    int32_t step_qx_fp, step_qy_fp;
+    int32_t s_flat_top_fp, s_flat_bot_fp, max_flap_fp;
+    int32_t shadow_back, shadow_flap;
+    uint8_t shadow_back_lut[64];
+    uint8_t shadow_flap_lut[32];
+    bool negative;
+} epd_display_curl_geom_t;
+
+typedef struct
+{
+    const uint8_t *pixels;
+    int32_t stride, width, height, off_x, off_y;
+    const uint8_t *back_bits;
+    int32_t back_stride;
+} epd_display_curl_page_t;
+
+uint32_t epd_display_pipe_curl_frame(bool landscape, uint16_t canvas_x, uint16_t canvas_y,
+                                     const epd_display_curl_geom_t *cur,
+                                     const epd_display_curl_geom_t *prev,
+                                     int dir,
+                                     const epd_display_curl_page_t *top_page,
+                                     const epd_display_curl_page_t *bot_page);
 void epd_display_pipe_commit(void);
 void epd_display_pipe_request_stop(bool polish_after);
 void epd_display_pipe_abort(void);
 void epd_display_pipe_end(bool polish_after);
 void epd_display_clear_fast_polish(void);
+/* Read current panel shadow into an L8 portrait (684x1216) or landscape
+ * (1216x684) buffer in ~2 ms with zero LVGL re-render overhead. */
+bool epd_display_capture_shadow_l8(uint8_t *dst, uint32_t dst_stride, bool landscape);
 #endif
 
 #endif

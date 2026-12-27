@@ -356,6 +356,12 @@ int main(void)
 #if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
         ui_duration_record(4, phase_started);
         ui_inspection_process();
+        {
+            extern void epd_transition_debug_poll(void);
+            extern void epd_video_pipe_debug_poll(void);
+            epd_transition_debug_poll();
+            epd_video_pipe_debug_poll();
+        }
 #endif
         uint32_t ms = epd_power_display_parked() ? UINT32_MAX :
             ui_app_next_delay(epd_ui_schedule_next_delay());

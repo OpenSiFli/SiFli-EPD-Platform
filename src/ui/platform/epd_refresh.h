@@ -23,7 +23,14 @@ void epd_refresh_status_end(void);
  * landing settle frame when the last holder ends. Reference-counted and
  * automatically cancelled on lock, maintenance, full refresh, rotation or
  * screen change. UI thread only. */
+#define EPD_PIPE_FLAG_TURBO       (1u << 0)
+#define EPD_PIPE_FLAG_DITHER      (1u << 1)
+#define EPD_PIPE_FLAG_NO_SETTLE   (1u << 2)
+#define EPD_PIPE_FLAG_NO_POLISH   (1u << 3)
+#define EPD_PIPE_FLAG_SETTLE_GL16 (1u << 4)
+
 void epd_refresh_set_animation(bool enabled);
+void epd_refresh_set_animation_ex(bool enabled, uint32_t flags);
 /* Non-blocking fast abort of an active 42 Hz pipe animation when leaving the
  * screen (e.g. unlock): stops after the current 12 ms subframe while keeping
  * EPD rails/VCOM hot so the incoming screen starts rendering immediately. */
@@ -43,6 +50,7 @@ void epd_refresh_request_unlock_fast(void);
  * remaining DU pixels on the next grayscale frame). UI thread only. */
 void epd_refresh_set_fast_ui(bool enabled);
 bool epd_refresh_fast_ui_active(void);
+bool epd_refresh_input_visible(void);
 
 /* Keyboard and editor rectangles use monochrome DU without advancing the
  * ordinary full-refresh cycle. Unregister before deleting either owner. */

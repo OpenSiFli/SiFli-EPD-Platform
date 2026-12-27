@@ -22,7 +22,18 @@
 
 bool epd_app_reader_landscape(lv_obj_t *screen, bool enabled);
 bool epd_app_animation_begin(lv_obj_t *screen);
+bool epd_app_animation_begin_ex(lv_obj_t *screen, uint32_t flags);
 void epd_app_animation_end(lv_obj_t *screen);
+bool epd_app_direct_pipe_begin(lv_obj_t *screen, uint32_t flags);
+bool epd_app_direct_pipe_active(void);
+void epd_app_direct_pipe_blit_l8(const uint8_t *pixels, uint32_t stride,
+                                 uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
+void epd_app_direct_pipe_stroke(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                uint16_t radius, bool want_white,
+                                int32_t clip_x0, int32_t clip_y0,
+                                int32_t clip_x1, int32_t clip_y1);
+void epd_app_direct_pipe_commit(void);
+void epd_app_direct_pipe_end(lv_obj_t *screen, bool settle);
 
 enum { WIDTH = 80, HEIGHT = 96, ROWS = 40 };
 static lv_display_t *display;
@@ -37,7 +48,9 @@ static bool shell_modal, card_prompt;
 static bool panel_succeeded = true;
 static bool prepare_enabled;
 static bool pipe_allow, pipe_on, pipe_aborting, pipe_abort_async, pipe_drop_after_first_chunk;
-static unsigned pipe_commits, pipe_ends, pipe_chunks;
+static bool pipe_dither_on;
+static uint8_t pipe_last_b, pipe_last_w, pipe_last_pre;
+static unsigned pipe_commits, pipe_ends, pipe_chunks, pipe_strokes, pipe_clear_polish_calls;
 static unsigned pending_chunks, discarded_frames;
 static uint32_t last_rail_keepalive;
 static EpdDrawMode last_mode;
@@ -143,6 +156,8 @@ void epd_display_discard_prepared(void)
     pending_chunks = 0;
     ++discarded_frames;
 }
+static unsigned prepare_binary_sets;
+void epd_display_set_prepare_binary(bool enable) { if (enable) ++prepare_binary_sets; }
 void epd_display_submit_prepared(EpdDrawMode mode)
 {
     CHECK(prepare_enabled && pending_chunks && !panel_busy);
@@ -154,12 +169,16 @@ void epd_display_submit_prepared(EpdDrawMode mode)
 }
 bool epd_display_pipe_begin(uint8_t drive_b, uint8_t drive_w, uint8_t pre_b)
 {
-    (void)drive_b; (void)drive_w; (void)pre_b;
     if (!pipe_allow || panel_busy || pipe_on) return false;
+    pipe_last_b = drive_b;
+    pipe_last_w = drive_w;
+    pipe_last_pre = pre_b;
+    pipe_dither_on = false;
     pipe_on = true;
     return true;
 }
 bool epd_display_pipe_active(void) { return pipe_on; }
+void epd_display_pipe_set_dither(bool enable) { if (pipe_on) pipe_dither_on = enable; }
 void epd_display_pipe_l8_portrait(const uint8_t *pixels, uint32_t stride,
                                   uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
@@ -176,6 +195,41 @@ void epd_display_pipe_l8_landscape(const uint8_t *pixels, uint32_t stride,
     ++pipe_chunks;
     if (pipe_drop_after_first_chunk) { pipe_on = false; pipe_drop_after_first_chunk = false; }
 }
+void epd_display_pipe_stroke_portrait(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                      uint16_t radius, bool want_white,
+                                      int32_t clip_x0, int32_t clip_y0,
+                                      int32_t clip_x1, int32_t clip_y1)
+{
+    (void)x0; (void)y0; (void)x1; (void)y1; (void)radius; (void)want_white;
+    (void)clip_x0; (void)clip_y0; (void)clip_x1; (void)clip_y1;
+    if (!pipe_on) return;
+    ++pipe_strokes;
+}
+void epd_display_pipe_stroke_landscape(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                       uint16_t radius, bool want_white,
+                                       int32_t clip_x0, int32_t clip_y0,
+                                       int32_t clip_x1, int32_t clip_y1)
+{
+    (void)x0; (void)y0; (void)x1; (void)y1; (void)radius; (void)want_white;
+    (void)clip_x0; (void)clip_y0; (void)clip_x1; (void)clip_y1;
+    if (!pipe_on) return;
+    ++pipe_strokes;
+}
+#ifdef EPD_DISPLAY_CHUNKS
+uint32_t epd_display_pipe_curl_frame(bool landscape, uint16_t canvas_x, uint16_t canvas_y,
+                                     const epd_display_curl_geom_t *cur,
+                                     const epd_display_curl_geom_t *prev,
+                                     int dir,
+                                     const epd_display_curl_page_t *top_page,
+                                     const epd_display_curl_page_t *bot_page)
+{
+    (void)landscape; (void)canvas_x; (void)canvas_y; (void)cur; (void)prev;
+    (void)dir; (void)top_page; (void)bot_page;
+    if (!pipe_on) return 0u;
+    ++pipe_chunks;
+    return 1u;
+}
+#endif
 void epd_display_pipe_commit(void)
 {
     if (!pipe_on) return;
@@ -189,7 +243,7 @@ void epd_display_pipe_abort(void)
     else { pipe_on = false; pipe_aborting = false; ++pipe_ends; }
 }
 void epd_display_pipe_end(bool polish_after) { CHECK(pipe_on); (void)polish_after; pipe_on = false; ++pipe_ends; }
-void epd_display_clear_fast_polish(void) {}
+void epd_display_clear_fast_polish(void) { ++pipe_clear_polish_calls; }
 void host_timer_ready(lv_timer_t *timer)
 {
     ++ready_calls;
@@ -410,8 +464,10 @@ int main(int argc, char **argv)
         lv_screen_load(weather);
         lifecycle(weather, GUI_APP_MSG_ONRESUME);
         lv_refr_now(display);
+        /* Cross-app switches render directly in one 16-gray AUTO (GL16_FAST) pass. */
         CHECK(frames == 3 && last_mode == EPD_DRAW_MODE_AUTO);
         complete();
+        /* Same-app subpage navigation stays crisp 16-gray AUTO and cancels prior settle. */
         lv_screen_load(detail);
         lifecycle(detail, GUI_APP_MSG_ONRESUME);
         lv_refr_now(display);
@@ -440,13 +496,15 @@ int main(int argc, char **argv)
         lv_screen_load(screen);
         lifecycle(screen, GUI_APP_MSG_ONRESUME);
         lv_refr_now(display);
-        /* Cross-app switches always use flashless AUTO/partial refresh (no periodic FULL). */
+        /* Returning Home uses a single 16-gray AUTO pass with zero secondary settle flash. */
         CHECK(frames == 6 && last_mode == EPD_DRAW_MODE_AUTO);
 #ifdef EPD_DISPLAY_CHUNKS
         CHECK(last_transition == EPD_FRAME_NORMAL);
 #endif
         complete();
-        /* Subsequent cross-app switches also stay flashless AUTO without forcing FULL. */
+        tick(400);
+        CHECK(frames == 6);
+        /* Subsequent rapid cross-app switches stay single-pass AUTO without secondary settle. */
         const char *seq[] = {"weather", "Main", "calendr", "books"};
         for (unsigned i = 0; i < 4; ++i) {
             strcpy(active_app.id, seq[i]);
@@ -460,6 +518,8 @@ int main(int argc, char **argv)
 #endif
             complete();
         }
+        tick(400);
+        CHECK(frames == 10);
         lv_obj_invalidate(weather); lv_refr_now(display);
         CHECK(frames == 11 && last_mode == EPD_DRAW_MODE_AUTO);
     } else if (!strncmp(name, "retry_", 6)) {
@@ -661,7 +721,7 @@ int main(int argc, char **argv)
         pipe_allow = true;
         epd_refresh_set_animation(true);
         CHECK(pipe_on && !epd_refresh_idle() && !epd_display_can_prepare() &&
-              lv_display_get_refr_timer(display)->period == 22);
+              lv_display_get_refr_timer(display)->period == 12);
         for (unsigned i = 0; i < 4; ++i) {
             dirty();
             lv_refr_now(display);
@@ -669,7 +729,7 @@ int main(int argc, char **argv)
         }
         epd_refresh_set_animation(false);
         CHECK(!pipe_on && epd_refresh_idle() && pipe_ends == 1 &&
-              lv_display_get_refr_timer(display)->period == 100);
+              lv_display_get_refr_timer(display)->period == 16);
         expect_prompt(2);
         complete();
         /* Regression (Bug 3): after a piped frame (lock slider), unlocking onto a
@@ -713,39 +773,39 @@ int main(int argc, char **argv)
         lv_display_set_resolution(display, WIDTH, HEIGHT);
     } else if (!strcmp(name, "animation_pipe_abort_paths_prepared")) {
         pipe_allow = true;
-        /* 1. set_locked(true) stops pipe & restores 100ms */
+        /* 1. set_locked(true) stops pipe & restores 16ms */
         epd_refresh_set_animation(true);
-        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 22);
+        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 12);
         epd_refresh_set_locked(true);
-        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 100);
+        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 16);
         epd_refresh_set_locked(false);
-        /* 2. set_maintenance(true) stops pipe & restores 100ms */
+        /* 2. set_maintenance(true) stops pipe & restores 16ms */
         epd_refresh_set_animation(true);
-        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 22);
+        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 12);
         epd_refresh_set_maintenance(true);
-        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 100);
+        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 16);
         epd_refresh_set_maintenance(false);
         /* 3. request_full() on SAME screen stops pipe & runs FULL cleanly */
         epd_refresh_set_animation(true);
-        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 22);
+        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 12);
         epd_refresh_request_full();
-        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 100);
+        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 16);
         tick(2);
         CHECK(frames == 3 && last_mode == EPD_DRAW_MODE_FULL);
         complete();
-        /* 4. orientation change stops pipe & restores 100ms */
+        /* 4. orientation change stops pipe & restores 16ms */
         epd_refresh_set_animation(true);
-        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 22);
+        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 12);
         CHECK(epd_app_reader_landscape(screen, true));
-        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 100);
+        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 16);
         expect_orientation_frame(LV_DISPLAY_ROTATION_270, EPD_DRAW_MODE_FULL);
         CHECK(epd_app_reader_landscape(screen, false));
         expect_orientation_frame(LV_DISPLAY_ROTATION_0, EPD_DRAW_MODE_FULL);
-        /* 5. forget_screen() via ONSTOP stops pipe & restores 100ms */
+        /* 5. forget_screen() via ONSTOP stops pipe & restores 16ms */
         epd_refresh_set_animation(true);
-        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 22);
+        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 12);
         lifecycle(screen, GUI_APP_MSG_ONSTOP);
-        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 100);
+        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 16);
     } else if (!strcmp(name, "animation_pipe_idle_and_watchdog_prepared")) {
         pipe_allow = true;
         epd_refresh_set_animation(true);
@@ -764,7 +824,7 @@ int main(int argc, char **argv)
          * ending animation must still schedule crisp settle (animation_pipe_used). */
         pipe_on = false;
         epd_refresh_set_animation(false);
-        CHECK(lv_display_get_refr_timer(display)->period == 100);
+        CHECK(lv_display_get_refr_timer(display)->period == 16);
         expect_prompt(2);
         complete();
     } else if (!strcmp(name, "animation_busy_status_mixed") ||
@@ -775,7 +835,7 @@ int main(int argc, char **argv)
         lv_refr_now(display);
         CHECK(frames == 3 && panel_busy);
         epd_refresh_set_animation(true);
-        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 22);
+        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 12);
         /* Status update + content invalidation while previous frame finishes. */
         epd_refresh_status_begin();
         dirty();
@@ -809,15 +869,15 @@ int main(int argc, char **argv)
         CHECK(!pipe_on);
         /* Overlapping app-scoped + system animation refcount. */
         CHECK(epd_app_animation_begin(screen));
-        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 22);
+        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 12);
         epd_refresh_set_animation(true);
         epd_app_animation_end(screen);
-        /* System hold still active -> pipe stays on at 22ms! */
-        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 22);
+        /* System hold still active -> pipe stays on at 12ms! */
+        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 12);
         dirty(); lv_refr_now(display);
         CHECK(pipe_commits == 1);
         epd_refresh_set_animation(false);
-        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 100);
+        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 16);
         expect_prompt(2);
         complete();
         /* Deleting an active screen holding epd_app_animation_begin auto-releases pipe! */
@@ -826,17 +886,95 @@ int main(int argc, char **argv)
         lv_refr_now(display);
         CHECK(frames == 4); complete();
         CHECK(epd_app_animation_begin(other));
-        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 22);
+        CHECK(pipe_on && lv_display_get_refr_timer(display)->period == 12);
         lv_screen_load(screen);
         lv_obj_delete(other);
-        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 100);
+        CHECK(!pipe_on && lv_display_get_refr_timer(display)->period == 16);
+    } else if (!strcmp(name, "direct_pipe_prepared")) {
+        pipe_allow = true;
+        CHECK(epd_app_direct_pipe_begin(screen, EPD_PIPE_FLAG_TURBO | EPD_PIPE_FLAG_DITHER | EPD_PIPE_FLAG_NO_POLISH));
+        CHECK(epd_app_direct_pipe_active() && pipe_on && pipe_dither_on &&
+              pipe_last_b == 26u && pipe_last_w == 26u && pipe_last_pre == 0u);
+        /* LVGL flush must be suppressed while direct_pipe owns mixed[]. */
+        CHECK(!epd_refresh_update_due() && !epd_refresh_can_prepare());
+        unsigned prev_commits = pipe_commits;
+        unsigned prev_frames = frames;
+        unsigned prev_clear_polish = pipe_clear_polish_calls;
+        dirty();
+        lv_refr_now(display);
+        CHECK(frames == prev_frames && pipe_commits == prev_commits);
+        /* Direct blit + stroke + commit go straight through to driver. */
+        uint8_t band[16 * 8];
+        memset(band, 180, sizeof(band));
+        epd_app_direct_pipe_blit_l8(band, 16, 0, 0, 15, 7);
+        epd_app_direct_pipe_stroke(4, 4, 20, 12, 2, false, 0, 0, 79, 95);
+        epd_app_direct_pipe_commit();
+        CHECK(pipe_chunks == 1 && pipe_strokes == 1 && pipe_commits == prev_commits + 1);
+        /* End with settle=true schedules a crisp 16-gray landing redraw and honors NO_POLISH. */
+        epd_app_direct_pipe_end(screen, true);
+        CHECK(!epd_app_direct_pipe_active() && !pipe_on &&
+              pipe_clear_polish_calls == prev_clear_polish + 1u);
+        expect_prompt(prev_frames);
+        complete();
+        /* Animation pipe with NO_POLISH (localized settle): uses 20B/20W/0pre
+         * and settles ONLY the localized dirty region without full-screen redraw or polish blink. */
+        prev_clear_polish = pipe_clear_polish_calls;
+        CHECK(epd_app_animation_begin_ex(screen, EPD_PIPE_FLAG_NO_POLISH));
+        CHECK(pipe_on && pipe_last_b == 20u && pipe_last_w == 20u && pipe_last_pre == 0u);
+        const lv_area_t key_rect = {10, 40, 30, 60};
+        lv_obj_invalidate_area(screen, &key_rect);
+        tick(20);
+        epd_app_animation_end(screen);
+        CHECK(!pipe_on && pipe_clear_polish_calls == prev_clear_polish + 1u);
+        CHECK(display->inv_p > 0 && display->inv_areas[0].x1 >= 10 && display->inv_areas[0].x2 <= 31 &&
+              display->inv_areas[0].y1 >= 40 && display->inv_areas[0].y2 <= 61);
+        expect_prompt(prev_frames + 1);
+        complete();
+        /* Animation pipe with NO_SETTLE | NO_POLISH (keyboard): zero post-stop settle flash,
+         * AND automatic 100 ms background retirement keep-alive while idle between keystrokes. */
+        prev_clear_polish = pipe_clear_polish_calls;
+        CHECK(epd_app_animation_begin_ex(screen, EPD_PIPE_FLAG_NO_SETTLE | EPD_PIPE_FLAG_NO_POLISH));
+        CHECK(pipe_on && pipe_last_b == 20u && pipe_last_w == 20u && pipe_last_pre == 0u);
+        lv_obj_invalidate_area(screen, &key_rect);
+        tick(20);
+        unsigned kb_commits_before = pipe_commits;
+        tick(250);
+        CHECK(pipe_commits >= kb_commits_before + 2u && frames == prev_frames + 2);
+        epd_app_animation_end(screen);
+        CHECK(!pipe_on && pipe_clear_polish_calls == prev_clear_polish + 1u);
+        kb_commits_before = pipe_commits;
+        tick(250);
+        CHECK(frames == prev_frames + 2 && pipe_commits == kb_commits_before);
+        /* End with settle=false (e.g. Books page curl handing off to next page) does NOT force redraw. */
+        CHECK(epd_app_direct_pipe_begin(screen, EPD_PIPE_FLAG_TURBO));
+        CHECK(epd_app_direct_pipe_active() && !pipe_dither_on);
+        epd_app_direct_pipe_end(screen, false);
+        CHECK(!epd_app_direct_pipe_active() && !pipe_on);
+        tick(5);
+        CHECK(frames == prev_frames + 2);
+        /* End with SETTLE_GL16 forces zero-black-flash PARTIAL (GL16_FAST) even when content dirtied,
+         * and quantizes the landing frame to the pipe's 1-bit ink (clamp-only, no re-render flash). */
+        unsigned prev_bin_sets = prepare_binary_sets;
+        CHECK(epd_app_direct_pipe_begin(screen, EPD_PIPE_FLAG_TURBO | EPD_PIPE_FLAG_NO_POLISH | EPD_PIPE_FLAG_SETTLE_GL16));
+        dirty();
+        epd_app_direct_pipe_end(screen, true);
+        CHECK(!epd_app_direct_pipe_active() && !pipe_on);
+        tick(5);
+        CHECK(frames == prev_frames + 3 && last_mode == EPD_DRAW_MODE_PARTIAL);
+        CHECK(prepare_binary_sets == prev_bin_sets + 1u);
+        complete();
+        /* Locking aborts active direct_pipe safely. */
+        CHECK(epd_app_direct_pipe_begin(screen, EPD_PIPE_FLAG_TURBO));
+        epd_refresh_set_locked(true);
+        CHECK(!epd_app_direct_pipe_active() && !pipe_on);
+        epd_refresh_set_locked(false);
     } else if (!strcmp(name, "slider_pipe_prepared")) {
         pipe_allow = true;
         const lv_area_t knob = {10, 6, 40, 18};
         pointer_down = true;
         lv_indev_read(pointer);
         CHECK(pipe_on && !epd_refresh_idle() &&
-              lv_display_get_refr_timer(display)->period == 22);
+              lv_display_get_refr_timer(display)->period == 12);
         /* Back-to-back slider updates at 22 ms cadence (no 100 ms throttle!). */
         for (unsigned i = 0; i < 4; ++i) {
             lv_obj_invalidate_area(screen, &knob);
@@ -846,7 +984,7 @@ int main(int argc, char **argv)
         pointer_down = false;
         lv_indev_read(pointer);
         CHECK(!pipe_on && epd_refresh_idle() &&
-              lv_display_get_refr_timer(display)->period == 100);
+              lv_display_get_refr_timer(display)->period == 16);
         expect_prompt(2);
         complete();
     } else if (!strcmp(name, "one_shot")) {
@@ -1036,18 +1174,21 @@ int main(int argc, char **argv)
         tick(2);
         CHECK(pending_chunks > 0 && frames == 3 && pipe_on);
 
-        /* Pipe finishes: prepared DU_FAST frame submits immediately on hot rails. */
+        /* Pipe finishes: prepared vendor Mode 1 DU (INPUT) submits immediately on hot rails. */
         pipe_on = false;
         pipe_aborting = false;
         tick(2);
-        CHECK(frames == 4 && last_mode == EPD_DRAW_MODE_FAST && last_rail_keepalive == 1250);
+        CHECK(frames == 4 && last_mode == EPD_DRAW_MODE_INPUT && last_rail_keepalive == 1250);
         complete();
 
-        /* Silent 16-gray crisp settle fires after 350 ms idle with 0 ms keepalive. */
+        /* Silent 16-gray crisp settle fires after 350 ms idle with 0 ms keepalive
+         * and clears fast_polish so zero black-flash occurs. */
+        unsigned polish_before = pipe_clear_polish_calls;
         tick(300);
         CHECK(frames == 4);
         tick(60);
-        CHECK(frames == 5 && last_mode == EPD_DRAW_MODE_AUTO && last_rail_keepalive == 0);
+        CHECK(frames == 5 && last_mode == EPD_DRAW_MODE_AUTO && last_rail_keepalive == 0 &&
+              pipe_clear_polish_calls == polish_before + 1u);
         complete();
 
         /* Navigating away before 350 ms cancels the pending settle cleanly. */
@@ -1061,7 +1202,7 @@ int main(int argc, char **argv)
         epd_refresh_set_locked(false);
         epd_refresh_request_unlock_fast();
         epd_refresh_request_interaction();
-        tick(2); CHECK(frames == 7 && last_mode == EPD_DRAW_MODE_FAST); complete();
+        tick(2); CHECK(frames == 7 && last_mode == EPD_DRAW_MODE_INPUT); complete();
         lv_obj_t *other = lv_obj_create(NULL);
         lv_screen_load(other);
         lifecycle(other, GUI_APP_MSG_ONRESUME);

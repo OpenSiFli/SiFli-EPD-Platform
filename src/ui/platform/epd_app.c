@@ -657,9 +657,16 @@ void epd_app_back_button_layout(lv_obj_t *button, int32_t x, int32_t center_y)
     lv_obj_set_style_bg_opa(button, LV_OPA_TRANSP, 0);
     lv_obj_set_style_radius(button, LV_RADIUS_CIRCLE, 0);
     lv_obj_t *icon = lv_obj_get_child(button, 0);
-    lv_image_set_src(icon, &ui_icon_nav_back);
-    lv_obj_set_size(icon, epd_ui_px(48), epd_ui_px(48));
-    lv_image_set_inner_align(icon, LV_IMAGE_ALIGN_CONTAIN);
+    if (lv_image_get_src(icon) != &ui_icon_nav_back)
+        lv_image_set_src(icon, &ui_icon_nav_back);
+    int32_t icon_size = epd_ui_px(48);
+    lv_obj_set_size(icon, icon_size, icon_size);
+    /* Avoid LV_IMAGE_ALIGN_CONTAIN when native size matches (CONTAIN triggers
+     * two full-screen lv_obj_update_layout passes per call). */
+    lv_image_align_t align = (icon_size == (int32_t)ui_icon_nav_back.header.w &&
+                              icon_size == (int32_t)ui_icon_nav_back.header.h)
+                             ? LV_IMAGE_ALIGN_CENTER : LV_IMAGE_ALIGN_CONTAIN;
+    lv_image_set_inner_align(icon, align);
     lv_obj_center(icon);
 }
 RTM_EXPORT(epd_app_back_button_layout);

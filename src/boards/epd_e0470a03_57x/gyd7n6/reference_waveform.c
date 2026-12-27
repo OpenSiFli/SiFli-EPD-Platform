@@ -80,6 +80,7 @@ static uint64_t fast_cand_draw[15] L2_RET_BSS_SECT(epd_gl16);
 static erase_pulse_t fast_cand_erase[15] L2_RET_BSS_SECT(epd_gl16);
 L2_RET_BSS_SECT_END
 static bool fast_partial_ready, gray_repaint_ready, erase_ready, fast_erase_ready;
+static bool gray_repaint_suppressed;
 static int erase_cal_zone = -1, erase_cal_mode = -1;
 static int repaint_cal_zone = -1, fast_cal_zone = -1;
 static int polish_cal_zone = -1;
@@ -396,9 +397,14 @@ static void apply_erase(uint32_t *lut, uint32_t frame, unsigned end, const erase
 
 const uint8_t *epd_wave_gray_repaint_indices(void)
 {
-    return selected_mode == WAVE_MODE_PARTIAL && gray_repaint_ready &&
+    return !gray_repaint_suppressed && selected_mode == WAVE_MODE_PARTIAL && gray_repaint_ready &&
            repaint_cal_zone == temp_zone_index(wave_temp_c) ?
            gray_repaint : NULL;
+}
+
+void ref57_wave_suppress_gray_repaint(void)
+{
+    gray_repaint_suppressed = true;
 }
 
 static void text_lut_set(uint32_t frame, unsigned index, unsigned code)
@@ -489,6 +495,7 @@ void ref57_wave_init(void)
     erase_cal_zone = erase_cal_mode = repaint_cal_zone = fast_cal_zone = polish_cal_zone = -1;
     polish_half_cached = 18u;
     gl_fast_bw_preshake = true;
+    gray_repaint_suppressed = false;
     ready = waveform_bin_reader_init(CUSTOM_EPD_WAVE_TABLE_SIZE) == 0;
     fast_partial_ready = ready && waveform_bin_reader_get_frames(wave_temp_c, (WAVE_TABLE_MODE_T)EPD_WAVE_GL16_FAST);
     int z = temp_zone_index(wave_temp_c);
@@ -640,6 +647,7 @@ uint8_t ref57_wave_polish_half_phases(void)
 int ref57_wave_prepare_mode(int mode)
 {
     selected_mode = -1;
+    gray_repaint_suppressed = false;
     active_fast_b = active_fast_w = active_fast_pre = active_fast_frames = 0;
     active_rail_extra = 0u;
     active_base_frames = 0u;

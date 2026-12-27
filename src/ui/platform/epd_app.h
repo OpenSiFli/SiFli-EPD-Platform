@@ -132,13 +132,125 @@ void epd_app_set_immersive(lv_obj_t *screen, bool immersive);
 /* UI thread. Landscape belongs to the active reading screen; system overlays
  * temporarily stay portrait. False reports an unsupported request. */
 bool epd_app_reader_landscape(lv_obj_t *screen, bool enabled);
+/* Pipe mode flags for epd_app_animation_begin_ex() and epd_app_direct_pipe_begin(). */
+#ifndef EPD_PIPE_FLAG_TURBO
+#define EPD_PIPE_FLAG_TURBO     (1u << 0) /* Fast zero-DC pipe (6B/10W+4pre) for 3D curl & scroll */
+#define EPD_PIPE_FLAG_DITHER    (1u << 1) /* Screen-locked 8x8 Bayer ordered dithering */
+#define EPD_PIPE_FLAG_NO_SETTLE   (1u << 2) /* Skip automatic 16-gray settle redraw on end */
+#define EPD_PIPE_FLAG_NO_POLISH   (1u << 3) /* Suppress delayed 18B/18W black-trail polish on end */
+#define EPD_PIPE_FLAG_SETTLE_GL16 (1u << 4) /* Force zero-black-flash GL16_FAST (PARTIAL) on end settle */
+#endif
+
 /* UI thread. Scope short interactive animations on the active screen to the
- * 42 Hz zero-DC pipeline with automatic crisp landing settle when the last
+ * 85.4 Hz zero-DC pipeline with automatic crisp landing settle when the last
  * holder ends. Reference-counted per screen and automatically released on
  * screen switch, deletion, lock, maintenance, rotation or full refresh. */
 bool epd_app_animation_begin(lv_obj_t *screen);
+bool epd_app_animation_begin_ex(lv_obj_t *screen, uint32_t flags);
 void epd_app_animation_end(lv_obj_t *screen);
 bool epd_app_animation_ready(void);
+
+/* UI thread. Direct-to-Pipe LVGL-bypassing surface API for ultra-low-latency
+ * 3D page curl bands and capsule strokes directly on the 85.4 Hz Ring-LUT
+ * pipeline. Automatically released on screen switch, deletion, rotation, lock,
+ * maintenance or full refresh. */
+bool epd_app_direct_pipe_begin(lv_obj_t *screen, uint32_t flags);
+bool epd_app_direct_pipe_active(void);
+void epd_app_direct_pipe_blit_l8(const uint8_t *pixels, uint32_t stride,
+                                 uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
+void epd_app_direct_pipe_stroke(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                uint16_t radius, bool want_white,
+                                int32_t clip_x0, int32_t clip_y0,
+                                int32_t clip_x1, int32_t clip_y1);
+typedef struct
+{
+    int32_t width, height;
+    int32_t nx_fp, ny_fp, d0_fp;
+    int32_t radius, radius_fp, pi_r_fp, inv_r_q15;
+    int32_t step_qx_fp, step_qy_fp;
+    int32_t s_flat_top_fp, s_flat_bot_fp, max_flap_fp;
+    int32_t shadow_back, shadow_flap;
+    uint8_t shadow_back_lut[64];
+    uint8_t shadow_flap_lut[32];
+    bool negative;
+} epd_app_curl_geom_t;
+
+typedef struct
+{
+    const uint8_t *pixels;
+    int32_t stride, width, height, off_x, off_y;
+    const uint8_t *back_bits;
+    int32_t back_stride;
+} epd_app_curl_page_t;
+
+/* Fused -O3 zero-copy 3D cylindrical page-curl renderer directly into the
+ * 85.4 Hz Ring-LUT pipeline mixed[] framebuffer. Returns rendered tile count. */
+uint32_t epd_app_direct_pipe_curl_frame(uint16_t canvas_x, uint16_t canvas_y,
+                                        const epd_app_curl_geom_t *cur,
+                                        const epd_app_curl_geom_t *prev,
+                                        int dir,
+                                        const epd_app_curl_page_t *top_page,
+                                        const epd_app_curl_page_t *bot_page);
+void epd_app_direct_pipe_commit(void);
+void epd_app_direct_pipe_end(lv_obj_t *screen, bool settle);
+
+/* Hardware EPIC L0/VL L8 -> RGB565 converter for preparing EPIC L2 textures. */
+bool epd_app_l8_to_rgb565(const uint8_t *src, uint16_t src_w, uint16_t src_h,
+                          uint16_t src_stride,
+                          uint16_t *dst, uint16_t dst_w, uint16_t dst_h,
+                          uint16_t dst_stride_px, bool src_dcache_clean);
+
+/* Hardware EPIC L2 3x3 matrix L8 transform/reflection/perspective blit for
+ * dynamic apps (e.g. full-res mirrored page curl, 3D card flips). */
+typedef struct
+{
+    const void *src;
+    uint16_t src_w, src_h;
+    uint16_t src_stride;
+    int16_t src_x, src_y;
+    const float *matrix_3x3;
+    const uint8_t *bg;
+    uint16_t bg_stride;
+    uint8_t bg_gray;
+    uint8_t alpha;
+    const float *color_matrix;
+    bool src_dcache_clean;
+    bool src_rgb565;
+} epd_app_epic_matrix_l8_t;
+
+bool epd_app_epic_matrix_l8(const epd_app_epic_matrix_l8_t *cfg,
+                            uint8_t *dst, int16_t dst_x, int16_t dst_y,
+                            uint16_t dst_w, uint16_t dst_h, uint16_t dst_stride);
+
+/* Zero-copy hardware video / MJPEG / Y-plane direct-to-85.4 Hz-pipe API.
+ * YUV420/NV12 decoders pass their Y plane straight as EPIC_INPUT_L8 (zero RGB
+ * buffer, skipping U/V for 33% bandwidth savings); MJPEG decodes via HW JPEGD
+ * -> Y plane -> EPIC VL scale -> 85.4 Hz Ring-LUT pipe with Bayer dither. */
+bool epd_app_video_pipe_begin(lv_obj_t *screen, uint32_t flags);
+bool epd_app_video_pipe_frame_l8(const uint8_t *y_plane,
+                                 uint16_t src_w, uint16_t src_h, uint16_t src_stride,
+                                 uint16_t dst_x, uint16_t dst_y,
+                                 uint16_t dst_w, uint16_t dst_h,
+                                 bool src_clean);
+bool epd_app_video_pipe_frame_jpeg(const uint8_t *jpeg_data, size_t jpeg_len,
+                                   uint16_t dst_x, uint16_t dst_y,
+                                   uint16_t dst_w, uint16_t dst_h);
+void epd_app_video_pipe_end(lv_obj_t *screen, bool settle);
+
+/* Hardware EPIC L2 3D perspective screen transition engine on the 85.4 Hz pipe. */
+typedef enum
+{
+    EPD_TRANS_NONE = 0,
+    EPD_TRANS_3D_FLIP,   /* 3D Y-axis perspective card/page turn */
+    EPD_TRANS_3D_CUBE,   /* 3D perspective cube rotation between screens */
+    EPD_TRANS_3D_SLIDE   /* Depth-perspective slide & recede */
+} epd_transition_mode_t;
+
+bool epd_app_transition_capture(void);
+bool epd_app_transition_play(lv_obj_t *screen, epd_transition_mode_t mode,
+                             int dir, uint32_t duration_ms);
+void epd_app_transition_cancel(bool settle);
+bool epd_app_transition_active(void);
 /* UI thread. Scope interactive high-contrast menus/sheets on the active screen
  * to zero-DC DU_FAST refreshes with warm rail keepalive (without advancing the
  * periodic full-refresh cadence). Automatically released on screen switch,

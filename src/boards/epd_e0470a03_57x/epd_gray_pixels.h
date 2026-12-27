@@ -274,40 +274,22 @@ static inline EPD_GRAY_HOT int32_t epd_gray_direct_l8_native(uint8_t *mixed,
 }
 
 /* Direct portrait L8 -> panel (y, 683-x) merge into mixed[] (skips prepared_pixels).
- * 16x32 tiling keeps epic_task stack usage compact (512 B) while sweeping mixed[]
- * linearly across 32-pixel vertical spans with zero function calls. */
-#define EPD_GRAY_DIRECT_W 16u
-#define EPD_GRAY_DIRECT_H 32u
+ * 32x16 tiling keeps epic_task stack usage compact (512 B) while consuming a full
+ * 32-byte L1 D-cache line per source row (1.0x PSRAM reads on both source and mixed)
+ * with 4x4 word transpose and fused coverage[] updates. */
+#define EPD_GRAY_DIRECT_W 32u
+#define EPD_GRAY_DIRECT_H 16u
 static inline EPD_GRAY_HOT int32_t epd_gray_direct_l8_portrait(uint8_t *mixed,
     epd_gray_dirty_t *dirty, uint8_t *coverage, epd_gray_dirty_t *cov_dirty,
     const uint8_t *source, uint32_t stride, const epd_gray_area_t *area)
 {
-    uint8_t tile[EPD_GRAY_DIRECT_W][EPD_GRAY_DIRECT_H];
-    int32_t changed = 0;
-    const uint32_t row_len = area->y1 - area->y0 + 1u;
-    for (unsigned x = area->x0; x <= area->x1; ++x)
+    union
     {
-        unsigned off = (EPD_GRAY_NATIVE_HEIGHT - 1u - x) * EPD_GRAY_NATIVE_WIDTH + area->y0;
-        unsigned end = off + row_len;
-        for (unsigned blk = off >> 6, bend = (end - 1u) >> 6; blk <= bend; ++blk)
-            cov_dirty->blocks[blk >> 5] |= 1u << (blk & 31u);
-        while (off < end && (off & 7u)) { coverage[off >> 3] |= (uint8_t)(1u << (off & 7u)); ++off; }
-        unsigned whole = (end - off) >> 3;
-        if (whole)
-        {
-            uint8_t *cp = coverage + (off >> 3);
-            unsigned k = 0;
-            while (k < whole && ((uintptr_t)(cp + k) & 3u)) cp[k++] = 0xffu;
-            for (; k + 4u <= whole; k += 4u)
-            {
-                uint32_t ff = 0xffffffffu;
-                memcpy(cp + k, &ff, 4u);
-            }
-            while (k < whole) cp[k++] = 0xffu;
-            off += whole << 3;
-        }
-        while (off < end) { coverage[off >> 3] |= (uint8_t)(1u << (off & 7u)); ++off; }
-    }
+        uint32_t w[EPD_GRAY_DIRECT_H / 4u];
+        uint8_t b[EPD_GRAY_DIRECT_H];
+    } tile[EPD_GRAY_DIRECT_W];
+    int32_t changed = 0;
+
     for (unsigned tx = area->x0; tx <= area->x1; tx += EPD_GRAY_DIRECT_W)
     {
         unsigned width = area->x1 - tx + 1u;
@@ -318,69 +300,137 @@ static inline EPD_GRAY_HOT int32_t epd_gray_direct_l8_portrait(uint8_t *mixed,
             unsigned height = area->y1 - ty + 1u;
             if (height > step) height = step;
             const uint8_t *pixels = source + (ty - area->y0) * stride + (tx - area->x0);
-            for (unsigned y = 0; y < height; ++y)
+
+            unsigned y = 0;
+            const uint8_t *row = pixels;
+            for (; y + 4u <= height; y += 4u, row += stride * 4u)
             {
-                const uint8_t *row = pixels + y * stride;
+                unsigned wi = y >> 2;
+                unsigned x = 0;
+                for (; x + 4u <= width; x += 4u)
+                {
+                    uint32_t r0, r1, r2, r3;
+                    memcpy(&r0, row + x, 4u);
+                    memcpy(&r1, row + stride + x, 4u);
+                    memcpy(&r2, row + stride * 2u + x, 4u);
+                    memcpy(&r3, row + stride * 3u + x, 4u);
+                    r0 = (r0 >> 4) & 0x0f0f0f0fu;
+                    r1 = (r1 >> 4) & 0x0f0f0f0fu;
+                    r2 = (r2 >> 4) & 0x0f0f0f0fu;
+                    r3 = (r3 >> 4) & 0x0f0f0f0fu;
+                    uint32_t t0 = (r0 & 0x00ff00ffu) | ((r1 & 0x00ff00ffu) << 8);
+                    uint32_t t1 = ((r0 >> 8) & 0x00ff00ffu) | (r1 & 0xff00ff00u);
+                    uint32_t t2 = (r2 & 0x00ff00ffu) | ((r3 & 0x00ff00ffu) << 8);
+                    uint32_t t3 = ((r2 >> 8) & 0x00ff00ffu) | (r3 & 0xff00ff00u);
+                    tile[x].w[wi]      = (t0 & 0x0000ffffu) | (t2 << 16);
+                    tile[x + 1u].w[wi] = (t1 & 0x0000ffffu) | (t3 << 16);
+                    tile[x + 2u].w[wi] = (t0 >> 16) | (t2 & 0xffff0000u);
+                    tile[x + 3u].w[wi] = (t1 >> 16) | (t3 & 0xffff0000u);
+                }
+                for (; x < width; ++x)
+                {
+                    tile[x].b[y]      = row[x] >> 4;
+                    tile[x].b[y + 1u] = row[stride + x] >> 4;
+                    tile[x].b[y + 2u] = row[stride * 2u + x] >> 4;
+                    tile[x].b[y + 3u] = row[stride * 3u + x] >> 4;
+                }
+            }
+            for (; y < height; ++y, row += stride)
+            {
                 unsigned x = 0;
                 for (; x + 4u <= width; x += 4u)
                 {
                     uint32_t w;
                     memcpy(&w, row + x, 4u);
                     w = (w >> 4) & 0x0f0f0f0fu;
-                    tile[x][y]      = (uint8_t)w;
-                    tile[x + 1u][y] = (uint8_t)(w >> 8);
-                    tile[x + 2u][y] = (uint8_t)(w >> 16);
-                    tile[x + 3u][y] = (uint8_t)(w >> 24);
+                    tile[x].b[y]      = (uint8_t)w;
+                    tile[x + 1u].b[y] = (uint8_t)(w >> 8);
+                    tile[x + 2u].b[y] = (uint8_t)(w >> 16);
+                    tile[x + 3u].b[y] = (uint8_t)(w >> 24);
                 }
-                for (; x < width; ++x) tile[x][y] = row[x] >> 4;
+                for (; x < width; ++x) tile[x].b[y] = row[x] >> 4;
             }
+
+            const bool full_strip = ((ty & 15u) == 0u && height == 16u);
             for (unsigned x = 0; x < width; ++x)
             {
                 unsigned base = (EPD_GRAY_NATIVE_HEIGHT - 1u - tx - x) *
                                 EPD_GRAY_NATIVE_WIDTH + ty;
-                uint8_t *dst = mixed + base;
-                const uint8_t *src = tile[x];
-                bool strip_dirty = false;
-                unsigned y = 0;
-                while (y < height && ((base + y) & 3u))
+                unsigned blk = base >> 6;
+                cov_dirty->blocks[blk >> 5] |= 1u << (blk & 31u);
+                if (full_strip)
                 {
-                    uint8_t g = src[y], old = dst[y];
-                    if ((old & 15u) != g)
+                    uint16_t ff = 0xffffu;
+                    memcpy(coverage + (base >> 3), &ff, 2u);
+
+                    uint8_t *dst = mixed + base;
+                    const uint32_t *sw = tile[x].w;
+                    bool strip_dirty = false;
+                    for (unsigned wi = 0; wi < 4u; ++wi)
                     {
-                        dst[y] = (uint8_t)((old & 0xf0u) | g);
+                        uint32_t gray = sw[wi];
+                        uint32_t old;
+                        memcpy(&old, dst + (wi << 2), 4u);
+                        uint32_t target = old & 0x0f0f0f0fu;
+                        if (gray == target) continue;
+                        uint32_t prev = (old >> 4) & 0x0f0f0f0fu;
+                        old = (old & 0xf0f0f0f0u) | gray;
+                        memcpy(dst + (wi << 2), &old, 4u);
                         strip_dirty = true;
-                        changed += (g != (old >> 4)) - ((old & 15u) != (old >> 4));
+                        changed += epd_gray_difference_count(gray ^ prev) -
+                                   epd_gray_difference_count(target ^ prev);
                     }
-                    ++y;
+                    if (strip_dirty)
+                        dirty->blocks[blk >> 5] |= 1u << (blk & 31u);
                 }
-                for (; y + 4u <= height; y += 4u)
+                else
                 {
-                    uint32_t gray, old;
-                    memcpy(&gray, src + y, 4u);
-                    memcpy(&old, dst + y, 4u);
-                    uint32_t target = old & 0x0f0f0f0fu;
-                    if (gray == target) continue;
-                    uint32_t prev = (old >> 4) & 0x0f0f0f0fu;
-                    old = (old & 0xf0f0f0f0u) | gray;
-                    memcpy(dst + y, &old, 4u);
-                    strip_dirty = true;
-                    changed += epd_gray_difference_count(gray ^ prev) -
-                               epd_gray_difference_count(target ^ prev);
-                }
-                for (; y < height; ++y)
-                {
-                    uint8_t g = src[y], old = dst[y];
-                    if ((old & 15u) != g)
+                    unsigned off = base, end = base + height;
+                    while (off < end && (off & 7u)) { coverage[off >> 3] |= (uint8_t)(1u << (off & 7u)); ++off; }
+                    while (off + 8u <= end) { coverage[off >> 3] = 0xffu; off += 8u; }
+                    while (off < end) { coverage[off >> 3] |= (uint8_t)(1u << (off & 7u)); ++off; }
+
+                    uint8_t *dst = mixed + base;
+                    const uint8_t *src = tile[x].b;
+                    bool strip_dirty = false;
+                    unsigned sy = 0;
+                    while (sy < height && ((base + sy) & 3u))
                     {
-                        dst[y] = (uint8_t)((old & 0xf0u) | g);
-                        strip_dirty = true;
-                        changed += (g != (old >> 4)) - ((old & 15u) != (old >> 4));
+                        uint8_t g = src[sy], old = dst[sy];
+                        if ((old & 15u) != g)
+                        {
+                            dst[sy] = (uint8_t)((old & 0xf0u) | g);
+                            strip_dirty = true;
+                            changed += (g != (old >> 4)) - ((old & 15u) != (old >> 4));
+                        }
+                        ++sy;
                     }
-                }
-                if (strip_dirty)
-                {
-                    unsigned blk = base >> 6;
-                    dirty->blocks[blk >> 5] |= 1u << (blk & 31u);
+                    for (; sy + 4u <= height; sy += 4u)
+                    {
+                        uint32_t gray, old;
+                        memcpy(&gray, src + sy, 4u);
+                        memcpy(&old, dst + sy, 4u);
+                        uint32_t target = old & 0x0f0f0f0fu;
+                        if (gray == target) continue;
+                        uint32_t prev = (old >> 4) & 0x0f0f0f0fu;
+                        old = (old & 0xf0f0f0f0u) | gray;
+                        memcpy(dst + sy, &old, 4u);
+                        strip_dirty = true;
+                        changed += epd_gray_difference_count(gray ^ prev) -
+                                   epd_gray_difference_count(target ^ prev);
+                    }
+                    for (; sy < height; ++sy)
+                    {
+                        uint8_t g = src[sy], old = dst[sy];
+                        if ((old & 15u) != g)
+                        {
+                            dst[sy] = (uint8_t)((old & 0xf0u) | g);
+                            strip_dirty = true;
+                            changed += (g != (old >> 4)) - ((old & 15u) != (old >> 4));
+                        }
+                    }
+                    if (strip_dirty)
+                        dirty->blocks[blk >> 5] |= 1u << (blk & 31u);
                 }
             }
             ty += height;

@@ -253,12 +253,26 @@ static bool first_frame_waiting;
 /* Intermediate native-slider values share one display budget. Input, hardware
  * preview and release callbacks still run at their normal rate. */
 #define SLIDER_FRAME_INTERVAL_MS 100u
+#define SCROLL_SETTLE_DELAY_MS 260u
+#define SCROLL_SETTLE_REARM_MS 120u
+#define SCROLL_SETTLE_MAX_REARMS 6u
 static bool slider_dragging, slider_submitted, slider_a2_used, slider_pipe_want, slider_pipe_active;
 static bool slider_pipe_has_dirty;
 static lv_area_t slider_pipe_dirty_area;
+static bool scroll_pipe_want, scroll_pipe_active, scroll_pipe_has_dirty;
+static lv_area_t scroll_pipe_dirty_area;
+static lv_obj_t *scroll_pipe_obj;
+static lv_indev_t *scroll_pipe_pointer;
+static lv_timer_t *scroll_settle_timer;
+static uint8_t scroll_settle_rearms;
+static bool direct_pipe_active;
+static lv_obj_t *direct_pipe_screen;
+static uint32_t direct_pipe_flags;
 static unsigned animation_depth;
+static uint32_t animation_flags;
 static unsigned fast_ui_depth;
-static bool animation_a2_used, animation_pipe_used, pipe_aborting;
+static bool animation_a2_used, animation_pipe_used, animation_pipe_has_dirty, pipe_aborting;
+static lv_area_t animation_pipe_dirty_area;
 static uint32_t slider_submitted_at;
 static lv_indev_t *slider_pointer;
 static lv_obj_t *slider_obj;
@@ -291,29 +305,67 @@ static void schedule_handoff(void);
 static void arm_refresh_timer(void);
 static void select_screen(void);
 static void observe_completion(void);
+static change_t merge_change(change_t left, change_t right);
 
 static bool pipe_wanted(void)
 {
-    return animation_depth > 0u || slider_pipe_want || slider_pipe_active;
+    return direct_pipe_active || animation_depth > 0u ||
+           slider_pipe_want || slider_pipe_active ||
+           scroll_pipe_want || scroll_pipe_active;
+}
+
+/* Page-lift landing: the pipe already drew the next page as crisp 1-bit ink, so the
+ * one-shot landing frame quantizes to the same 1-bit targets and only runs the silent
+ * rail clamp (no 16-gray re-render flash, like the reference demo). */
+static bool settle_binary_pending;
+
+static void frame_settle_binary(change_t change, bool piped)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    bool bin = settle_binary_pending && !piped && change == CHANGE_STATUS;
+    settle_binary_pending = false;
+    if (bin) epd_display_set_prepare_binary(true);
+#else
+    (void)change; (void)piped;
+    settle_binary_pending = false;
+#endif
+}
+
+static uint32_t active_pipe_flags(void)
+{
+    if (direct_pipe_active) return direct_pipe_flags;
+    if (animation_depth > 0u) return animation_flags;
+    if (scroll_pipe_want || scroll_pipe_active)
+        return EPD_PIPE_FLAG_NO_SETTLE | EPD_PIPE_FLAG_NO_POLISH;
+    return 0u;
 }
 
 static void sync_refr_timer_period(void)
 {
     if (!refresh_display) return;
-    bool fast = animation_depth > 0u || slider_pipe_active;
-    lv_timer_set_period(lv_display_get_refr_timer(refresh_display), fast ? 22u : 100u);
+    bool fast = animation_depth > 0u || slider_pipe_active || scroll_pipe_active;
+    /* Match 85.4 Hz (11.7 ms) Ring-LUT subframe rate in pipe mode; keep 16 ms
+     * (62.5 Hz) outside pipe (lv_display_refr_timer auto-pauses when idle). */
+    lv_timer_set_period(lv_display_get_refr_timer(refresh_display), fast ? 12u : 16u);
 }
 
 static bool try_start_pipe(bool in_flush)
 {
 #ifdef EPD_DISPLAY_CHUNKS
     if (!prepare_enabled || (locked && !lock_hold) || maintenance) return false;
+    uint32_t flags = active_pipe_flags();
     if (epd_display_pipe_active())
     {
+        epd_display_pipe_set_dither((flags & EPD_PIPE_FLAG_DITHER) != 0u);
         if (animation_depth > 0u) animation_pipe_used = true;
         if (slider_pipe_want && !slider_pipe_active)
         {
             slider_pipe_active = true;
+            sync_refr_timer_period();
+        }
+        if (scroll_pipe_want && !scroll_pipe_active)
+        {
+            scroll_pipe_active = true;
             sync_refr_timer_period();
         }
         return true;
@@ -328,15 +380,27 @@ static bool try_start_pipe(bool in_flush)
     else if (!epd_refresh_idle()) return false;
     epd_display_set_rail_keepalive_ms(1250u);
     epd_display_set_vcom_keepalive_ms(150u);
-    /* Use DU_FAST-strength strictly zero-DC bipolar drive (12B / 2B+14W) so
-     * GL16-drawn controls erase cleanly in-flight without leaving heavy ghosts. */
-    if (epd_display_pipe_begin(12u, 14u, 2u))
+    /* Zero-pre-black zero-DC drives (net 0 DC, B->W erasure starts at t=0):
+     * - Dithered TURBO motion (page lift / transitions / video): 26B / 26W (304 ms,
+     *   ~93% of 55 Hz factory GC16/DU full rail impulse at 21 C, fits 60-epoch ring
+     *   with 3-sf stagger + 5-sf safety margin). Drives erased ink all the way to the
+     *   white rail in real time so ZERO post-turn white-cleanup refresh is needed.
+     * - Other UI animations: 20B / 20W (111% factory DU white saturation). */
+    bool motion = (flags & EPD_PIPE_FLAG_TURBO) != 0u && (flags & EPD_PIPE_FLAG_DITHER) != 0u;
+    bool ok = motion ? epd_display_pipe_begin(26u, 26u, 0u) : epd_display_pipe_begin(20u, 20u, 0u);
+    if (ok)
     {
+        epd_display_pipe_set_dither((flags & EPD_PIPE_FLAG_DITHER) != 0u);
         pipe_aborting = false;
         if (animation_depth > 0u) animation_pipe_used = true;
         if (slider_pipe_want)
         {
             slider_pipe_active = true;
+            sync_refr_timer_period();
+        }
+        if (scroll_pipe_want)
+        {
+            scroll_pipe_active = true;
             sync_refr_timer_period();
         }
         return true;
@@ -345,6 +409,49 @@ static bool try_start_pipe(bool in_flush)
     (void)in_flush;
 #endif
     return false;
+}
+
+static void cancel_scroll_pipe_state(void)
+{
+    if (scroll_settle_timer) lv_timer_pause(scroll_settle_timer);
+    scroll_pipe_want = false;
+    scroll_pipe_active = false;
+    scroll_pipe_has_dirty = false;
+    scroll_pipe_obj = NULL;
+    scroll_pipe_pointer = NULL;
+    scroll_settle_rearms = 0u;
+}
+
+static void finish_scroll_pipe(bool allow_settle)
+{
+    (void)allow_settle;
+    bool was_active = scroll_pipe_active;
+    cancel_scroll_pipe_state();
+    if (was_active && animation_depth == 0u && !slider_pipe_active && !direct_pipe_active)
+    {
+        sync_refr_timer_period();
+#ifdef EPD_DISPLAY_CHUNKS
+        if (epd_display_pipe_active())
+            epd_display_pipe_end(false);
+        epd_display_clear_fast_polish();
+#endif
+    }
+    schedule_handoff();
+}
+
+static void scroll_settle_timer_cb(lv_timer_t *timer)
+{
+    if (scroll_pipe_obj && lv_obj_is_valid(scroll_pipe_obj) &&
+        lv_obj_is_scrolling(scroll_pipe_obj) &&
+        scroll_settle_rearms < SCROLL_SETTLE_MAX_REARMS)
+    {
+        ++scroll_settle_rearms;
+        lv_timer_set_period(timer, SCROLL_SETTLE_REARM_MS);
+        lv_timer_reset(timer);
+        return;
+    }
+    lv_timer_pause(timer);
+    finish_scroll_pipe(true);
 }
 
 static void cancel_fast_ui(void)
@@ -365,13 +472,19 @@ static void cancel_animation(void)
     else
         pipe_aborting = false;
 #endif
-    bool had_fast = animation_depth > 0u || slider_pipe_active;
+    bool had_fast = animation_depth > 0u || slider_pipe_active || scroll_pipe_active;
     animation_depth = 0u;
+    animation_flags = 0u;
     animation_a2_used = false;
     animation_pipe_used = false;
+    animation_pipe_has_dirty = false;
+    direct_pipe_active = false;
+    direct_pipe_screen = NULL;
+    direct_pipe_flags = 0u;
     slider_pipe_want = false;
     slider_pipe_active = false;
     slider_pipe_has_dirty = false;
+    cancel_scroll_pipe_state();
     for (screen_region_t *r = screen_regions; r; r = r->next)
         r->anim_depth = 0u;
     if (had_fast) sync_refr_timer_period();
@@ -389,13 +502,19 @@ void epd_refresh_abort_animation(void)
     else
         pipe_aborting = false;
 #endif
-    bool had_fast = animation_depth > 0u || slider_pipe_active;
+    bool had_fast = animation_depth > 0u || slider_pipe_active || scroll_pipe_active;
     animation_depth = 0u;
+    animation_flags = 0u;
     animation_a2_used = false;
     animation_pipe_used = false;
+    animation_pipe_has_dirty = false;
+    direct_pipe_active = false;
+    direct_pipe_screen = NULL;
+    direct_pipe_flags = 0u;
     slider_pipe_want = false;
     slider_pipe_active = false;
     slider_pipe_has_dirty = false;
+    cancel_scroll_pipe_state();
     for (screen_region_t *r = screen_regions; r; r = r->next)
         r->anim_depth = 0u;
     if (had_fast) sync_refr_timer_period();
@@ -430,7 +549,7 @@ static void finish_slider_drag(bool allow_settle)
     slider_pipe_has_dirty = false;
     slider_obj = NULL;
     slider_pointer = NULL;
-    if (was_slider_pipe && animation_depth == 0u)
+    if (was_slider_pipe && animation_depth == 0u && !scroll_pipe_active && !direct_pipe_active)
     {
         sync_refr_timer_period();
 #ifdef EPD_DISPLAY_CHUNKS
@@ -477,12 +596,46 @@ static void pointer_event(lv_event_t *event)
         slider_pipe_has_dirty = false;
         if (slider_pipe_want) (void)try_start_pipe(false);
     }
+    else if (code == LV_EVENT_PRESSING)
+    {
+        if (!slider_dragging && !direct_pipe_active && !locked && !maintenance)
+        {
+            lv_indev_t *indev = lv_event_get_target(event);
+            lv_obj_t *sobj = indev ? lv_indev_get_scroll_obj(indev) : NULL;
+            if (sobj)
+            {
+                epd_refresh_note_activity();
+                scroll_pipe_want = true;
+                scroll_pipe_obj = sobj;
+                scroll_pipe_pointer = indev;
+                scroll_settle_rearms = 0u;
+                if (scroll_settle_timer) lv_timer_pause(scroll_settle_timer);
+                (void)try_start_pipe(false);
+            }
+        }
+        return;
+    }
     else if (code == LV_EVENT_RELEASED || code == LV_EVENT_INDEV_RESET ||
              code == LV_EVENT_DELETE)
     {
         if (code == LV_EVENT_RELEASED) epd_refresh_note_activity();
         if (slider_pointer == lv_event_get_target(event))
             finish_slider_drag(true);
+        if ((scroll_pipe_want || scroll_pipe_active) &&
+            scroll_pipe_pointer == lv_event_get_target(event))
+        {
+            if (code == LV_EVENT_RELEASED && scroll_settle_timer && !locked && !maintenance)
+            {
+                scroll_settle_rearms = 0u;
+                lv_timer_set_period(scroll_settle_timer, SCROLL_SETTLE_DELAY_MS);
+                lv_timer_reset(scroll_settle_timer);
+                lv_timer_resume(scroll_settle_timer);
+            }
+            else
+            {
+                finish_scroll_pipe(code == LV_EVENT_RELEASED);
+            }
+        }
     }
     else return;
     schedule_handoff();
@@ -712,7 +865,7 @@ void epd_refresh_status_area(lv_obj_t *screen, const lv_area_t *area)
 void epd_refresh_status_begin(void) { ++status_update_depth; }
 void epd_refresh_status_end(void) { --status_update_depth; }
 
-void epd_refresh_set_animation(bool enabled)
+void epd_refresh_set_animation_ex(bool enabled, uint32_t flags)
 {
     if (enabled)
     {
@@ -720,6 +873,12 @@ void epd_refresh_set_animation(bool enabled)
         {
             animation_a2_used = false;
             animation_pipe_used = false;
+            animation_pipe_has_dirty = false;
+            animation_flags = flags;
+        }
+        else
+        {
+            animation_flags |= flags;
         }
         ++animation_depth;
         sync_refr_timer_period();
@@ -729,16 +888,26 @@ void epd_refresh_set_animation(bool enabled)
     if (animation_depth == 0u) return;
     --animation_depth;
     if (animation_depth > 0u) return;
+    uint32_t prev_flags = animation_flags;
+    animation_flags = 0u;
     sync_refr_timer_period();
 #ifdef EPD_DISPLAY_CHUNKS
     bool was_piped = epd_display_pipe_active();
-    bool suppress_settle = fast_ui_depth > 0u;
-    if (was_piped && !slider_pipe_active) epd_display_pipe_end(!suppress_settle);
+    bool suppress_settle = fast_ui_depth > 0u || ((prev_flags & EPD_PIPE_FLAG_NO_SETTLE) != 0u);
+    bool suppress_polish = (prev_flags & EPD_PIPE_FLAG_NO_POLISH) != 0u;
+    if (was_piped && !slider_pipe_active && !scroll_pipe_active && !direct_pipe_active)
+        epd_display_pipe_end(!suppress_settle && !suppress_polish);
+    if (suppress_polish)
+        epd_display_clear_fast_polish();
 #else
     bool was_piped = false;
-    bool suppress_settle = fast_ui_depth > 0u;
+    bool suppress_settle = fast_ui_depth > 0u || ((prev_flags & EPD_PIPE_FLAG_NO_SETTLE) != 0u);
 #endif
-    bool settle = !suppress_settle && (animation_a2_used || animation_pipe_used || was_piped) &&
+    bool has_anim_dirty = animation_pipe_has_dirty;
+    lv_area_t anim_dirty_area = animation_pipe_dirty_area;
+    animation_pipe_has_dirty = false;
+    bool used_pipe = was_piped || animation_pipe_used;
+    bool settle = !suppress_settle && (animation_a2_used || used_pipe) &&
                   current_screen && (!locked || lock_hold) && !maintenance;
     animation_a2_used = false;
     animation_pipe_used = false;
@@ -746,13 +915,21 @@ void epd_refresh_set_animation(bool enabled)
     {
         if (locked && lock_hold) interaction = true;
         pending_change = merge_change(pending_change, CHANGE_CONTENT);
-        redraw_pending = true;
+        if (used_pipe && has_anim_dirty && refresh_display && !redraw_pending)
+            lv_inv_area(refresh_display, &anim_dirty_area);
+        else
+            redraw_pending = true;
         if (epd_refresh_can_prepare()) arm_refresh_timer();
     }
     schedule_handoff();
 }
 
-bool epd_app_animation_begin(lv_obj_t *screen)
+void epd_refresh_set_animation(bool enabled)
+{
+    epd_refresh_set_animation_ex(enabled, 0u);
+}
+
+bool epd_app_animation_begin_ex(lv_obj_t *screen, uint32_t flags)
 {
     if (!refresh_display || !screen || screen != lv_display_get_screen_active(refresh_display))
         return false;
@@ -760,8 +937,14 @@ bool epd_app_animation_begin(lv_obj_t *screen)
     screen_region_t *region = screen_region(screen);
     if (!region || region->anim_depth == UINT16_MAX) return false;
     ++region->anim_depth;
-    epd_refresh_set_animation(true);
+    epd_refresh_set_animation_ex(true, flags);
     return true;
+}
+RTM_EXPORT(epd_app_animation_begin_ex);
+
+bool epd_app_animation_begin(lv_obj_t *screen)
+{
+    return epd_app_animation_begin_ex(screen, 0u);
 }
 RTM_EXPORT(epd_app_animation_begin);
 
@@ -782,6 +965,184 @@ void epd_app_animation_end(lv_obj_t *screen)
     }
 }
 RTM_EXPORT(epd_app_animation_end);
+
+bool epd_app_direct_pipe_begin(lv_obj_t *screen, uint32_t flags)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    if (!refresh_display || !prepare_enabled || !screen ||
+        screen != lv_display_get_screen_active(refresh_display) ||
+        locked || maintenance)
+        return false;
+    select_screen();
+    observe_completion();
+    if (direct_pipe_active)
+    {
+        if (direct_pipe_screen != screen) return false;
+        if (epd_display_pipe_active())
+        {
+            direct_pipe_flags = flags;
+            epd_display_pipe_set_dither((flags & EPD_PIPE_FLAG_DITHER) != 0u);
+            epd_refresh_note_activity();
+            return true;
+        }
+        direct_pipe_active = false;
+        direct_pipe_screen = NULL;
+    }
+    if (scroll_pipe_want || scroll_pipe_active)
+    {
+        cancel_scroll_pipe_state();
+        sync_refr_timer_period();
+    }
+    if (animation_depth > 0u || slider_pipe_active) return false;
+    direct_pipe_active = true;
+    direct_pipe_screen = screen;
+    direct_pipe_flags = flags;
+    if (!try_start_pipe(false))
+    {
+        direct_pipe_active = false;
+        direct_pipe_screen = NULL;
+        direct_pipe_flags = 0u;
+        return false;
+    }
+    epd_refresh_note_activity();
+    return true;
+#else
+    (void)screen; (void)flags;
+    return false;
+#endif
+}
+RTM_EXPORT(epd_app_direct_pipe_begin);
+
+bool epd_app_direct_pipe_active(void)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    return direct_pipe_active && epd_display_pipe_active();
+#else
+    return false;
+#endif
+}
+RTM_EXPORT(epd_app_direct_pipe_active);
+
+void epd_app_direct_pipe_blit_l8(const uint8_t *pixels, uint32_t stride,
+                                 uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    if (!direct_pipe_active || !refresh_display || !epd_display_pipe_active()) return;
+    if (lv_display_get_rotation(refresh_display) == LV_DISPLAY_ROTATION_270)
+        epd_display_pipe_l8_landscape(pixels, stride, x0, y0, x1, y1);
+    else
+        epd_display_pipe_l8_portrait(pixels, stride, x0, y0, x1, y1);
+#else
+    (void)pixels; (void)stride; (void)x0; (void)y0; (void)x1; (void)y1;
+#endif
+}
+RTM_EXPORT(epd_app_direct_pipe_blit_l8);
+
+void epd_app_direct_pipe_stroke(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                uint16_t radius, bool want_white,
+                                int32_t clip_x0, int32_t clip_y0,
+                                int32_t clip_x1, int32_t clip_y1)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    if (!direct_pipe_active || !refresh_display || !epd_display_pipe_active()) return;
+    if (lv_display_get_rotation(refresh_display) == LV_DISPLAY_ROTATION_270)
+        epd_display_pipe_stroke_landscape(x0, y0, x1, y1, radius, want_white,
+                                          clip_x0, clip_y0, clip_x1, clip_y1);
+    else
+        epd_display_pipe_stroke_portrait(x0, y0, x1, y1, radius, want_white,
+                                         clip_x0, clip_y0, clip_x1, clip_y1);
+#else
+    (void)x0; (void)y0; (void)x1; (void)y1; (void)radius; (void)want_white;
+    (void)clip_x0; (void)clip_y0; (void)clip_x1; (void)clip_y1;
+#endif
+}
+RTM_EXPORT(epd_app_direct_pipe_stroke);
+
+#ifndef EPD_APP_H
+typedef struct epd_app_curl_geom_stub epd_app_curl_geom_t;
+typedef struct epd_app_curl_page_stub epd_app_curl_page_t;
+#endif
+uint32_t epd_app_direct_pipe_curl_frame(uint16_t canvas_x, uint16_t canvas_y,
+                                        const epd_app_curl_geom_t *cur,
+                                        const epd_app_curl_geom_t *prev,
+                                        int dir,
+                                        const epd_app_curl_page_t *top_page,
+                                        const epd_app_curl_page_t *bot_page)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    if (!direct_pipe_active || !refresh_display || !epd_display_pipe_active() || !cur)
+        return 0u;
+    bool landscape = lv_display_get_rotation(refresh_display) == LV_DISPLAY_ROTATION_270;
+    return epd_display_pipe_curl_frame(landscape, canvas_x, canvas_y,
+                                       (const epd_display_curl_geom_t *)cur,
+                                       (const epd_display_curl_geom_t *)prev,
+                                       dir,
+                                       (const epd_display_curl_page_t *)top_page,
+                                       (const epd_display_curl_page_t *)bot_page);
+#else
+    (void)canvas_x; (void)canvas_y; (void)cur; (void)prev;
+    (void)dir; (void)top_page; (void)bot_page;
+    return 0u;
+#endif
+}
+RTM_EXPORT(epd_app_direct_pipe_curl_frame);
+
+void epd_app_direct_pipe_commit(void)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    if (!direct_pipe_active || !epd_display_pipe_active()) return;
+    epd_display_pipe_commit();
+    ++submission;
+    epd_refresh_note_activity();
+#endif
+}
+RTM_EXPORT(epd_app_direct_pipe_commit);
+
+void epd_app_direct_pipe_end(lv_obj_t *screen, bool settle)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    if (!direct_pipe_active) return;
+    if (screen && screen != direct_pipe_screen) return;
+    bool no_settle = (direct_pipe_flags & EPD_PIPE_FLAG_NO_SETTLE) != 0u;
+    bool no_polish = (direct_pipe_flags & EPD_PIPE_FLAG_NO_POLISH) != 0u;
+    bool settle_gl16 = (direct_pipe_flags & EPD_PIPE_FLAG_SETTLE_GL16) != 0u;
+    lv_obj_t *owner = direct_pipe_screen;
+    direct_pipe_active = false;
+    direct_pipe_screen = NULL;
+    direct_pipe_flags = 0u;
+    bool want_settle = settle && !no_settle && current_screen && owner == current_screen &&
+                       !locked && !maintenance;
+    if (epd_display_pipe_active())
+        epd_display_pipe_end(!no_polish);
+    if (no_polish)
+        epd_display_clear_fast_polish();
+    if (want_settle)
+    {
+        if (settle_gl16)
+        {
+            if (pending_change < CHANGE_FULL) pending_change = CHANGE_STATUS;
+            settle_binary_pending = true;
+        }
+        else
+            pending_change = merge_change(pending_change, CHANGE_CONTENT);
+        redraw_pending = true;
+        if (epd_refresh_can_prepare()) arm_refresh_timer();
+    }
+    else if (refresh_display && refresh_display->inv_p && epd_refresh_can_prepare())
+    {
+        if (settle_gl16 && pending_change < CHANGE_FULL)
+        {
+            pending_change = CHANGE_STATUS;
+            settle_binary_pending = true;
+        }
+        arm_refresh_timer();
+    }
+    schedule_handoff();
+#else
+    (void)screen; (void)settle;
+#endif
+}
+RTM_EXPORT(epd_app_direct_pipe_end);
 
 bool epd_app_animation_ready(void)
 {
@@ -807,6 +1168,14 @@ void epd_refresh_set_fast_ui(bool enabled)
 bool epd_refresh_fast_ui_active(void)
 {
     return fast_ui_depth > 0u && !locked && !maintenance;
+}
+
+bool epd_refresh_input_visible(void)
+{
+    if (locked || maintenance) return false;
+    for (input_region_t *item = input_regions; item; item = item->next)
+        if (item->keyboard && lv_obj_is_visible(item->keyboard)) return true;
+    return false;
 }
 
 bool epd_app_fast_ui_begin(lv_obj_t *screen)
@@ -1029,11 +1398,21 @@ bool epd_refresh_update_due(void)
 #ifdef EPD_DISPLAY_CHUNKS
     if (epd_display_pipe_active())
     {
-        if (!(animation_depth > 0u || slider_pipe_active))
+        if (direct_pipe_active)
+            return TRACE_GATE(false, "direct_pipe");
+        if (!(animation_depth > 0u || slider_pipe_active || scroll_pipe_active))
             return TRACE_GATE(false, "pipe_pending");
     }
     else
+    {
         pipe_aborting = false;
+        if (direct_pipe_active)
+        {
+            direct_pipe_active = false;
+            direct_pipe_screen = NULL;
+            direct_pipe_flags = 0u;
+        }
+    }
 #endif
     if (lock_status_deferred()) return TRACE_GATE(false, "status_hold");
     if (first_frame_delay()) return TRACE_GATE(false, "first_frame");
@@ -1049,7 +1428,10 @@ static bool refresh_can_prepare(void)
 #ifdef EPD_DISPLAY_CHUNKS
     if (prepare_enabled)
     {
-        if ((animation_depth > 0u || slider_pipe_active) && epd_display_pipe_active() &&
+        if (direct_pipe_active && epd_display_pipe_active())
+            return TRACE_GATE(false, "direct_pipe");
+        if ((animation_depth > 0u || slider_pipe_active || scroll_pipe_active) &&
+            epd_display_pipe_active() &&
             (!locked || lock_hold) && !maintenance && current_screen)
             return TRACE_GATE(true, "pipe");
         observe_completion();
@@ -1228,6 +1610,9 @@ static void schedule_handoff(void)
     epd_display_set_pending(!maintenance && current_screen && eligible && !lock_status_deferred() && !first_frame_delay() &&
         (pending_change != CHANGE_NONE || redraw_pending || deferred.count || prepared));
 #endif
+#ifdef EPD_DISPLAY_CHUNKS
+    bool pipe_keepalive = epd_display_pipe_active() && !direct_pipe_active && pipe_wanted();
+#endif
     uint32_t delay;
     if (completion_pending) {
 #ifdef EPD_LCD_COMPLETION_EVENT
@@ -1243,7 +1628,7 @@ static void schedule_handoff(void)
              (locked && lv_display_get_screen_active(refresh_display) != foreground_screen) ||
              (pending_change == CHANGE_NONE && !redraw_pending
 #ifdef EPD_DISPLAY_CHUNKS
-              && !prepared
+              && !prepared && !pipe_keepalive
 #endif
              ))
     {
@@ -1252,6 +1637,8 @@ static void schedule_handoff(void)
     }
     else if (first_frame_delay()) delay = first_frame_delay();
 #ifdef EPD_DISPLAY_CHUNKS
+    else if (direct_pipe_active && epd_display_pipe_active()) delay = 100;
+    else if (pipe_keepalive && pending_change == CHANGE_NONE && !redraw_pending && !prepared) delay = 100;
     else if (epd_display_pipe_active() && !pipe_wanted()) delay = 1;
 #endif
     else if (epd_refresh_update_due()) delay = 1;
@@ -1329,6 +1716,14 @@ void epd_refresh_process(void)
 static void handoff_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
+#ifdef EPD_DISPLAY_CHUNKS
+    /* Pump background Ring-LUT block retirement during idle animation/keyboard/scroll
+     * pipes so completed pixels retire cleanly before the 60-epoch ring wraps. */
+    if (epd_display_pipe_active() && !direct_pipe_active && pipe_wanted() &&
+        pending_change == CHANGE_NONE && !redraw_pending && !prepared &&
+        refresh_display && !refresh_display->inv_p)
+        epd_display_pipe_commit();
+#endif
     epd_refresh_process();
 }
 
@@ -1457,7 +1852,9 @@ void epd_refresh_request_unlock_fast(void)
 #endif
     unlock_settle_change = saved;
     unlock_fast_pending = true;
-    pending_change = CHANGE_FAST;
+    /* Use vendor Mode 1 DU (CHANGE_INPUT: 0 pre-shake, per-gray calibrated rail
+     * saturation, no fast_erased_mask black-pulse flash on Stage 2 settle). */
+    pending_change = CHANGE_INPUT;
     redraw_pending = true;
     ++dirty_generation;
     retry_pending = false;
@@ -1531,12 +1928,17 @@ static void page_lifecycle(const screen_t screen, gui_app_msg_type_t message)
             strncpy(foreground_app, app->id, sizeof(foreground_app) - 1);
             foreground_app[sizeof(foreground_app) - 1] = 0;
         }
-        /* A transient screen can resume during a switch without reaching the panel.
-         * Always use flashless AUTO/GL across app switches instead of forcing a
-         * cross-app FULL refresh. */
+        /* Cross-app switches (entering an app or returning Home) draw once
+         * directly with 16-gray GL16_FAST (CHANGE_CONTENT -> AUTO) so there is
+         * zero secondary post-switch settle flash. Clear any stale fast_polish
+         * from prior motion so old pixels never blink black during the switch. */
         if (object == lv_display_get_screen_active(refresh_display) &&
             submitted_app[0] && foreground_app[0] && strcmp(submitted_app, foreground_app))
+        {
+            unlock_settle_cancel();
+            epd_refresh_clear_fast_polish();
             request_full(CHANGE_CONTENT);
+        }
         else
             schedule_handoff();
     }
@@ -1582,13 +1984,13 @@ static void invalidated(lv_event_t *event)
         change = CHANGE_STATUS;
     if (fast_ui_depth > 0u && change < CHANGE_FULL)
         change = CHANGE_FAST;
-    if (animation_depth > 0u && change < CHANGE_FULL)
+    if ((animation_depth > 0u || scroll_pipe_active || scroll_pipe_want) && change < CHANGE_FULL)
     {
         change = CHANGE_A2;
-        animation_a2_used = true;
+        if (animation_depth > 0u) animation_a2_used = true;
     }
     if (unlock_fast_pending && change < CHANGE_FULL)
-        pending_change = CHANGE_FAST;
+        pending_change = CHANGE_INPUT;
     else
         pending_change = merge_change(pending_change, change);
 }
@@ -1835,7 +2237,8 @@ static void try_prepare_l8_bypass(lv_display_t *display)
         frame.change = pending_change;
         frame.piped = false;
         pending_change = CHANGE_NONE;
-        unlock_frame_fast = unlock_fast_pending && frame.change == CHANGE_FAST;
+        frame_settle_binary(frame.change, false);
+        unlock_frame_fast = unlock_fast_pending && frame.change == CHANGE_INPUT;
         unlock_fast_pending = false;
         unlock_frame_settle = unlock_settling && frame.change >= CHANGE_CONTENT;
         unlock_settling = false;
@@ -1954,6 +2357,7 @@ static void unlock_settle_timer_cb(lv_timer_t *timer)
     unlock_settle_pending = false;
     unlock_settle_screen = NULL;
     unlock_settling = true;
+    epd_refresh_clear_fast_polish();
     pending_change = merge_change(pending_change, unlock_settle_change);
     unlock_settle_change = CHANGE_CONTENT;
     redraw_pending = true;
@@ -1965,6 +2369,7 @@ static void display_event(lv_event_t *event)
     switch (lv_event_get_code(event))
     {
     case LV_EVENT_REFR_REQUEST:
+        if (!lv_display_is_invalidation_enabled(refresh_display)) break;
         /* An eligible invalidation needs no handoff tick before rendering.
          * refresh_timer_cb rechecks the gates if state changes meanwhile. */
         if (epd_refresh_can_prepare()) arm_refresh_timer();
@@ -2038,7 +2443,7 @@ static void display_flush(lv_display_t *display, const lv_area_t *area, uint8_t 
         }
         else
         {
-            unlock_frame_fast = unlock_fast_pending && frame.change == CHANGE_FAST;
+            unlock_frame_fast = unlock_fast_pending && frame.change == CHANGE_INPUT;
             unlock_fast_pending = false;
             unlock_frame_settle = unlock_settling && frame.change >= CHANGE_CONTENT;
             unlock_settling = false;
@@ -2061,6 +2466,7 @@ static void display_flush(lv_display_t *display, const lv_area_t *area, uint8_t 
                 }
             }
 #endif
+            frame_settle_binary(frame.change, frame.piped);
         }
     }
     if (!frame.allowed)
@@ -2082,6 +2488,18 @@ static void display_flush(lv_display_t *display, const lv_area_t *area, uint8_t 
     if (prepare_enabled)
     {
         bool piped = frame.piped;
+        if (piped && animation_depth > 0u && area && area->x1 <= area->x2 && area->y1 <= area->y2)
+        {
+            if (!animation_pipe_has_dirty)
+            {
+                animation_pipe_dirty_area = *area;
+                animation_pipe_has_dirty = true;
+            }
+            else
+            {
+                lv_area_join(&animation_pipe_dirty_area, &animation_pipe_dirty_area, area);
+            }
+        }
         if (piped && slider_pipe_active && area && area->x1 <= area->x2 && area->y1 <= area->y2)
         {
             if (!slider_pipe_has_dirty)
@@ -2092,6 +2510,18 @@ static void display_flush(lv_display_t *display, const lv_area_t *area, uint8_t 
             else
             {
                 lv_area_join(&slider_pipe_dirty_area, &slider_pipe_dirty_area, area);
+            }
+        }
+        if (piped && scroll_pipe_active && area && area->x1 <= area->x2 && area->y1 <= area->y2)
+        {
+            if (!scroll_pipe_has_dirty)
+            {
+                scroll_pipe_dirty_area = *area;
+                scroll_pipe_has_dirty = true;
+            }
+            else
+            {
+                lv_area_join(&scroll_pipe_dirty_area, &scroll_pipe_dirty_area, area);
             }
         }
 #if defined(DRV_EPIC_NEW_API)
@@ -2227,6 +2657,8 @@ void epd_refresh_init(void)
     lv_timer_pause(handoff_timer);
     unlock_settle_timer = lv_timer_create(unlock_settle_timer_cb, UNLOCK_SETTLE_DELAY_MS, NULL);
     if (unlock_settle_timer) lv_timer_pause(unlock_settle_timer);
+    scroll_settle_timer = lv_timer_create(scroll_settle_timer_cb, SCROLL_SETTLE_DELAY_MS, NULL);
+    if (scroll_settle_timer) lv_timer_pause(scroll_settle_timer);
 #ifdef EPD_DISPLAY_CHUNKS
     l8_crisp_timer = lv_timer_create(l8_crisp_timer_cb, L8_CRISP_SETTLE_MS, NULL);
     if (l8_crisp_timer) lv_timer_pause(l8_crisp_timer);
@@ -2267,7 +2699,7 @@ void epd_refresh_init(void)
     lcd_flush = display->flush_cb;
     lv_display_set_flush_cb(display, display_flush);
     lv_timer_set_cb(lv_display_get_refr_timer(display), refresh_timer_cb);
-    lv_timer_set_period(lv_display_get_refr_timer(display), 100);
+    lv_timer_set_period(lv_display_get_refr_timer(display), 16);
     app_schedule_set_anim_hook(page_lifecycle);
     lv_display_add_event_cb(display, invalidated,
         (lv_event_code_t)(LV_EVENT_INVALIDATE_AREA | LV_EVENT_PREPROCESS), NULL);
