@@ -35,7 +35,7 @@ static void books_prefs_defaults(books_prefs_t *p)
     p->version = BOOKS_PREFS_VERSION;
     p->shelf_view = BOOKS_VIEW_GRID;
     p->shelf_sort = BOOKS_SORT_RECENT;
-    p->tap_zone = BOOKS_TAP_RIGHT;
+    p->tap_zone = BOOKS_TAP_CURL;
     p->key_swap = 0;
     p->chrome_mode = BOOKS_CHROME_FULL;
 }
@@ -64,7 +64,7 @@ static void books_prefs_load(void)
         {
             if (tmp.shelf_view <= BOOKS_VIEW_LIST) g_prefs.shelf_view = tmp.shelf_view;
             if (tmp.shelf_sort < BOOKS_SORT_COUNT) g_prefs.shelf_sort = tmp.shelf_sort;
-            if (tmp.tap_zone <= BOOKS_TAP_SWIPE) g_prefs.tap_zone = tmp.tap_zone;
+            if (tmp.tap_zone <= BOOKS_TAP_CURL) g_prefs.tap_zone = tmp.tap_zone;
             g_prefs.key_swap = tmp.key_swap ? 1u : 0u;
             if (tmp.chrome_mode <= BOOKS_CHROME_PURE) g_prefs.chrome_mode = tmp.chrome_mode;
             g_prefs.pinned_count = tmp.pinned_count <= BOOKS_PIN_MAX ? tmp.pinned_count : BOOKS_PIN_MAX;
@@ -115,7 +115,7 @@ void books_prefs_set_sort(uint8_t sort)
 void books_prefs_set_tap_zone(uint8_t zone)
 {
     books_prefs_load();
-    if (zone > BOOKS_TAP_SWIPE || g_prefs.tap_zone == zone) return;
+    if (zone > BOOKS_TAP_CURL || g_prefs.tap_zone == zone) return;
     g_prefs.tap_zone = zone;
     g_prefs_dirty = true;
 }

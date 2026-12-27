@@ -100,6 +100,17 @@ bool epd_reader_full_picture(void);
 /* UI only: borrow the currently bound pixels until the next bind/detach/close.
  * Does not expose a prepared frame or inspect an LVGL image object's class. */
 const lv_image_dsc_t *epd_reader_bound_image(lv_obj_t *body);
+typedef struct {
+    const lv_image_dsc_t *image;
+    int32_t x, y;
+    bool full_picture;
+    bool negative;
+} epd_reader_page_surface_t;
+/* UI only: borrow the current page's L8 bitmap + screen offset, and acquire/
+ * release a refcounted neighbor page (-1 prev, +1 next) for live 3D page curl. */
+bool epd_reader_current_surface(lv_obj_t *body, epd_reader_page_surface_t *out);
+bool epd_reader_neighbor_acquire(int direction, epd_reader_page_surface_t *out, bool *out_edge);
+void epd_reader_neighbor_release(void);
 void epd_reader_detach(void);
 void epd_reader_seek(unsigned page); /* One-based whole-book page; requires completed book counts. */
 bool epd_reader_can_seek_progress(void);

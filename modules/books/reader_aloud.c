@@ -2,6 +2,7 @@
 #include "books_ui.h"
 #include "reader_controls.h"
 #include "reader_ai.h"
+#include "reader_autoturn.h"
 #include "document/document_view.h"
 #include "../common/reader/reader.h"
 #include "platform/epd_locale.h"
@@ -1466,6 +1467,7 @@ bool books_aloud_start(void)
     if (!ui_reader_view()->ready || ui_reader_view()->error[0])
         return false;
     books_ai_cancel();
+    books_autoturn_stop(false);
     books_menu_close();
     aloud.consecutive_skips = 0;
     aloud.start_retry_since = lv_tick_get();

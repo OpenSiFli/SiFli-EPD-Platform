@@ -147,6 +147,7 @@ void bookshelf_pause(void);
 unsigned bookshelf_page_size(void);
 unsigned bookshelf_saved_first(void);
 void reader_apply_chrome_mode(void);
+void reader_footer_refresh(void);
 void reader_start(lv_obj_t *screen);
 void reader_foreground(void);
 void reader_pause(void);

@@ -3,7 +3,9 @@
 #include "books_ui.h"
 #include "books_prefs.h"
 #include "reader_controls.h"
+#include "reader_curl.h"
 #include "reader_aloud.h"
+#include "reader_autoturn.h"
 #include "src/widgets/image/lv_image_private.h"
 #include "reader_ai.h"
 #include "../common/reader/reader.h"
@@ -474,8 +476,10 @@ void reader_foreground(void)
 
 void reader_pause(void)
 {
+    reader_curl_cancel(false);
     epd_app_defer_first_frame(current->screen, false);
     books_aloud_stop();
+    books_autoturn_stop(false);
     books_menu_pause();
     epd_reader_suspend(true);
     ui_reader_background_pause(true);
@@ -495,10 +499,12 @@ void reader_pause(void)
 
 void reader_stop(void)
 {
+    reader_curl_cancel(false);
     epd_app_reader_landscape(current->screen, false);
     reader_entry_unwatch();
     epd_app_defer_first_frame(current->screen, false);
     books_aloud_stop();
+    books_autoturn_stop(false);
     books_menu_commit_appearance_for_reflow();
     books_menu_close();
     epd_reader_suspend(true);
@@ -521,6 +527,8 @@ bool reader_action(int *request, bool *opened)
     if (books_menu_action(*request)) return true;
     if (*request == READER_PREVIOUS || *request == READER_NEXT) {
         if (!current->reader_panel) {
+            reader_curl_cancel(false);
+            books_autoturn_reset();
             int dir = *request == READER_PREVIOUS ? -1 : 1;
             if (!books_aloud_turn(dir)) ui_reader_turn(dir);
         }
@@ -824,7 +832,11 @@ void books_process(void)
         }
     }
     if (idle) ui_bookshelf_resources_refresh();
-    bool can_render = idle || epd_app_refresh_can_prepare();
+    /* During post-curl direct-pipe keep-alive, LVGL is paused and curl is idle,
+     * so binding the newly turned page is safe and lets rdview pre-render +1/+2
+     * immediately without waiting 820 ms for the keep-alive pipe to close. */
+    bool can_render = idle || epd_app_refresh_can_prepare() ||
+                      (!reader_curl_active() && epd_app_direct_pipe_active());
     if (idle && ui_reader_cache_process() && reader_page_live && current &&
         current->foreground && current->id == UI_PAGE_READER) {
         if (!ui_reader_view()->ready && !ui_reader_preview_active()) current->reader_has_content = false;
@@ -912,7 +924,7 @@ void books_process(void)
         reader_ui_timing_poll(foreground, idle, can_render);
 #endif
         uint32_t step_started = lv_tick_get();
-        ui_reader_step(idle ? 8 : 2, foreground, can_render);
+        ui_reader_step((idle || can_render) ? 8 : 2, foreground, can_render);
         if (submit_trace.active)
         {
             submit_trace.last_step_ms = lv_tick_elaps(step_started);
@@ -1380,11 +1392,26 @@ static bool reader_footer_render(void)
                      reading->percent);
         else
             EPD_FMT_reader_page_unknown(text, sizeof(text), reading->page, reading->percent);
+        uint8_t at_sec = books_autoturn_seconds();
+        if (at_sec)
+        {
+            char badge[40];
+            EPD_FMT_books_reader_autoturn_badge(badge, sizeof(badge), (unsigned)at_sec);
+            size_t len = strlen(text);
+            if (len + 4u < sizeof(text))
+                snprintf(text + len, sizeof(text) - len, " · %s", badge);
+        }
         updated &= text_update(current->reader_footer, text);
     }
     current->reader_rendered_pages = reading->pages;
     reader_save_failed_shown = save_failed;
     return updated;
+}
+
+void reader_footer_refresh(void)
+{
+    if (current && current->id == UI_PAGE_READER)
+        reader_footer_render();
 }
 
 static void reader_render(void)
@@ -1502,15 +1529,37 @@ static void reader_update(void)
     }
 }
 
+static void reader_curl_commit_cb(int dir, void *user)
+{
+    (void)user;
+    if (!current || !current->foreground || current->id != UI_PAGE_READER || current->reader_panel) return;
+    books_autoturn_reset();
+    /* Commit directly on UI thread without going through reader_action() so the
+     * hot 18B/18W keep-alive direct pipe stays open across consecutive turns!
+     * Immediately bind the already-ready neighbor so rdview begins pre-rendering
+     * the NEXT +1 neighbor in <2 ms instead of waiting for a later service tick. */
+    if (!books_aloud_turn(dir)) ui_reader_turn(dir);
+    if (epd_app_direct_pipe_active())
+    {
+        ui_reader_step(8, true, true);
+        reader_update();
+    }
+    if (books_service) epd_service_ui_request(books_service, 0);
+}
+
 static void reader_touch_event(lv_event_t *event)
 {
     if (!reader_view_touch_input(event)) return;
+    if (current && lv_event_get_current_target_obj(event) == current->screen &&
+        lv_event_get_target_obj(event) != current->screen)
+        return;
     if (!current || !current->foreground || current->id != UI_PAGE_READER ||
         lv_obj_get_screen(lv_event_get_target_obj(event)) != current->screen ||
         storage_changing() || pending_page != NAV_IDLE || current->reader_rotating || current->reader_rotate_pending ||
         current->reader_panel || current->popup || epd_reader_note_visible() ||
         !ui_settings_enabled(UI_SETTING_TOUCH))
     {
+        reader_curl_cancel(false);
         reader_view_touch_reset(&reader_gesture);
         return;
     }
@@ -1520,17 +1569,45 @@ static void reader_touch_event(lv_event_t *event)
     if (input) lv_indev_get_point(input, &point);
     reader_touch_phase_t phase = code == LV_EVENT_PRESSED ? READER_TOUCH_DOWN :
         code == LV_EVENT_RELEASED ? READER_TOUCH_UP : code == LV_EVENT_PRESSING ? READER_TOUCH_MOVE : READER_TOUCH_CANCEL;
+    uint8_t tap_zone = books_prefs_get()->tap_zone;
+    if (tap_zone == BOOKS_TAP_CURL && books_reader_touch_enabled())
+    {
+        if (reader_curl_handle_touch(current->screen, current->reader_body,
+                                     (int)phase, point.x, point.y,
+                                     reader_curl_commit_cb, NULL))
+        {
+            if (phase != READER_TOUCH_CANCEL) books_autoturn_reset();
+            reader_view_touch_reset(&reader_gesture);
+            return;
+        }
+    }
     reader_touch_action_t action = books_gesture_update_ex(&reader_gesture, phase, point.x, point.y,
         lv_obj_get_width(current->screen), lv_obj_get_height(current->screen),
-        books_prefs_get()->tap_zone, books_reader_touch_enabled());
-    if (action == READER_TOUCH_SETTINGS) reader_panel_open();
+        tap_zone, books_reader_touch_enabled());
+    if (action == READER_TOUCH_SETTINGS)
+    {
+        reader_curl_cancel(false);
+        reader_panel_open();
+    }
     else if (action == READER_TOUCH_AI)
     {
+        reader_curl_cancel(false);
         pending_page = BOOKS_MENU_AI;
         epd_service_ui_request(books_service, 0);
     }
     else if (books_reader_touch_enabled() && (action == READER_TOUCH_PREVIOUS || action == READER_TOUCH_NEXT))
     {
+        books_autoturn_reset();
+        if (tap_zone == BOOKS_TAP_CURL && phase == READER_TOUCH_UP)
+        {
+            int dir = action == READER_TOUCH_PREVIOUS ? -1 : 1;
+            if (reader_curl_animate_turn(current->screen, current->reader_body,
+                                         dir, point.y, reader_curl_commit_cb, NULL))
+                return;
+            /* Neighbor not yet rendered: close any hot keep-alive pipe cleanly so
+             * the normal reader turn runs immediately without blank-screen flash. */
+            reader_curl_cancel(false);
+        }
         /* A page turn can replace the link widgets while the finger is still down. */
         if (phase == READER_TOUCH_MOVE && input) lv_indev_wait_release(input);
         pending_page = action == READER_TOUCH_PREVIOUS ? READER_PREVIOUS : READER_NEXT;
@@ -1558,6 +1635,9 @@ static void reader_create(lv_obj_t *screen)
     lv_obj_set_style_text_color(current->reader_body, lv_color_black(), 0);
     lv_obj_add_flag(current->reader_body, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK);
     lv_obj_add_event_cb(current->reader_body, reader_touch_event, LV_EVENT_ALL, NULL);
+    /* Also accept touches in the left/right page margins so bezel-edge page curl grabs work. */
+    lv_obj_add_flag(screen, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK);
+    lv_obj_add_event_cb(screen, reader_touch_event, LV_EVENT_ALL, NULL);
     /* Hairline 2px reading progress bar */
     lv_obj_t *track = panel_create(screen, MARGIN, UI_READER_BOTTOM + 8, CONTENT_WIDTH, 2);
     lv_obj_remove_flag(track, LV_OBJ_FLAG_CLICKABLE);
@@ -1591,7 +1671,11 @@ static bool reader_option_render(void) { books_menu_process(); return true; }
 
 static void reader_panel_close(void) { books_menu_close(); }
 
-static void reader_panel_open(void) { books_menu_open(); }
+static void reader_panel_open(void)
+{
+    reader_curl_cancel(false);
+    books_menu_open();
+}
 
 
 

@@ -50,8 +50,10 @@ def main():
     assert "GUIDE_OFF" in wide_type_block and "menu.type_guides" in wide_type_block, (
         "landscape TYPE pane must include reading guide controls"
     )
-    for token in ("menu.disp_tones", "menu.disp_taps", "CHROME_CYCLE", "KEY_SWAP"):
+    for token in ("menu.disp_tones", "menu.disp_taps", "menu.disp_autoturn", "CHROME_CYCLE", "KEY_SWAP"):
         assert token in wide_disp_block, f"landscape DISPLAY pane missing {token}"
+    portrait_disp_block = disp_pane_fn.split("return;", 1)[1]
+    assert "menu.disp_autoturn" in portrait_disp_block, "portrait DISPLAY pane missing menu.disp_autoturn"
 
     with tempfile.TemporaryDirectory(prefix="books-reader-aa-") as tmp:
         build = Path(tmp)

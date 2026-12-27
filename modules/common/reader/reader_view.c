@@ -3479,7 +3479,9 @@ static unsigned leading_pixel_pages(void)
     rt_enter_critical();
     bool burst = mailbox.burst;
     rt_exit_critical();
-    return burst ? VIEW_NEAR_PAGES : 1u;
+    /* Keep at least 2 forward pages pixel-ready (in addition to 1 backward page)
+     * so rapid consecutive 3D page curls always have the revealed page pre-rendered. */
+    return burst ? VIEW_NEAR_PAGES : 2u;
 }
 typedef struct {
     epd_compute_buffer_t pixels;
@@ -3498,6 +3500,7 @@ static struct {
     reader_save_fn save;
     void *user;
     view_frame_t *ready, *bound;
+    view_frame_t *curl_pinned[2];
     lv_obj_t *root, *bitmap;
     view_widget_t *widgets;
     bool paused, pending, configuration_failed, appearance_pending;
@@ -5966,12 +5969,15 @@ static size_t view_resource_released(size_t before)
     return before > now ? before - now : 0;
 }
 
+static void neighbor_frames_clear(void);
+
 static void view_resource_step(void)
 {
     rt_enter_critical(); bool pending = view_resource_pending;
     bool suspended = mailbox.suspended;
     size_t requested = view_resource_requested; uint32_t backend = view_resource_backend; rt_exit_critical();
     if (!pending) return;
+    neighbor_frames_clear();
     size_t before = view_resource_bytes();
     size_t physical_extra = 0;
     size_t released = 0;
@@ -6008,7 +6014,10 @@ static void view_resource_step(void)
             primary_state->pixels_memory_blocked = false;
             primary_state->pixels_retry_ready = false;
             primary_state->pixels_blocked_intent = primary_state->intent;
-            primary_state->pixels_blocked_priority = 0;
+            /* frame_reclaim_layout(0, 1u) only reclaims distance >= 2 (priority >= 2).
+             * Keep priority 1 (immediate reading-direction neighbor) unblocked so rapid
+             * page turns never get permanently stuck waiting for a neighbor after shrink. */
+            primary_state->pixels_blocked_priority = 2u;
             primary_state->pixels_blocked_bytes = frame_bytes;
         }
         if (suspended && view_resource_released(before) + physical_extra < requested) {
@@ -7405,6 +7414,8 @@ static struct {
     bool valid, ready, eof, full_picture, pixels_ready;
     uint32_t session, layout;
     document_cursor_t bound_start;
+    view_frame_t *neighbor[2]; /* 0: prev (-1), 1: next (+1) */
+    bool neighbor_edge[2];     /* 0: at BOF, 1: at EOF */
     size_t len;
     char text[NEXT_PAGE_TEXT_CAP];
 } next_page_pub;
@@ -7414,7 +7425,89 @@ static struct {
     document_cursor_t bound_start, next_start;
     const view_state_t *next_owner;
     unsigned next_number;
+    const view_frame_t *neighbor[2];
+    bool neighbor_edge[2];
 } next_page_last;
+
+static void neighbor_frames_clear(void)
+{
+    view_frame_t *old0 = NULL, *old1 = NULL;
+    if (mailbox.next_lock)
+    {
+        if (rt_sem_take(mailbox.next_lock, RT_WAITING_FOREVER) == RT_EOK)
+        {
+            old0 = next_page_pub.neighbor[0];
+            old1 = next_page_pub.neighbor[1];
+            next_page_pub.neighbor[0] = NULL;
+            next_page_pub.neighbor[1] = NULL;
+            next_page_pub.neighbor_edge[0] = false;
+            next_page_pub.neighbor_edge[1] = false;
+            rt_sem_release(mailbox.next_lock);
+        }
+    }
+    else
+    {
+        old0 = next_page_pub.neighbor[0];
+        old1 = next_page_pub.neighbor[1];
+        next_page_pub.neighbor[0] = NULL;
+        next_page_pub.neighbor[1] = NULL;
+        next_page_pub.neighbor_edge[0] = false;
+        next_page_pub.neighbor_edge[1] = false;
+    }
+    next_page_last.neighbor[0] = NULL;
+    next_page_last.neighbor[1] = NULL;
+    frame_release(old0);
+    frame_release(old1);
+}
+
+static view_frame_t *neighbor_find_ready(view_state_t *current, int direction, bool *out_edge)
+{
+    if (out_edge) *out_edge = false;
+    if (!current || !current->display) return NULL;
+    window_route_t route = window_route_limit(direction, 1);
+    if (route.count >= 1)
+    {
+        view_state_t *no = route.pages[0].owner;
+        unsigned nn = route.pages[0].number;
+        document_cursor_t target_start = {0, 0};
+        bool found_start = false;
+        if (no->status.ready && no->display && nn == window_number(no))
+        {
+            target_start = no->display->start;
+            found_start = true;
+        }
+        else
+        {
+            reader_cached_page_t *np = reader_page_cache_find(&no->cache, nn, no->layout);
+            if (np)
+            {
+                target_start = (document_cursor_t){np->start.record, np->start.byte};
+                found_start = true;
+            }
+        }
+        if (found_start)
+        {
+            for (view_frame_t *f = no->frames; f; f = f->next)
+            {
+                if (f->layout == no->layout && f->appearance == current->appearance &&
+                    cursor_equal(target_start, (document_cursor_t){f->page.start.record, f->page.start.byte}) &&
+                    frame_pixels_ready(f) && f->image.data)
+                    return f;
+            }
+        }
+        return NULL;
+    }
+    if (out_edge)
+    {
+        if (direction > 0)
+            *out_edge = window_end(current, current->display->cursor, current->display->eof) &&
+                        !document_adjacent_available(current->document, 1);
+        else
+            *out_edge = !current->display->start.record && !current->display->start.byte &&
+                        !document_adjacent_available(current->document, -1);
+    }
+    return NULL;
+}
 
 static bool aloud_next_ready(const view_state_t *current)
 {
@@ -7431,14 +7524,21 @@ static void next_page_publish(view_state_t *current)
     if (!current || current != primary_state || !current->status.ready ||
         !current->display || current->failure)
     {
-        if (next_page_last.valid)
+        if (next_page_last.valid || next_page_pub.neighbor[0] || next_page_pub.neighbor[1])
         {
+            view_frame_t *old0 = NULL, *old1 = NULL;
             if (rt_sem_take(mailbox.next_lock, RT_WAITING_FOREVER) == RT_EOK)
             {
                 next_page_pub.valid = false;
+                old0 = next_page_pub.neighbor[0]; next_page_pub.neighbor[0] = NULL;
+                old1 = next_page_pub.neighbor[1]; next_page_pub.neighbor[1] = NULL;
+                next_page_pub.neighbor_edge[0] = next_page_pub.neighbor_edge[1] = false;
                 rt_sem_release(mailbox.next_lock);
             }
             next_page_last.valid = false;
+            next_page_last.neighbor[0] = next_page_last.neighbor[1] = NULL;
+            frame_release(old0);
+            frame_release(old1);
         }
         return;
     }
@@ -7512,6 +7612,14 @@ static void next_page_publish(view_state_t *current)
         }
     }
 
+    rt_enter_critical();
+    bool allow_neighbors = !mailbox.aloud_active && !mailbox.suspended && !mailbox.paused;
+    rt_exit_critical();
+    bool edge_prev = false, edge_next = false;
+    view_frame_t *nbr_prev = allow_neighbors ? neighbor_find_ready(current, -1, &edge_prev) : NULL;
+    view_frame_t *nbr_next = allow_neighbors ? neighbor_find_ready(current, +1, &edge_next) : NULL;
+    if (eof) edge_next = true;
+
     if (next_page_last.valid &&
         next_page_last.session == session &&
         next_page_last.layout == layout &&
@@ -7522,7 +7630,11 @@ static void next_page_publish(view_state_t *current)
         next_page_last.pixels_ready == pixels_ready &&
         next_page_last.next_owner == next_owner &&
         next_page_last.next_number == next_number &&
-        cursor_equal(next_page_last.next_start, next_start))
+        cursor_equal(next_page_last.next_start, next_start) &&
+        next_page_last.neighbor[0] == nbr_prev &&
+        next_page_last.neighbor[1] == nbr_next &&
+        next_page_last.neighbor_edge[0] == edge_prev &&
+        next_page_last.neighbor_edge[1] == edge_next)
         return;
 
     bool wake_ui = ready && (!next_page_last.valid ||
@@ -7531,8 +7643,17 @@ static void next_page_publish(view_state_t *current)
         !next_page_last.ready ||
         (pixels_ready && !next_page_last.pixels_ready));
 
+    frame_ref(nbr_prev);
+    frame_ref(nbr_next);
+    view_frame_t *old_prev = NULL, *old_next = NULL;
     if (rt_sem_take(mailbox.next_lock, RT_WAITING_FOREVER) == RT_EOK)
     {
+        old_prev = next_page_pub.neighbor[0];
+        old_next = next_page_pub.neighbor[1];
+        next_page_pub.neighbor[0] = nbr_prev;
+        next_page_pub.neighbor[1] = nbr_next;
+        next_page_pub.neighbor_edge[0] = edge_prev;
+        next_page_pub.neighbor_edge[1] = edge_next;
         next_page_pub.valid = true;
         next_page_pub.ready = ready;
         next_page_pub.eof = eof;
@@ -7561,6 +7682,13 @@ static void next_page_publish(view_state_t *current)
         next_page_pub.len = used;
         rt_sem_release(mailbox.next_lock);
     }
+    else
+    {
+        old_prev = nbr_prev;
+        old_next = nbr_next;
+    }
+    frame_release(old_prev);
+    frame_release(old_next);
 
     next_page_last.valid = true;
     next_page_last.ready = ready;
@@ -7573,6 +7701,10 @@ static void next_page_publish(view_state_t *current)
     next_page_last.next_owner = next_owner;
     next_page_last.next_number = next_number;
     next_page_last.next_start = next_start;
+    next_page_last.neighbor[0] = nbr_prev;
+    next_page_last.neighbor[1] = nbr_next;
+    next_page_last.neighbor_edge[0] = edge_prev;
+    next_page_last.neighbor_edge[1] = edge_next;
 
     if (wake_ui) epd_reader_ui_wake();
 }
@@ -7617,6 +7749,7 @@ static void worker_aloud_trim(view_state_t *current)
     }
     /* Drop idle non-displayed cached frames (references == 1) while keeping
      * layout caches intact. frame_release() retains at most one spare buffer. */
+    neighbor_frames_clear();
     view_state_t *contexts[7];
     unsigned count = window_contexts(current, contexts);
     view_state_t *saved = state;
@@ -7675,7 +7808,7 @@ static void view_worker(void *unused)
             if (!settled) { epd_activity_work_close(activity); activity = NULL; }
         }
         if (!stopping && !suspend_work && !paused_now && !request_denied &&
-            aloud_prefetch && settled && current && current->initialized && current->status.ready)
+            settled && current && current->initialized && current->status.ready)
             next_page_publish(current);
         worker_aloud_mode = !stopping && !suspend_work && !paused_now && !request_denied &&
             aloud_prefetch && settled && current && current->initialized && current->status.ready &&
@@ -7854,6 +7987,8 @@ static void view_worker(void *unused)
                     frame_remember(ack);
                 }
                 frame_accept(ack);
+                if (ack && current && current->initialized && current->status.ready)
+                    next_page_publish(current);
                 command_apply(command, &current);
                 state = primary_state = current; view.intent = intent;
             }
@@ -7908,6 +8043,8 @@ static void view_worker(void *unused)
             bool advanced = view.rendering && view.rendering == preparing &&
                 (view.rendering->pin_run != pin_run || view.rendering->pin_byte != pin_byte);
             state = current;
+            if (preparing && !current->rendering && current->initialized && current->status.ready)
+                next_page_publish(current);
             if (render_frame || (prepare_near && current->rendering)) {
                 if (settled && prepare_near &&
                     (!render_frame || render_frame->owner == current))
@@ -7961,12 +8098,30 @@ static void view_worker(void *unused)
             reader_work_t work = READER_WORK_TARGET;
             if (view.initialized && !view.target_pending && !view.navigation_link && !view.navigation_toc) {
                 font_priority(core_waiting() || worker_aloud_mode || (view.selected && near_direction_pending()));
-                /* Near layouts still require BODY input while speculative
-                 * prefetch is gated; their credit remains NEARBY/OPTIONAL. */
-                work = core_step(worker_target_needed() ? 60 : 12,
-                    !settled || background_kind == EPD_RESOURCE_NEARBY || background_kind == EPD_RESOURCE_CONTINUOUS, true);
-                turn_continue(&current);
-                if (view.initialized) frame_prepare();
+                /* Prioritize rasterizing already-laid-out immediate neighbors (+1/-1)
+                 * before spending slices on background chapter indexing in core_step(). */
+                if (settled && !worker_target_needed() && !paused && !worker_aloud_mode &&
+                    view.status.ready && !view.rendering)
+                {
+                    frame_prepare();
+                    if (!view.rendering && current->initialized && current->status.ready)
+                        next_page_publish(current);
+                }
+                if (!view.rendering || worker_target_needed())
+                {
+                    /* Near layouts still require BODY input while speculative
+                     * prefetch is gated; their credit remains NEARBY/OPTIONAL. */
+                    work = core_step(worker_target_needed() ? 60 : 12,
+                        !settled || background_kind == EPD_RESOURCE_NEARBY || background_kind == EPD_RESOURCE_CONTINUOUS, true);
+                    turn_continue(&current);
+                    if (view.initialized)
+                    {
+                        view_frame_t *before_prep = view.rendering;
+                        frame_prepare();
+                        if (before_prep && !view.rendering && current->initialized && current->status.ready)
+                            next_page_publish(current);
+                    }
+                }
             }
             if (settled && view.initialized && !render_frame && !view.failure && !request_memory_failed(current) && !paused && view.status.ready && !view.navigation_link &&
                 !view.navigation_toc && !core_waiting()) {
@@ -8094,6 +8249,7 @@ static void view_worker(void *unused)
         else worker_wait(current, near_denied ? rt_tick_from_millisecond(100) : idle_delay);
     }
     epd_activity_work_close(nearby); epd_activity_work_close(activity);
+    neighbor_frames_clear();
     state = primary_state = NULL;
     view_resource_step(); view_resource_publish(); epd_resource_cache_close(&view_resource);
     /* Suspend before waking the joining owner. The owner deletes this thread,
@@ -8153,8 +8309,14 @@ static void ui_root_deleted(lv_event_t *event)
     epd_reader_note_close();
     ui.root = ui.bitmap = NULL;
 }
+void epd_reader_neighbor_release(void)
+{
+    frame_release(ui.curl_pinned[0]); ui.curl_pinned[0] = NULL;
+    frame_release(ui.curl_pinned[1]); ui.curl_pinned[1] = NULL;
+}
 void epd_reader_detach(void)
 {
+    epd_reader_neighbor_release();
     lv_draw_wait_for_finish();
     if (ui.root) lv_obj_delete(ui.root);
 }
@@ -8219,6 +8381,7 @@ void epd_reader_close(void)
     first_font_cancel();
     if (ui.session) epd_reader_save();
     epd_reader_detach();
+    neighbor_frames_clear();
     frame_release(ui.bound); frame_release(ui.ready); ui.bound = ui.ready = NULL;
     rt_enter_critical();
     epd_activity_work_t *activity = mailbox.activity; mailbox.activity = NULL;
@@ -8876,6 +9039,54 @@ const lv_image_dsc_t *epd_reader_bound_image(lv_obj_t *body)
 {
     return body && ui.root && ui.bound && !ui.bound->full_picture && lv_obj_get_parent(ui.root) == body &&
         ui.bound->appearance == ui_settings_index(UI_SETTING_READER_APPEARANCE) ? &ui.bound->image : NULL;
+}
+bool epd_reader_current_surface(lv_obj_t *body, epd_reader_page_surface_t *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!body || !ui.root || !ui.bound || lv_obj_get_parent(ui.root) != body || !ui.bound->image.data)
+        return false;
+    out->image = &ui.bound->image;
+    out->full_picture = ui.bound->full_picture;
+    out->negative = (ui.bound->appearance & UI_READER_NEGATIVE) != 0;
+    out->x = ui.bound->full_picture ? 0 : ui.bound->info.margin;
+    out->y = ui.bound->full_picture ? 0 : ui.bound->info.top;
+    return true;
+}
+bool epd_reader_neighbor_acquire(int direction, epd_reader_page_surface_t *out, bool *out_edge)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (out_edge) *out_edge = false;
+    if (!ui.bound || !ui.root || !mailbox.next_lock || !direction) return false;
+    unsigned idx = direction > 0 ? 1u : 0u;
+    if (rt_sem_take(mailbox.next_lock, rt_tick_from_millisecond(5)) != RT_EOK) return false;
+    bool match = next_page_pub.valid &&
+                 next_page_pub.session == ui.id &&
+                 next_page_pub.layout == ui.bound->layout &&
+                 cursor_equal(next_page_pub.bound_start,
+                              (document_cursor_t){ui.bound->page.start.record, ui.bound->page.start.byte});
+    view_frame_t *f = NULL;
+    if (match)
+    {
+        if (out_edge) *out_edge = next_page_pub.neighbor_edge[idx];
+        f = next_page_pub.neighbor[idx];
+        if (f && (!frame_pixels_ready(f) || !f->image.data || f->appearance != ui.bound->appearance))
+            f = NULL;
+        if (f) frame_ref(f);
+    }
+    rt_sem_release(mailbox.next_lock);
+    if (!f) return false;
+    frame_release(ui.curl_pinned[idx]);
+    ui.curl_pinned[idx] = f;
+    if (out)
+    {
+        out->image = &f->image;
+        out->full_picture = f->full_picture;
+        out->negative = (f->appearance & UI_READER_NEGATIVE) != 0;
+        out->x = f->full_picture ? 0 : f->info.margin;
+        out->y = f->full_picture ? 0 : f->info.top;
+    }
+    return true;
 }
 bool epd_reader_full_picture(void) { return ui.bound && ui.root && ui.bound->full_picture; }
 bool epd_reader_page_text(char *text, size_t capacity)

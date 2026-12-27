@@ -505,16 +505,20 @@
       "en_us": "Page turn"
     },
     "books_reader_tap_right": {
-      "zh_cn": "右手单手",
-      "en_us": "Right-hand"
+      "zh_cn": "右手",
+      "en_us": "Right"
     },
     "books_reader_tap_left": {
-      "zh_cn": "左手镜像",
-      "en_us": "Left-hand"
+      "zh_cn": "左手",
+      "en_us": "Left"
     },
     "books_reader_tap_swipe": {
-      "zh_cn": "滑动翻页",
+      "zh_cn": "滑动",
       "en_us": "Swipe"
+    },
+    "books_reader_tap_curl": {
+      "zh_cn": "翻页",
+      "en_us": "Flip"
     },
     "books_reader_key_swap": {
       "zh_cn": "实体键反转",
@@ -715,6 +719,34 @@
     "books_reader_aloud_no_text": {
       "zh_cn": "当前页无可朗读文字",
       "en_us": "No readable text found"
+    },
+    "books_reader_autoturn": {
+      "zh_cn": "自动翻页",
+      "en_us": "Auto turn"
+    },
+    "books_reader_autoturn_off": {
+      "zh_cn": "关",
+      "en_us": "Off"
+    },
+    "books_reader_autoturn_sec": {
+      "zh_cn": "%u秒",
+      "en_us": "%us"
+    },
+    "books_reader_autoturn_started": {
+      "zh_cn": "自动翻页：每 %u 秒",
+      "en_us": "Auto turn: every %us"
+    },
+    "books_reader_autoturn_stopped": {
+      "zh_cn": "已关闭自动翻页",
+      "en_us": "Auto turn off"
+    },
+    "books_reader_autoturn_eof": {
+      "zh_cn": "已到最后一页，自动翻页已停止",
+      "en_us": "Reached the last page. Auto turn stopped."
+    },
+    "books_reader_autoturn_badge": {
+      "zh_cn": "自动%u秒",
+      "en_us": "Auto %us"
     }
   }
 }

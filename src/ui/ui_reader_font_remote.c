@@ -221,7 +221,7 @@ static void resource_block_refresh(source_block_t *b)
     if (b->resource_free) remote_reclaimable += SOURCE_BLOCK_CHARGE;
 }
 #if LOCAL_BUILTIN_ENABLED
-#define HOT_GLYPH_FLOOR_BYTES (768u * 1024u)
+#define HOT_GLYPH_FLOOR_BYTES (384u * 1024u)
 #else
 #define HOT_GLYPH_FLOOR_BYTES 0u
 #endif
@@ -2497,7 +2497,7 @@ static int remote_resource_shrink(void *context, uint32_t backend, size_t reques
      * pixels above the hot floor did not satisfy pressure (e.g. contiguous
      * fragmentation or true exhaustion), evict hot pixels and then descriptors
      * so pressure always makes forward progress and fragmented heaps coalesce. */
-    if (!*released) {
+    if (!shrink_satisfied(before, *released, requested)) {
         for (glyph_t *g = oldest; g && count < 128 &&
              !shrink_satisfied(before, *released, requested); g = g->newer) {
             if (!evictable(g) || !g->allocation) continue;

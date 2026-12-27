@@ -460,7 +460,7 @@ static int font_resource_shrink(void *context, uint32_t backend, size_t requeste
     rt_mutex_take(&callback_lock, RT_WAITING_FOREVER);
     rt_mutex_take(&descriptor_lock, RT_WAITING_FOREVER);
     size_t before = context == &glyph_resource ? glyph_bytes : descriptor_bytes;
-    for (unsigned n = 0; n < 16; ++n) {
+    for (unsigned n = 0; n < 128; ++n) {
         size_t current = context == &glyph_resource ? glyph_bytes : descriptor_bytes;
         if (before - current >= requested) break;
         if (context == &glyph_resource) { if (!glyph_evict()) break; }

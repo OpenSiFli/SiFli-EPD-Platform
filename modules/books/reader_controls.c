@@ -2,6 +2,7 @@
 #include "books_prefs.h"
 #include "reader_ai.h"
 #include "reader_aloud.h"
+#include "reader_autoturn.h"
 #include "reader_marks.h"
 #include <string.h>
 #include "document/document_view.h"
@@ -22,8 +23,9 @@ enum { CLOSE=-501, TOC=-502, AI=BOOKS_MENU_AI, PROGRESS=-504, DISPLAY=-505,
        MARK_EDIT=-537,MARK_PREV=-538,MARK_NEXT=-539,MARK_SAVE=-540,MARK_DELETE=-541,MARK_JUMP=-542,
        PAGE_NOTES=-543,NOTE_PREV=-544,NOTE_NEXT=-545,ANTIALIAS=-546,ROTATE=-547,
        QUICK_MARK=-548, TONE_COOL=-549, TONE_MIXED=-550, TONE_WARM=-551,
-       TAP_RIGHT=-552, TAP_LEFT=-553, TAP_SWIPE=-554, KEY_SWAP=-555, CHROME_CYCLE=-556,
+       TAP_RIGHT=-552, TAP_LEFT=-553, TAP_SWIPE=-554, TAP_CURL=-559, KEY_SWAP=-555, CHROME_CYCLE=-556,
        SHEET_BACK=-557, QUICK_ALOUD=-558,
+       AUTOTURN_OFF=-560, AUTOTURN_5=-561, AUTOTURN_10=-562, AUTOTURN_15=-563, AUTOTURN_20=-564,
        NOTE_ROW=-730,MARK_ROW=-710,FONT_BASE=-600,TOC_BASE=-650,TOC_FOLD=-680,OPTION_BASE=-1000 };
 enum { TOC_ROWS=7, TOC_ROW_HEIGHT=96, WIDE_TOC_ROW_HEIGHT=60 };
 enum {
@@ -41,7 +43,7 @@ enum {
  * reading area above the sheet completely clean during tab switches. */
 enum {
     PORTRAIT_SHEET_COMPACT  = 260, /* y0 = 848 */
-    PORTRAIT_SHEET_STANDARD = 564, /* y0 = 544 */
+    PORTRAIT_SHEET_STANDARD = 644, /* y0 = 464 */
     PORTRAIT_SHEET_SUBLIST  = 644, /* y0 = 464 */
     PORTRAIT_SHEET_FONTS    = 668, /* y0 = 440 */
     PORTRAIT_SHEET_TOC      = 860, /* y0 = 248 */
@@ -69,6 +71,7 @@ static struct {
     unsigned displayed_appearance;
     unsigned displayed_page, displayed_pages, displayed_percent, displayed_notes;
     uint8_t displayed_light_percent;
+    uint8_t displayed_autoturn;
     frontlight_mode_t displayed_light_mode;
     bool displayed_light_enabled, displayed_light_mode_available;
     bool appearance_queued, rotate_queued, queued_landscape;
@@ -102,7 +105,7 @@ static struct {
     lv_obj_t *prog_marks_btn,*prog_notes_btn,*prog_notes_val;
     bool prog_has_notes;
     lv_obj_t *disp_light_val,*disp_light_toggle,*disp_light_slider;
-    lv_obj_t *disp_tones[3],*disp_taps[3];
+    lv_obj_t *disp_tones[3],*disp_taps[4],*disp_autoturn[BOOKS_AUTOTURN_COUNT];
     lv_obj_t *disp_touch,*disp_rotate,*disp_chrome,*disp_key_swap,*disp_refresh_btn,*disp_more_btn;
     lv_obj_t *disp_w_refresh,*disp_w_touch,*disp_w_chrome,*disp_w_key_swap,*disp_w_neg,*disp_w_aa;
     lv_obj_t *type_size_down,*type_size_val,*type_size_up,*type_font_btn;
@@ -568,6 +571,7 @@ static void reset_panel_handles(void)
     menu.disp_light_val=menu.disp_light_toggle=menu.disp_light_slider=NULL;
     memset(menu.disp_tones,0,sizeof(menu.disp_tones));
     memset(menu.disp_taps,0,sizeof(menu.disp_taps));
+    memset(menu.disp_autoturn,0,sizeof(menu.disp_autoturn));
     menu.disp_touch=menu.disp_rotate=menu.disp_chrome=menu.disp_key_swap=menu.disp_refresh_btn=menu.disp_more_btn=NULL;
     menu.disp_w_refresh=menu.disp_w_touch=menu.disp_w_chrome=menu.disp_w_key_swap=menu.disp_w_neg=menu.disp_w_aa=NULL;
     menu.type_size_down=menu.type_size_val=menu.type_size_up=menu.type_font_btn=NULL;
@@ -1129,8 +1133,13 @@ static void sync_display(void)
         choice_set_selected(menu.disp_tones[i],light.mode==tone_modes[i]);
         disable(menu.disp_tones[i],!light.mode_available);
     }
-    for(unsigned i=0;i<3;++i)
+    for(unsigned i=0;i<4;++i)
         choice_set_selected(menu.disp_taps[i],prefs->tap_zone==i);
+    static const uint8_t at_vals[BOOKS_AUTOTURN_COUNT]={0u,5u,10u,15u,20u};
+    uint8_t at_sec=books_autoturn_seconds();
+    menu.displayed_autoturn=at_sec;
+    for(unsigned i=0;i<BOOKS_AUTOTURN_COUNT;++i)
+        choice_set_selected(menu.disp_autoturn[i],at_sec==at_vals[i]);
 
     const char *cname=prefs->chrome_mode==BOOKS_CHROME_PURE?BR(chrome_pure):
                       prefs->chrome_mode==BOOKS_CHROME_FOOTER?BR(chrome_footer):BR(chrome_full);
@@ -1170,8 +1179,15 @@ static void ensure_display_pane(void)
     int span=wide?WIDE_COLUMN_WIDTH:CONTENT_WIDTH, right=wide?WIDE_RIGHT_X:0;
     const char *tones[]={BR(tone_cool),BR(tone_mixed),BR(tone_warm)};
     const int tone_acts[]={TONE_COOL,TONE_MIXED,TONE_WARM};
-    const char *taps[]={BR(tap_right),BR(tap_left),BR(tap_swipe)};
-    const int tap_acts[]={TAP_RIGHT,TAP_LEFT,TAP_SWIPE};
+    const char *taps[]={BR(tap_right),BR(tap_left),BR(tap_swipe),BR(tap_curl)};
+    const int tap_acts[]={TAP_RIGHT,TAP_LEFT,TAP_SWIPE,TAP_CURL};
+    static const uint8_t at_vals[BOOKS_AUTOTURN_COUNT]={0u,5u,10u,15u,20u};
+    static const int at_acts[BOOKS_AUTOTURN_COUNT]={AUTOTURN_OFF,AUTOTURN_5,AUTOTURN_10,AUTOTURN_15,AUTOTURN_20};
+    char at_buf[BOOKS_AUTOTURN_COUNT][16];
+    for(unsigned i=0;i<BOOKS_AUTOTURN_COUNT;++i){
+        if(!at_vals[i])snprintf(at_buf[i],sizeof(at_buf[i]),"%s",BR(autoturn_off));
+        else EPD_FMT_books_reader_autoturn_sec(at_buf[i],sizeof(at_buf[i]),(unsigned)at_vals[i]);
+    }
 
     if(wide){
         label_create(c,BR(brightness),0,0,180,ui_font_small());
@@ -1186,16 +1202,21 @@ static void ensure_display_pane(void)
         for(unsigned i=0;i<3;++i)
             menu.disp_tones[i]=choice(c,tones[i],(pw+10)*(int)i,178,pw,tone_acts[i],false);
         label_create(c,BR(tap_zone),0,246,span,ui_font_small());
-        for(unsigned i=0;i<3;++i)
-            menu.disp_taps[i]=choice(c,taps[i],(pw+10)*(int)i,278,pw,tap_acts[i],false);
+        int qw=(span-24)/4;
+        for(unsigned i=0;i<4;++i)
+            menu.disp_taps[i]=choice(c,taps[i],(qw+8)*(int)i,278,qw,tap_acts[i],false);
         row_ex(c,BR(refresh),"",0,346,span,REFRESH,&menu.disp_w_refresh);
         row_ex(c,BR(sleep),"",0,412,span,SLEEP,NULL);
         row_ex(c,BR(orientation),BR(landscape),right,0,span,ROTATE,NULL);
-        row_ex(c,BR(touch),"",right,74,span,TOUCH,&menu.disp_w_touch);
-        row_ex(c,BR(chrome),"",right,148,span,CHROME_CYCLE,&menu.disp_w_chrome);
-        row_ex(c,BR(key_swap),"",right,222,span,KEY_SWAP,&menu.disp_w_key_swap);
-        row_ex(c,BR(negative),"",right,296,span,NEGATIVE,&menu.disp_w_neg);
-        row_ex(c,BR(antialias),"",right,370,span,ANTIALIAS,&menu.disp_w_aa);
+        row_ex(c,BR(touch),"",right,64,span,TOUCH,&menu.disp_w_touch);
+        row_ex(c,BR(chrome),"",right,128,span,CHROME_CYCLE,&menu.disp_w_chrome);
+        row_ex(c,BR(key_swap),"",right,192,span,KEY_SWAP,&menu.disp_w_key_swap);
+        row_ex(c,BR(negative),"",right,256,span,NEGATIVE,&menu.disp_w_neg);
+        row_ex(c,BR(antialias),"",right,320,span,ANTIALIAS,&menu.disp_w_aa);
+        label_create(c,BR(autoturn),right,394,span,ui_font_small());
+        int aw=(span-28)/5;
+        for(unsigned i=0;i<BOOKS_AUTOTURN_COUNT;++i)
+            menu.disp_autoturn[i]=choice(c,at_buf[i],right+(aw+7)*(int)i,424,aw,at_acts[i],false);
         return;
     }
 
@@ -1213,16 +1234,22 @@ static void ensure_display_pane(void)
         menu.disp_tones[i]=choice(c,tones[i],118+(tw+10)*(int)i,112,tw,tone_acts[i],false);
 
     label_create(c,BR(tap_zone),0,188,116,ui_font_small());
-    for(unsigned i=0;i<3;++i)
-        menu.disp_taps[i]=choice(c,taps[i],118+(tw+10)*(int)i,182,tw,tap_acts[i],false);
+    int qw=(span-118-24)/4;
+    for(unsigned i=0;i<4;++i)
+        menu.disp_taps[i]=choice(c,taps[i],118+(qw+8)*(int)i,182,qw,tap_acts[i],false);
+
+    label_create(c,BR(autoturn),0,258,116,ui_font_small());
+    int aw=(span-118-32)/5;
+    for(unsigned i=0;i<BOOKS_AUTOTURN_COUNT;++i)
+        menu.disp_autoturn[i]=choice(c,at_buf[i],118+(aw+8)*(int)i,252,aw,at_acts[i],false);
 
     int half=(span-12)/2;
-    menu.disp_touch=choice(c,"",0,254,half,TOUCH,false);
-    menu.disp_rotate=choice(c,"",half+12,254,half,ROTATE,false);
-    menu.disp_chrome=choice(c,"",0,322,half,CHROME_CYCLE,false);
-    menu.disp_key_swap=choice(c,"",half+12,322,half,KEY_SWAP,false);
-    menu.disp_refresh_btn=choice(c,"",0,390,half,REFRESH,false);
-    menu.disp_more_btn=choice(c,BR(more),half+12,390,half,SLEEP,false);
+    menu.disp_touch=choice(c,"",0,324,half,TOUCH,false);
+    menu.disp_rotate=choice(c,"",half+12,324,half,ROTATE,false);
+    menu.disp_chrome=choice(c,"",0,392,half,CHROME_CYCLE,false);
+    menu.disp_key_swap=choice(c,"",half+12,392,half,KEY_SWAP,false);
+    menu.disp_refresh_btn=choice(c,"",0,460,half,REFRESH,false);
+    menu.disp_more_btn=choice(c,BR(more),half+12,460,half,SLEEP,false);
 }
 
 static void build_options(void)
@@ -1864,7 +1891,8 @@ void books_menu_process(void)
             if(menu.displayed_light_percent!=light.committed_percent ||
                menu.displayed_light_mode!=light.mode ||
                menu.displayed_light_enabled!=light_enabled ||
-               menu.displayed_light_mode_available!=light.mode_available)
+               menu.displayed_light_mode_available!=light.mode_available ||
+               menu.displayed_autoturn!=books_autoturn_seconds())
                 menu.dirty=true;
         }
     }
@@ -2084,10 +2112,18 @@ bool books_menu_action(int target)
         else menu.dirty=true;
         return true;
     }
-    if(target==TAP_RIGHT || target==TAP_LEFT || target==TAP_SWIPE){
-        uint8_t z=target==TAP_LEFT?BOOKS_TAP_LEFT:target==TAP_SWIPE?BOOKS_TAP_SWIPE:BOOKS_TAP_RIGHT;
+    if(target==TAP_RIGHT || target==TAP_LEFT || target==TAP_SWIPE || target==TAP_CURL){
+        uint8_t z=target==TAP_LEFT?BOOKS_TAP_LEFT:target==TAP_SWIPE?BOOKS_TAP_SWIPE:target==TAP_CURL?BOOKS_TAP_CURL:BOOKS_TAP_RIGHT;
         books_prefs_set_tap_zone(z);
         menu.dirty=true;
+        return true;
+    }
+    if(target<=AUTOTURN_OFF && target>=AUTOTURN_20){
+        static const uint8_t at_vals[BOOKS_AUTOTURN_COUNT]={0u,5u,10u,15u,20u};
+        unsigned idx=(unsigned)(AUTOTURN_OFF-target);
+        books_autoturn_set(at_vals[idx],true);
+        menu.dirty=true;
+        sync_aloud_btn();
         return true;
     }
     if(target==KEY_SWAP){

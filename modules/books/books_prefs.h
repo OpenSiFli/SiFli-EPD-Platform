@@ -23,7 +23,8 @@ enum {
 enum {
     BOOKS_TAP_RIGHT = 0, /* Tap turn: Right-hand ergonomic (Left 28% Prev / Center Menu / Right & Bottom Next; no horizontal swipe) */
     BOOKS_TAP_LEFT  = 1, /* Tap turn: Left-hand mirror (no horizontal swipe) */
-    BOOKS_TAP_SWIPE = 2  /* Swipe turn: Horizontal swipe only (center tap still opens menu; no edge tap) */
+    BOOKS_TAP_SWIPE = 2, /* Swipe turn: Horizontal swipe only (center tap still opens menu; no edge tap) */
+    BOOKS_TAP_CURL  = 3  /* Flat Page Lift: 2D 1:1 finger-following book page lift (no curl) */
 };
 
 enum {

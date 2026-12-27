@@ -7,6 +7,7 @@
 #include "books_prefs.h"
 #include "reader_controls.h"
 #include "reader_aloud.h"
+#include "reader_autoturn.h"
 #include "reader_marks.h"
 #include "reader_ai.h"
 #include "../common/reader/reader_ui_layout.h"
@@ -223,6 +224,7 @@ static bool page_input_move(const epd_input_event_t *events, unsigned count)
             if (movement > UI_READER_PAGE_MAX) movement = UI_READER_PAGE_MAX;
         }
         if (movement) {
+            books_autoturn_reset();
             if (!books_aloud_turn((int)movement)) ui_reader_turn((int)movement);
         }
         return true;
