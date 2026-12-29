@@ -4,6 +4,7 @@
 #include "books_prefs.h"
 #include "reader_controls.h"
 #include "reader_curl.h"
+#include "reader_vscroll.h"
 #include "reader_aloud.h"
 #include "reader_autoturn.h"
 #include "src/widgets/image/lv_image_private.h"
@@ -381,7 +382,8 @@ static void reader_submit_poll(bool idle)
 void bookshelf_start(lv_obj_t *screen)
 {
     current->bookshelf_first = saved_bookshelf_first;
-    if (!reader_session && (!ui_bookshelf_storage_ready() || books_storage_revision != storage_revision()))
+    if (!reader_session && !books_content_launch_pending() &&
+        (!ui_bookshelf_storage_ready() || books_storage_revision != storage_revision()))
     {
         ui_bookshelf_refresh();
         books_storage_revision = storage_revision();
@@ -391,7 +393,8 @@ void bookshelf_start(lv_obj_t *screen)
 
 void bookshelf_resume(void)
 {
-    if (!reader_session && books_storage_revision != storage_revision())
+    if (!reader_session && !books_content_launch_pending() &&
+        (!ui_bookshelf_storage_ready() || books_storage_revision != storage_revision()))
     {
         ui_bookshelf_refresh();
         books_storage_revision = storage_revision();
@@ -401,7 +404,7 @@ void bookshelf_resume(void)
         (!ui_bookshelf_storage_ready() ||
          !ui_bookshelf_covers_ready(current->bookshelf_first, psize)))
         epd_app_defer_first_frame(current->screen, true);
-    if (reader_session && !reader_page_live && books_service)
+    if (((reader_session && !reader_page_live) || books_content_launch_pending()) && books_service)
         epd_service_ui_request(books_service, 0);
     bookshelf_update(false);
 }
@@ -477,6 +480,7 @@ void reader_foreground(void)
 void reader_pause(void)
 {
     reader_curl_cancel(false);
+    reader_vscroll_cancel(false);
     epd_app_defer_first_frame(current->screen, false);
     books_aloud_stop();
     books_autoturn_stop(false);
@@ -489,7 +493,7 @@ void reader_pause(void)
     reader_resume_pending = current->reader_rotate_pending = false;
     if (reader_session) {
         if (reader_viewport_matches()) ui_reader_cache_entry(current->reader_body);
-        if (!current->reader_rotating) ui_reader_cancel_pending();
+        if (!current->reader_rotating && ui_reader_waiting()) ui_reader_cancel_pending();
         current->reader_confirm_pending = false;
         reader_save_position();
         ui_bookshelf_save_soon();
@@ -500,6 +504,7 @@ void reader_pause(void)
 void reader_stop(void)
 {
     reader_curl_cancel(false);
+    reader_vscroll_cancel(false);
     epd_app_reader_landscape(current->screen, false);
     reader_entry_unwatch();
     epd_app_defer_first_frame(current->screen, false);
@@ -528,6 +533,7 @@ bool reader_action(int *request, bool *opened)
     if (*request == READER_PREVIOUS || *request == READER_NEXT) {
         if (!current->reader_panel) {
             reader_curl_cancel(false);
+            reader_vscroll_cancel(true);
             books_autoturn_reset();
             int dir = *request == READER_PREVIOUS ? -1 : 1;
             if (!books_aloud_turn(dir)) ui_reader_turn(dir);
@@ -805,6 +811,8 @@ static void reader_rotate(void)
         return;
     }
     books_prefs_set_landscape(wide);
+    reader_curl_cancel(false);
+    reader_vscroll_cancel(false);
     current->reader_rotating = true;
     current->reader_has_content = false;
     reader_view_touch_reset(&reader_gesture);
@@ -1408,10 +1416,53 @@ static bool reader_footer_render(void)
     return updated;
 }
 
+static bool reader_vscroll_chrome_dirty;
+
+static bool label_text_differs(lv_obj_t *label, const char *text)
+{
+    if (!label) return false;
+    const char *cur = lv_label_get_text(label);
+    return strcmp(cur ? cur : "", text ? text : "") != 0;
+}
+
 void reader_footer_refresh(void)
 {
-    if (current && current->id == UI_PAGE_READER)
+    if (!current || current->id != UI_PAGE_READER) return;
+    if (reader_vscroll_suppress_body_inv())
+    {
+        char prev_footer[96] = {0};
+        if (current->reader_footer)
+        {
+            const char *t = lv_label_get_text(current->reader_footer);
+            if (t) snprintf(prev_footer, sizeof(prev_footer), "%s", t);
+        }
+        lv_display_t *disp = lv_display_get_default();
+        if (disp) lv_display_enable_invalidation(disp, false);
         reader_footer_render();
+        if (current->reader_footer) lv_obj_update_layout(current->reader_footer);
+        if (disp) lv_display_enable_invalidation(disp, true);
+        if (label_text_differs(current->reader_footer, prev_footer))
+            reader_vscroll_chrome_dirty = true;
+        return;
+    }
+    reader_footer_render();
+}
+
+void reader_vscroll_flush_chrome(void)
+{
+    if (!reader_vscroll_chrome_dirty) return;
+    reader_vscroll_chrome_dirty = false;
+    if (!current || !current->foreground || current->id != UI_PAGE_READER) return;
+    epd_app_status_begin();
+    if (current->reader_title) lv_obj_invalidate(current->reader_title);
+    if (current->reader_chapter) lv_obj_invalidate(current->reader_chapter);
+    if (current->reader_progress)
+    {
+        lv_obj_t *track = lv_obj_get_parent(current->reader_progress);
+        if (track) lv_obj_invalidate(track);
+    }
+    if (current->reader_footer) lv_obj_invalidate(current->reader_footer);
+    epd_app_status_end();
 }
 
 static void reader_render(void)
@@ -1432,13 +1483,23 @@ static void reader_render(void)
     else current->reader_loading = current->reader_loading_shown = false;
     if (current->reader_title && reading->title) text_update(current->reader_title, reading->title);
     reader_status_render();
+    bool vscroll_quiet = reader_vscroll_suppress_body_inv();
     if (document_view_active() || ui_reader_preview_active())
     {
-        if (reader_bind_body()) {
+        lv_display_t *inv_disp = vscroll_quiet ? lv_display_get_default() : NULL;
+        if (inv_disp) lv_display_enable_invalidation(inv_disp, false);
+        bool bound = reader_bind_body();
+        if (bound) {
             current->reader_rotating = false;
             text_update(current->reader_body, "");
             if (ui_reader_preview_active()) current->reader_has_content = true;
+            /* Resolve ui.root / ui.bitmap layout BEFORE re-enabling invalidation so
+             * LVGL does not invalidate the whole body when vscroll closes the pipe! */
+            if (inv_disp) lv_obj_update_layout(current->reader_body);
         }
+        if (inv_disp) lv_display_enable_invalidation(inv_disp, true);
+        if (bound)
+            reader_vscroll_on_page_bound();
         else if (!reading->ready && !reading->error[0] && current->reader_loading_shown && !current->reader_has_content)
             text_update(current->reader_body, epd_get_str(reader_preparing));
     }
@@ -1451,6 +1512,27 @@ static void reader_render(void)
     {
         text_update(current->reader_body, reading->text[0] ? reading->text : epd_get_str(reader_empty));
     }
+    lv_display_t *chrome_inv_disp = vscroll_quiet ? lv_display_get_default() : NULL;
+    char prev_chapter[256] = {0};
+    char prev_footer[96] = {0};
+    int32_t prev_prog_w = current->reader_progress ? lv_obj_get_width(current->reader_progress) : 0;
+    bool prev_prog_hidden = current->reader_progress ? lv_obj_has_flag(current->reader_progress, LV_OBJ_FLAG_HIDDEN) : true;
+    if (chrome_inv_disp)
+    {
+        if (current->reader_chapter)
+        {
+            const char *t = lv_label_get_text(current->reader_chapter);
+            if (t) snprintf(prev_chapter, sizeof(prev_chapter), "%s", t);
+        }
+        if (current->reader_footer)
+        {
+            const char *t = lv_label_get_text(current->reader_footer);
+            if (t) snprintf(prev_footer, sizeof(prev_footer), "%s", t);
+        }
+        lv_display_enable_invalidation(chrome_inv_disp, false);
+    }
+    else if (vscroll_quiet)
+        epd_app_status_begin();
     if (current->reader_chapter) {
         char chapter[256] = {0};
         bool named = document_view_active() && epd_reader_chapter_title(chapter, sizeof(chapter), NULL);
@@ -1468,6 +1550,22 @@ static void reader_render(void)
         if (lv_obj_get_width(current->reader_progress) != width) lv_obj_set_width(current->reader_progress, width);
     }
     reader_footer_render();
+    if (chrome_inv_disp)
+    {
+        if (current->reader_title) lv_obj_update_layout(current->reader_title);
+        if (current->reader_chapter) lv_obj_update_layout(current->reader_chapter);
+        if (current->reader_footer) lv_obj_update_layout(current->reader_footer);
+        lv_display_enable_invalidation(chrome_inv_disp, true);
+        bool prog_changed = current->reader_progress &&
+            (lv_obj_get_width(current->reader_progress) != prev_prog_w ||
+             lv_obj_has_flag(current->reader_progress, LV_OBJ_FLAG_HIDDEN) != prev_prog_hidden);
+        if (prog_changed ||
+            label_text_differs(current->reader_chapter, prev_chapter) ||
+            label_text_differs(current->reader_footer, prev_footer))
+            reader_vscroll_chrome_dirty = true;
+    }
+    else if (vscroll_quiet)
+        epd_app_status_end();
     current->reader_revision = reading->revision;
     if (submit_trace.active) {
         uint32_t render_ms = lv_tick_elaps(render_started);
@@ -1529,6 +1627,15 @@ static void reader_update(void)
     }
 }
 
+void reader_pipe_commit_bind(void)
+{
+    if (epd_app_direct_pipe_active())
+    {
+        ui_reader_step(8, true, true);
+        reader_update();
+    }
+}
+
 static void reader_curl_commit_cb(int dir, void *user)
 {
     (void)user;
@@ -1539,11 +1646,7 @@ static void reader_curl_commit_cb(int dir, void *user)
      * Immediately bind the already-ready neighbor so rdview begins pre-rendering
      * the NEXT +1 neighbor in <2 ms instead of waiting for a later service tick. */
     if (!books_aloud_turn(dir)) ui_reader_turn(dir);
-    if (epd_app_direct_pipe_active())
-    {
-        ui_reader_step(8, true, true);
-        reader_update();
-    }
+    reader_pipe_commit_bind();
     if (books_service) epd_service_ui_request(books_service, 0);
 }
 
@@ -1560,11 +1663,12 @@ static void reader_touch_event(lv_event_t *event)
         !ui_settings_enabled(UI_SETTING_TOUCH))
     {
         reader_curl_cancel(false);
+        reader_vscroll_cancel(false);
         reader_view_touch_reset(&reader_gesture);
         return;
     }
     lv_event_code_t code = lv_event_get_code(event);
-    lv_indev_t *input = lv_event_get_indev(event);
+    lv_indev_t *input = (code == LV_EVENT_INDEV_RESET) ? NULL : lv_event_get_indev(event);
     lv_point_t point = {0};
     if (input) lv_indev_get_point(input, &point);
     reader_touch_phase_t phase = code == LV_EVENT_PRESSED ? READER_TOUCH_DOWN :
@@ -1581,17 +1685,30 @@ static void reader_touch_event(lv_event_t *event)
             return;
         }
     }
+    else if (tap_zone == BOOKS_TAP_VSCROLL && books_reader_touch_enabled())
+    {
+        if (reader_vscroll_handle_touch(current->screen, current->reader_body,
+                                        (int)phase, point.x, point.y,
+                                        reader_curl_commit_cb, NULL))
+        {
+            if (phase != READER_TOUCH_CANCEL) books_autoturn_reset();
+            reader_view_touch_reset(&reader_gesture);
+            return;
+        }
+    }
     reader_touch_action_t action = books_gesture_update_ex(&reader_gesture, phase, point.x, point.y,
         lv_obj_get_width(current->screen), lv_obj_get_height(current->screen),
         tap_zone, books_reader_touch_enabled());
     if (action == READER_TOUCH_SETTINGS)
     {
         reader_curl_cancel(false);
+        reader_vscroll_cancel(true);
         reader_panel_open();
     }
     else if (action == READER_TOUCH_AI)
     {
         reader_curl_cancel(false);
+        reader_vscroll_cancel(true);
         pending_page = BOOKS_MENU_AI;
         epd_service_ui_request(books_service, 0);
     }
@@ -1607,6 +1724,14 @@ static void reader_touch_event(lv_event_t *event)
             /* Neighbor not yet rendered: close any hot keep-alive pipe cleanly so
              * the normal reader turn runs immediately without blank-screen flash. */
             reader_curl_cancel(false);
+        }
+        else if (tap_zone == BOOKS_TAP_VSCROLL && phase == READER_TOUCH_UP)
+        {
+            int dir = action == READER_TOUCH_PREVIOUS ? -1 : 1;
+            if (reader_vscroll_animate_step(current->screen, current->reader_body,
+                                            dir, reader_curl_commit_cb, NULL))
+                return;
+            reader_vscroll_cancel(true);
         }
         /* A page turn can replace the link widgets while the finger is still down. */
         if (phase == READER_TOUCH_MOVE && input) lv_indev_wait_release(input);
@@ -1635,6 +1760,7 @@ static void reader_create(lv_obj_t *screen)
     lv_obj_set_style_text_color(current->reader_body, lv_color_black(), 0);
     lv_obj_add_flag(current->reader_body, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK);
     lv_obj_add_event_cb(current->reader_body, reader_touch_event, LV_EVENT_ALL, NULL);
+    lv_obj_add_event_cb(current->reader_body, reader_vscroll_on_body_draw, LV_EVENT_DRAW_MAIN_BEGIN, NULL);
     /* Also accept touches in the left/right page margins so bezel-edge page curl grabs work. */
     lv_obj_add_flag(screen, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK);
     lv_obj_add_event_cb(screen, reader_touch_event, LV_EVENT_ALL, NULL);
@@ -1674,6 +1800,7 @@ static void reader_panel_close(void) { books_menu_close(); }
 static void reader_panel_open(void)
 {
     reader_curl_cancel(false);
+    reader_vscroll_cancel(true);
     books_menu_open();
 }
 

@@ -32,6 +32,12 @@ void epd_app_direct_pipe_stroke(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
                                 uint16_t radius, bool want_white,
                                 int32_t clip_x0, int32_t clip_y0,
                                 int32_t clip_x1, int32_t clip_y1);
+uint32_t epd_app_direct_pipe_vscroll(uint16_t vx, uint16_t vy,
+                                     uint16_t vw, uint16_t vh,
+                                     const uint64_t *strip_bits,
+                                     uint16_t strip_w,
+                                     uint16_t ring_words,
+                                     int32_t scroll_y);
 void epd_app_direct_pipe_commit(void);
 void epd_app_direct_pipe_end(lv_obj_t *screen, bool settle);
 
@@ -50,7 +56,10 @@ static bool prepare_enabled;
 static bool pipe_allow, pipe_on, pipe_aborting, pipe_abort_async, pipe_drop_after_first_chunk;
 static bool pipe_dither_on;
 static uint8_t pipe_last_b, pipe_last_w, pipe_last_pre;
-static unsigned pipe_commits, pipe_ends, pipe_chunks, pipe_strokes, pipe_clear_polish_calls;
+static unsigned pipe_commits, pipe_ends, pipe_chunks, pipe_strokes, pipe_vscrolls, pipe_vshifts, pipe_clear_polish_calls;
+static uint32_t pipe_l8_pixels;
+static uint16_t vshift_last_vx, vshift_last_vy, vshift_last_vw, vshift_last_vh;
+static int32_t vshift_last_dy;
 static unsigned pending_chunks, discarded_frames;
 static uint32_t last_rail_keepalive;
 static EpdDrawMode last_mode;
@@ -179,12 +188,15 @@ bool epd_display_pipe_begin(uint8_t drive_b, uint8_t drive_w, uint8_t pre_b)
 }
 bool epd_display_pipe_active(void) { return pipe_on; }
 void epd_display_pipe_set_dither(bool enable) { if (pipe_on) pipe_dither_on = enable; }
+void epd_display_pipe_set_continuous(bool enable) { (void)enable; }
+void epd_display_pipe_set_dc_balanced(bool enable) { (void)enable; }
 void epd_display_pipe_l8_portrait(const uint8_t *pixels, uint32_t stride,
                                   uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
     CHECK(pixels && stride && x0 <= x1 && y0 <= y1);
     if (!pipe_on) return;
     ++pipe_chunks;
+    pipe_l8_pixels += (uint32_t)(x1 - x0 + 1u) * (uint32_t)(y1 - y0 + 1u);
     if (pipe_drop_after_first_chunk) { pipe_on = false; pipe_drop_after_first_chunk = false; }
 }
 void epd_display_pipe_l8_landscape(const uint8_t *pixels, uint32_t stride,
@@ -228,6 +240,32 @@ uint32_t epd_display_pipe_curl_frame(bool landscape, uint16_t canvas_x, uint16_t
     if (!pipe_on) return 0u;
     ++pipe_chunks;
     return 1u;
+}
+uint32_t epd_display_pipe_vscroll_portrait(uint16_t vx, uint16_t vy,
+                                           uint16_t vw, uint16_t vh,
+                                           const uint64_t *strip_bits,
+                                           uint16_t strip_w,
+                                           uint16_t ring_words,
+                                           int32_t scroll_y)
+{
+    (void)vx; (void)vy; (void)vw; (void)vh;
+    (void)strip_bits; (void)strip_w; (void)ring_words; (void)scroll_y;
+    if (!pipe_on) return 0u;
+    ++pipe_vscrolls;
+    return 1u;
+}
+bool epd_display_pipe_vshift_portrait(uint16_t vx, uint16_t vy,
+                                      uint16_t vw, uint16_t vh,
+                                      int32_t delta_y)
+{
+    if (!pipe_on || vw == 0u || vh == 0u || delta_y == 0) return false;
+    ++pipe_vshifts;
+    vshift_last_vx = vx;
+    vshift_last_vy = vy;
+    vshift_last_vw = vw;
+    vshift_last_vh = vh;
+    vshift_last_dy = delta_y;
+    return true;
 }
 #endif
 void epd_display_pipe_commit(void)
@@ -278,10 +316,11 @@ static void refresh_event(lv_event_t *event)
     (void)event;
     ++refresh_starts;
 }
+static lv_point_t pointer_pt = {30, 12};
 static void read_pointer(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
-    data->point = (lv_point_t){30, 12};
+    data->point = pointer_pt;
     data->state = pointer_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 static void tick(unsigned milliseconds)
@@ -903,13 +942,16 @@ int main(int argc, char **argv)
         dirty();
         lv_refr_now(display);
         CHECK(frames == prev_frames && pipe_commits == prev_commits);
-        /* Direct blit + stroke + commit go straight through to driver. */
+        /* Direct blit + stroke + vscroll + commit go straight through to driver. */
         uint8_t band[16 * 8];
         memset(band, 180, sizeof(band));
+        uint64_t ring[16 * 2];
+        memset(ring, 0xff, sizeof(ring));
         epd_app_direct_pipe_blit_l8(band, 16, 0, 0, 15, 7);
         epd_app_direct_pipe_stroke(4, 4, 20, 12, 2, false, 0, 0, 79, 95);
+        CHECK(epd_app_direct_pipe_vscroll(0, 0, 16, 16, ring, 16, 2, 0) == 1u);
         epd_app_direct_pipe_commit();
-        CHECK(pipe_chunks == 1 && pipe_strokes == 1 && pipe_commits == prev_commits + 1);
+        CHECK(pipe_chunks == 1 && pipe_strokes == 1 && pipe_vscrolls == 1 && pipe_commits == prev_commits + 1);
         /* End with settle=true schedules a crisp 16-gray landing redraw and honors NO_POLISH. */
         epd_app_direct_pipe_end(screen, true);
         CHECK(!epd_app_direct_pipe_active() && !pipe_on &&
@@ -947,11 +989,20 @@ int main(int argc, char **argv)
         CHECK(frames == prev_frames + 2 && pipe_commits == kb_commits_before);
         /* End with settle=false (e.g. Books page curl handing off to next page) does NOT force redraw. */
         CHECK(epd_app_direct_pipe_begin(screen, EPD_PIPE_FLAG_TURBO));
-        CHECK(epd_app_direct_pipe_active() && !pipe_dither_on);
+        CHECK(epd_app_direct_pipe_active() && !pipe_dither_on && last_rail_keepalive == 1250u);
+        /* Switching an active pipe to NO_KEEPALIVE immediately drops HV rail keepalive to 0 ms. */
+        CHECK(epd_app_direct_pipe_begin(screen, EPD_PIPE_FLAG_TURBO | EPD_PIPE_FLAG_NO_KEEPALIVE));
+        CHECK(last_rail_keepalive == 0u);
         epd_app_direct_pipe_end(screen, false);
-        CHECK(!epd_app_direct_pipe_active() && !pipe_on);
+        CHECK(!epd_app_direct_pipe_active() && !pipe_on && last_rail_keepalive == 0u);
         tick(5);
         CHECK(frames == prev_frames + 2);
+        /* Starting fresh with NO_KEEPALIVE (auto-page-turn) uses 0 ms rail keepalive end-to-end. */
+        CHECK(epd_app_direct_pipe_begin(screen, EPD_PIPE_FLAG_TURBO | EPD_PIPE_FLAG_DITHER |
+                                                EPD_PIPE_FLAG_NO_POLISH | EPD_PIPE_FLAG_NO_KEEPALIVE));
+        CHECK(epd_app_direct_pipe_active() && last_rail_keepalive == 0u);
+        epd_app_direct_pipe_end(screen, false);
+        CHECK(!epd_app_direct_pipe_active() && !pipe_on && last_rail_keepalive == 0u);
         /* End with SETTLE_GL16 forces zero-black-flash PARTIAL (GL16_FAST) even when content dirtied,
          * and quantizes the landing frame to the pipe's 1-bit ink (clamp-only, no re-render flash). */
         unsigned prev_bin_sets = prepare_binary_sets;
@@ -987,6 +1038,153 @@ int main(int argc, char **argv)
               lv_display_get_refr_timer(display)->period == 16);
         expect_prompt(2);
         complete();
+    } else if (!strcmp(name, "scroll_pipe_frame0_prepared")) {
+        /* Dragging any scrollable LVGL container must activate the 85.4 Hz scroll
+         * pipe on Frame 0 (inside lv_obj_scroll_by_raw invalidation), with ZERO
+         * ~350-450 ms GL16_FAST stall frame on the first scroll pixel! */
+        pipe_allow = true;
+        lv_obj_t *box = lv_obj_create(screen);
+        lv_obj_set_pos(box, 0, 30);
+        lv_obj_set_size(box, WIDTH, HEIGHT - 30);
+        lv_obj_add_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_scroll_dir(box, LV_DIR_VER);
+        lv_obj_t *tall = lv_obj_create(box);
+        lv_obj_set_size(tall, WIDTH - 4, 400);
+        lv_obj_update_layout(screen);
+        tick(5);
+        complete();
+        unsigned base_frames = frames;
+        unsigned base_commits = pipe_commits;
+
+        /* Press inside scrollable box, then drag 20 px up in ONE step (crossing
+         * LVGL's 10 px scroll_limit immediately). */
+        pointer_pt = (lv_point_t){40, 70};
+        pointer_down = true;
+        lv_indev_read(pointer);
+        CHECK(!pipe_on);
+
+        pointer_pt = (lv_point_t){40, 50};
+        lv_indev_read(pointer);
+        /* Pipe MUST already be open on Frame 0 with 11B/26W/0pre before any refresh timer fires! */
+        CHECK(pipe_on && frames == base_frames &&
+              pipe_last_b == 11u && pipe_last_w == 26u && pipe_last_pre == 0u);
+        tick(20);
+        /* Frame 0 must go straight through the pipe, ZERO GL16 frame submitted! */
+        CHECK(pipe_on && frames == base_frames && pipe_commits > base_commits);
+
+        pointer_down = false;
+        lv_indev_read(pointer);
+        /* After coasting & 260 ms warm settle window, scroll pipe closes cleanly
+         * with ZERO post-stop GL16 settle flash. */
+        tick(1000);
+        CHECK(!pipe_on && frames == base_frames);
+        lv_obj_delete(box);
+    } else if (!strcmp(name, "scroll_vshift_prepared")) {
+        /* OS-wide vertical scroll hardware blit-shift (Notes LIST style: transparent
+         * scrollable over solid backdrop + bottom floating dock):
+         * 1) Frame 0 shifts unobscured interior strictly above floating dock, cutting
+         *    LVGL/EPIC pixel fill to only the exposed edge strip + dock area.
+         * 2) Subsequent UP & DOWN drags shift cleanly in both directions.
+         * 3) Mid-viewport modal overlay cleanly falls back to full LVGL draw.
+         * 4) Deleting scroll_obj during the 260 ms warm settle window releases scroll_pipe
+         *    immediately so the new view renders in full GL16 (AUTO). */
+        pipe_allow = true;
+        lv_display_set_resolution(display, 500, 600);
+        lv_obj_t *scr = lv_obj_create(NULL);
+        lv_obj_set_style_bg_color(scr, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+        lv_obj_t *bg = lv_obj_create(scr);
+        lv_obj_set_pos(bg, 0, 0);
+        lv_obj_set_size(bg, 500, 600);
+        lv_obj_set_style_bg_color(bg, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(bg, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bg, 0, 0);
+        lv_obj_set_style_radius(bg, 0, 0);
+        lv_obj_remove_flag(bg, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *list = lv_obj_create(scr);
+        lv_obj_set_pos(list, 20, 100);
+        lv_obj_set_size(list, 460, 490);
+        lv_obj_set_style_bg_opa(list, 0, 0);
+        lv_obj_set_style_border_width(list, 0, 0);
+        lv_obj_set_style_pad_all(list, 0, 0);
+        lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_scroll_dir(list, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_t *content = lv_obj_create(list);
+        lv_obj_set_pos(content, 0, 0);
+        lv_obj_set_size(content, 460, 1400);
+        lv_obj_remove_flag(content, LV_OBJ_FLAG_CLICKABLE);
+
+        /* Bottom floating dock overlapping y=530..585 of list (y=100..589). */
+        lv_obj_t *dock = lv_obj_create(scr);
+        lv_obj_set_pos(dock, 220, 530);
+        lv_obj_set_size(dock, 260, 56);
+        lv_obj_set_style_bg_color(dock, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(dock, LV_OPA_COVER, 0);
+
+        lv_screen_load(scr);
+        lifecycle(scr, GUI_APP_MSG_ONRESUME);
+        lv_obj_update_layout(scr);
+        tick(5);
+        complete();
+        unsigned base_frames = frames;
+        pipe_vshifts = 0;
+        pipe_l8_pixels = 0;
+
+        /* Press + drag UP 24 px -> vshift MUST trigger on Frame 0 strictly above dock! */
+        pointer_pt = (lv_point_t){200, 300};
+        pointer_down = true;
+        lv_indev_read(pointer);
+        pointer_pt = (lv_point_t){200, 276};
+        lv_indev_read(pointer);
+        tick(16);
+        CHECK(pipe_on && frames == base_frames && pipe_vshifts == 1u);
+        CHECK(vshift_last_vx == 20u && vshift_last_vy == 100u &&
+              vshift_last_vw == 460u && vshift_last_vy + vshift_last_vh <= 530u &&
+              vshift_last_dy < 0);
+        /* Remaining LVGL pixel fill MUST be tiny compared to full 460x490 (225,400 px)! */
+        CHECK(pipe_l8_pixels > 0u && pipe_l8_pixels < 60000u);
+
+        /* Continue dragging UP 20 px, then DOWN 16 px. */
+        pipe_l8_pixels = 0;
+        pointer_pt = (lv_point_t){200, 256};
+        lv_indev_read(pointer);
+        tick(16);
+        CHECK(pipe_vshifts == 2u && vshift_last_dy == -20 && pipe_l8_pixels < 60000u);
+
+        pipe_l8_pixels = 0;
+        pointer_pt = (lv_point_t){200, 272};
+        lv_indev_read(pointer);
+        tick(16);
+        CHECK(pipe_vshifts == 3u && vshift_last_dy == +16 && pipe_l8_pixels < 60000u);
+
+        /* Mid-viewport overlay cleanly declines vshift and falls back to full LVGL draw. */
+        lv_obj_t *modal = lv_obj_create(scr);
+        lv_obj_set_pos(modal, 100, 260);
+        lv_obj_set_size(modal, 300, 120);
+        lv_obj_set_style_bg_opa(modal, LV_OPA_COVER, 0);
+        lv_obj_update_layout(scr);
+        pointer_pt = (lv_point_t){200, 252};
+        lv_indev_read(pointer);
+        tick(16);
+        CHECK(pipe_vshifts == 3u);
+        lv_obj_delete(modal);
+
+        /* Release finger, then delete list during 260 ms warm settle window:
+         * scroll_pipe must release immediately so new screen content uses GL16 AUTO! */
+        pointer_down = false;
+        lv_indev_read(pointer);
+        CHECK(pipe_on);
+        lv_obj_delete(list);
+        lv_obj_invalidate(scr);
+        pipe_on = false; /* async stop completes */
+        tick(20);
+        CHECK(frames == base_frames + 1u && last_mode == EPD_DRAW_MODE_AUTO);
+        complete();
+        lv_screen_load(screen);
+        lv_obj_delete(scr);
+        lv_display_set_resolution(display, WIDTH, HEIGHT);
     } else if (!strcmp(name, "one_shot")) {
         dirty();
         for (unsigned i = 0; i < 20; ++i) epd_refresh_process();

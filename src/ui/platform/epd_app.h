@@ -20,6 +20,8 @@ extern "C" {
 #include "platform/epd_cold_state.h"
 #include "platform/epd_cold_budget.h"
 #include "platform/epd_cold_runtime.h"
+#include "platform/epd_gpu_l8.h"
+#include "services/epd_usb_cdc.h"
 #include "epd_widget.h"
 #ifdef __cplusplus
 }
@@ -129,16 +131,26 @@ void epd_app_header_refresh(lv_obj_t *screen);
 /* UI thread. Normal pages declare a header; immersive pages draw beneath it.
  * A top-edge pull opens notifications on the left or controls on the right. */
 void epd_app_set_immersive(lv_obj_t *screen, bool immersive);
-/* UI thread. Landscape belongs to the active reading screen; system overlays
+/* UI thread. Landscape belongs to the active screen; system overlays
  * temporarily stay portrait. False reports an unsupported request. */
 bool epd_app_reader_landscape(lv_obj_t *screen, bool enabled);
+bool epd_app_screen_landscape(lv_obj_t *screen, bool enabled);
+/* Generic on-demand USB CDC-ACM stream transport for dynamic apps. */
+epd_usb_cdc_t epd_app_usb_cdc_open(epd_usb_cdc_cb_t cb, void *user);
+void          epd_app_usb_cdc_close(epd_usb_cdc_t handle);
+bool          epd_app_usb_cdc_connected(epd_usb_cdc_t handle);
+int           epd_app_usb_cdc_read(epd_usb_cdc_t handle, void *buf, size_t cap);
+int           epd_app_usb_cdc_write(epd_usb_cdc_t handle, const void *data, size_t len, uint32_t timeout_ms);
 /* Pipe mode flags for epd_app_animation_begin_ex() and epd_app_direct_pipe_begin(). */
 #ifndef EPD_PIPE_FLAG_TURBO
 #define EPD_PIPE_FLAG_TURBO     (1u << 0) /* Fast zero-DC pipe (6B/10W+4pre) for 3D curl & scroll */
 #define EPD_PIPE_FLAG_DITHER    (1u << 1) /* Screen-locked 8x8 Bayer ordered dithering */
 #define EPD_PIPE_FLAG_NO_SETTLE   (1u << 2) /* Skip automatic 16-gray settle redraw on end */
-#define EPD_PIPE_FLAG_NO_POLISH   (1u << 3) /* Suppress delayed 18B/18W black-trail polish on end */
-#define EPD_PIPE_FLAG_SETTLE_GL16 (1u << 4) /* Force zero-black-flash GL16_FAST (PARTIAL) on end settle */
+#define EPD_PIPE_FLAG_NO_POLISH    (1u << 3) /* Suppress delayed 18B/18W black-trail polish on end */
+#define EPD_PIPE_FLAG_SETTLE_GL16  (1u << 4) /* Force zero-black-flash GL16_FAST (PARTIAL) on end settle */
+#define EPD_PIPE_FLAG_NO_KEEPALIVE (1u << 5) /* Power down HV rails immediately on pipe end (0 ms keepalive) */
+#define EPD_PIPE_FLAG_DOTMATRIX    (1u << 6) /* Symmetric zero-DC dot-matrix profile (14B/14W, 0 pre) */
+#define EPD_PIPE_FLAG_CONTINUOUS   (1u << 7) /* Unbounded continuous pipe (retains 1.26 s liveness watchdog) */
 #endif
 
 /* UI thread. Scope short interactive animations on the active screen to the
@@ -191,7 +203,17 @@ uint32_t epd_app_direct_pipe_curl_frame(uint16_t canvas_x, uint16_t canvas_y,
                                         int dir,
                                         const epd_app_curl_page_t *top_page,
                                         const epd_app_curl_page_t *bot_page);
+/* High-speed 1-bit ring-buffer vertical scroll directly into the 85.4 Hz
+ * Ring-LUT pipeline (portrait). Returns changed 64-px word count. */
+uint32_t epd_app_direct_pipe_vscroll(uint16_t vx, uint16_t vy,
+                                     uint16_t vw, uint16_t vh,
+                                     const uint64_t *strip_bits,
+                                     uint16_t strip_w,
+                                     uint16_t ring_words,
+                                     int32_t scroll_y);
 void epd_app_direct_pipe_commit(void);
+uint32_t epd_app_direct_pipe_subframe(void);
+bool epd_app_direct_pipe_wait_vsync(uint32_t stride_sf, uint32_t timeout_ms);
 void epd_app_direct_pipe_end(lv_obj_t *screen, bool settle);
 
 /* Hardware EPIC L0/VL L8 -> RGB565 converter for preparing EPIC L2 textures. */

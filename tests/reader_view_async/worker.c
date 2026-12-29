@@ -40,7 +40,7 @@ static void pagination_reset(void) { pagination.counter=NULL; }
 static void pagination_step(view_state_t *current) { (void)current; }
 static void pagination_prepare(view_state_t *current) { (void)current; }
 static void pagination_snapshot(view_state_t *context,reader_view_t *info) { (void)context;(void)info; }
-static struct { epd_activity_work_t *activity; bool stop,replace,paused,suspended,indexing,rejected; unsigned intent,session,result_intent,error,pages,page,percent,layout; void *document; document_cursor_t cursor; int work,wake,stopped; view_state_t *incoming,*configuration; view_command_t command; view_frame_t *ack,*cleanup; } mailbox;
+static struct { epd_activity_work_t *activity,*resume_activity; bool stop,replace,paused,suspended,indexing,rejected; unsigned intent,session,result_intent,error,pages,page,percent,layout; void *document; document_cursor_t cursor; int work,wake,stopped; view_state_t *incoming,*configuration; view_command_t command; view_frame_t *ack,*cleanup; } mailbox;
 static view_state_t *state, *primary_state, *parked_state;
 #define view (*state)
 static void worker_nearby_inputs(view_state_t *current,uint64_t parent) { (void)current;(void)parent; }

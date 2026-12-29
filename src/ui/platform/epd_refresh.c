@@ -15,6 +15,7 @@
 #include "mem_section.h"
 #endif
 #include "src/display/lv_display_private.h"
+#include "src/core/lv_obj_draw_private.h"
 #include "src/core/lv_refr_private.h"
 #include "src/misc/lv_area_private.h"
 #include "src/widgets/image/lv_image_private.h"
@@ -255,7 +256,9 @@ static bool first_frame_waiting;
 #define SLIDER_FRAME_INTERVAL_MS 100u
 #define SCROLL_SETTLE_DELAY_MS 260u
 #define SCROLL_SETTLE_REARM_MS 120u
-#define SCROLL_SETTLE_MAX_REARMS 6u
+#define SCROLL_SETTLE_MAX_REARMS 24u
+#define PIPE_CONTINUOUS_DEPOL_MS (10u * 60u * 1000u)
+static uint32_t continuous_pipe_started_at;
 static bool slider_dragging, slider_submitted, slider_a2_used, slider_pipe_want, slider_pipe_active;
 static bool slider_pipe_has_dirty;
 static lv_area_t slider_pipe_dirty_area;
@@ -265,6 +268,14 @@ static lv_obj_t *scroll_pipe_obj;
 static lv_indev_t *scroll_pipe_pointer;
 static lv_timer_t *scroll_settle_timer;
 static uint8_t scroll_settle_rearms;
+#ifdef EPD_DISPLAY_CHUNKS
+static bool scroll_vshift_valid;
+static lv_obj_t *scroll_vshift_obj;
+static int32_t scroll_vshift_last_x, scroll_vshift_last_y;
+static lv_obj_t *scroll_vshift_cand;
+static int32_t scroll_vshift_cand_x, scroll_vshift_cand_y;
+static bool scroll_vshift_cand_dirty;
+#endif
 static bool direct_pipe_active;
 static lv_obj_t *direct_pipe_screen;
 static uint32_t direct_pipe_flags;
@@ -336,7 +347,7 @@ static uint32_t active_pipe_flags(void)
     if (direct_pipe_active) return direct_pipe_flags;
     if (animation_depth > 0u) return animation_flags;
     if (scroll_pipe_want || scroll_pipe_active)
-        return EPD_PIPE_FLAG_NO_SETTLE | EPD_PIPE_FLAG_NO_POLISH;
+        return EPD_PIPE_FLAG_TURBO | EPD_PIPE_FLAG_NO_SETTLE | EPD_PIPE_FLAG_NO_POLISH;
     return 0u;
 }
 
@@ -356,7 +367,18 @@ static bool try_start_pipe(bool in_flush)
     uint32_t flags = active_pipe_flags();
     if (epd_display_pipe_active())
     {
+        bool no_ka = (flags & EPD_PIPE_FLAG_NO_KEEPALIVE) != 0u;
+        bool cont = (flags & EPD_PIPE_FLAG_CONTINUOUS) != 0u;
+        epd_display_set_rail_keepalive_ms(no_ka ? 0u : 1250u);
+        epd_display_set_vcom_keepalive_ms(no_ka ? 0u : 150u);
         epd_display_pipe_set_dither((flags & EPD_PIPE_FLAG_DITHER) != 0u);
+        epd_display_pipe_set_continuous(cont);
+        epd_display_pipe_set_dc_balanced((flags & EPD_PIPE_FLAG_DOTMATRIX) != 0u);
+        if (cont && !continuous_pipe_started_at)
+        {
+            uint32_t now = lv_tick_get();
+            continuous_pipe_started_at = now ? now : 1u;
+        }
         if (animation_depth > 0u) animation_pipe_used = true;
         if (slider_pipe_want && !slider_pipe_active)
         {
@@ -377,20 +399,34 @@ static bool try_start_pipe(bool in_flush)
             prepared || !lv_refreshing_done())
             return false;
     }
-    else if (!epd_refresh_idle()) return false;
-    epd_display_set_rail_keepalive_ms(1250u);
-    epd_display_set_vcom_keepalive_ms(150u);
-    /* Zero-pre-black zero-DC drives (net 0 DC, B->W erasure starts at t=0):
-     * - Dithered TURBO motion (page lift / transitions / video): 26B / 26W (304 ms,
-     *   ~93% of 55 Hz factory GC16/DU full rail impulse at 21 C, fits 60-epoch ring
-     *   with 3-sf stagger + 5-sf safety margin). Drives erased ink all the way to the
-     *   white rail in real time so ZERO post-turn white-cleanup refresh is needed.
-     * - Other UI animations: 20B / 20W (111% factory DU white saturation). */
-    bool motion = (flags & EPD_PIPE_FLAG_TURBO) != 0u && (flags & EPD_PIPE_FLAG_DITHER) != 0u;
-    bool ok = motion ? epd_display_pipe_begin(26u, 26u, 0u) : epd_display_pipe_begin(20u, 20u, 0u);
+    else if (!epd_refresh_idle() || pending_change >= CHANGE_FULL || redraw_pending)
+        return false;
+    bool no_ka = (flags & EPD_PIPE_FLAG_NO_KEEPALIVE) != 0u;
+    epd_display_set_rail_keepalive_ms(no_ka ? 0u : 1250u);
+    epd_display_set_vcom_keepalive_ms(no_ka ? 0u : 150u);
+    /* Zero-pre-black drives (B->W erasure starts at t=0, zero pre-black flash):
+     * - Dot-matrix continuous motion (EPD_PIPE_FLAG_DOTMATRIX): full-saturation symmetric zero-DC 26B/26W (304 ms) with strict mid-flight Coulomb conservation.
+     * - Dithered TURBO motion (page lift / transitions / video): 26B / 26W (304 ms).
+     * - Binary TURBO scroll (LVGL scroll_pipe & Notes vscroll): 11B / 26W shallow-well.
+     * - Other UI animations (keyboard / slider): 20B / 20W. */
+    bool dotmatrix     = (flags & EPD_PIPE_FLAG_DOTMATRIX) != 0u;
+    bool dither_motion = (flags & EPD_PIPE_FLAG_TURBO) != 0u && (flags & EPD_PIPE_FLAG_DITHER) != 0u;
+    bool scroll_motion = (flags & EPD_PIPE_FLAG_TURBO) != 0u && (flags & EPD_PIPE_FLAG_DITHER) == 0u;
+    bool ok = dotmatrix     ? epd_display_pipe_begin(26u, 26u, 0u)
+            : dither_motion ? epd_display_pipe_begin(26u, 26u, 0u)
+            : scroll_motion ? epd_display_pipe_begin(11u, 26u, 0u)
+                            : epd_display_pipe_begin(20u, 20u, 0u);
     if (ok)
     {
+        bool cont = (flags & EPD_PIPE_FLAG_CONTINUOUS) != 0u;
         epd_display_pipe_set_dither((flags & EPD_PIPE_FLAG_DITHER) != 0u);
+        epd_display_pipe_set_continuous(cont);
+        epd_display_pipe_set_dc_balanced(dotmatrix);
+        if (cont && !continuous_pipe_started_at)
+        {
+            uint32_t now = lv_tick_get();
+            continuous_pipe_started_at = now ? now : 1u;
+        }
         pipe_aborting = false;
         if (animation_depth > 0u) animation_pipe_used = true;
         if (slider_pipe_want)
@@ -411,6 +447,16 @@ static bool try_start_pipe(bool in_flush)
     return false;
 }
 
+#ifdef EPD_DISPLAY_CHUNKS
+static void reset_scroll_vshift(void)
+{
+    scroll_vshift_valid = false;
+    scroll_vshift_obj = NULL;
+    scroll_vshift_cand = NULL;
+    scroll_vshift_cand_dirty = false;
+}
+#endif
+
 static void cancel_scroll_pipe_state(void)
 {
     if (scroll_settle_timer) lv_timer_pause(scroll_settle_timer);
@@ -420,6 +466,9 @@ static void cancel_scroll_pipe_state(void)
     scroll_pipe_obj = NULL;
     scroll_pipe_pointer = NULL;
     scroll_settle_rearms = 0u;
+#ifdef EPD_DISPLAY_CHUNKS
+    reset_scroll_vshift();
+#endif
 }
 
 static void finish_scroll_pipe(bool allow_settle)
@@ -595,6 +644,25 @@ static void pointer_event(lv_event_t *event)
         slider_pipe_active = false;
         slider_pipe_has_dirty = false;
         if (slider_pipe_want) (void)try_start_pipe(false);
+#ifdef EPD_DISPLAY_CHUNKS
+        scroll_vshift_cand = NULL;
+        scroll_vshift_cand_dirty = false;
+        if (!slider_dragging && !direct_pipe_active && !locked && !maintenance && object)
+        {
+            for (lv_obj_t *p = object; p; p = lv_obj_get_parent(p))
+            {
+                if (lv_obj_has_flag(p, LV_OBJ_FLAG_SCROLLABLE) &&
+                    (lv_obj_get_scroll_dir(p) & LV_DIR_VER) != 0)
+                {
+                    scroll_vshift_cand = p;
+                    scroll_vshift_cand_x = lv_obj_get_scroll_x(p);
+                    scroll_vshift_cand_y = lv_obj_get_scroll_y(p);
+                    break;
+                }
+                if (!lv_obj_has_flag(p, LV_OBJ_FLAG_SCROLL_CHAIN_VER)) break;
+            }
+        }
+#endif
     }
     else if (code == LV_EVENT_PRESSING)
     {
@@ -896,7 +964,14 @@ void epd_refresh_set_animation_ex(bool enabled, uint32_t flags)
     bool suppress_settle = fast_ui_depth > 0u || ((prev_flags & EPD_PIPE_FLAG_NO_SETTLE) != 0u);
     bool suppress_polish = (prev_flags & EPD_PIPE_FLAG_NO_POLISH) != 0u;
     if (was_piped && !slider_pipe_active && !scroll_pipe_active && !direct_pipe_active)
+    {
+        if ((prev_flags & EPD_PIPE_FLAG_NO_KEEPALIVE) != 0u)
+        {
+            epd_display_set_rail_keepalive_ms(0u);
+            epd_display_set_vcom_keepalive_ms(0u);
+        }
         epd_display_pipe_end(!suppress_settle && !suppress_polish);
+    }
     if (suppress_polish)
         epd_display_clear_fast_polish();
 #else
@@ -981,7 +1056,12 @@ bool epd_app_direct_pipe_begin(lv_obj_t *screen, uint32_t flags)
         if (epd_display_pipe_active())
         {
             direct_pipe_flags = flags;
+            bool no_ka = (flags & EPD_PIPE_FLAG_NO_KEEPALIVE) != 0u;
+            epd_display_set_rail_keepalive_ms(no_ka ? 0u : 1250u);
+            epd_display_set_vcom_keepalive_ms(no_ka ? 0u : 150u);
             epd_display_pipe_set_dither((flags & EPD_PIPE_FLAG_DITHER) != 0u);
+            epd_display_pipe_set_continuous((flags & EPD_PIPE_FLAG_CONTINUOUS) != 0u);
+            epd_display_pipe_set_dc_balanced((flags & EPD_PIPE_FLAG_DOTMATRIX) != 0u);
             epd_refresh_note_activity();
             return true;
         }
@@ -1004,6 +1084,8 @@ bool epd_app_direct_pipe_begin(lv_obj_t *screen, uint32_t flags)
         direct_pipe_flags = 0u;
         return false;
     }
+    if (unlock_settle_pending && unlock_settle_screen == screen)
+        unlock_settle_cancel();
     epd_refresh_note_activity();
     return true;
 #else
@@ -1027,7 +1109,7 @@ void epd_app_direct_pipe_blit_l8(const uint8_t *pixels, uint32_t stride,
                                  uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
 #ifdef EPD_DISPLAY_CHUNKS
-    if (!direct_pipe_active || !refresh_display || !epd_display_pipe_active()) return;
+    if ((!direct_pipe_active && animation_depth == 0u) || !refresh_display || !epd_display_pipe_active()) return;
     if (lv_display_get_rotation(refresh_display) == LV_DISPLAY_ROTATION_270)
         epd_display_pipe_l8_landscape(pixels, stride, x0, y0, x1, y1);
     else
@@ -1087,16 +1169,61 @@ uint32_t epd_app_direct_pipe_curl_frame(uint16_t canvas_x, uint16_t canvas_y,
 }
 RTM_EXPORT(epd_app_direct_pipe_curl_frame);
 
+uint32_t epd_app_direct_pipe_vscroll(uint16_t vx, uint16_t vy,
+                                     uint16_t vw, uint16_t vh,
+                                     const uint64_t *strip_bits,
+                                     uint16_t strip_w,
+                                     uint16_t ring_words,
+                                     int32_t scroll_y)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    if (!direct_pipe_active || !refresh_display || !epd_display_pipe_active() || !strip_bits)
+        return 0u;
+    if (lv_display_get_rotation(refresh_display) != LV_DISPLAY_ROTATION_0)
+        return 0u;
+    return epd_display_pipe_vscroll_portrait(vx, vy, vw, vh,
+                                             strip_bits, strip_w, ring_words, scroll_y);
+#else
+    (void)vx; (void)vy; (void)vw; (void)vh;
+    (void)strip_bits; (void)strip_w; (void)ring_words; (void)scroll_y;
+    return 0u;
+#endif
+}
+RTM_EXPORT(epd_app_direct_pipe_vscroll);
+
 void epd_app_direct_pipe_commit(void)
 {
 #ifdef EPD_DISPLAY_CHUNKS
-    if (!direct_pipe_active || !epd_display_pipe_active()) return;
+    if ((!direct_pipe_active && animation_depth == 0u) || !epd_display_pipe_active()) return;
     epd_display_pipe_commit();
     ++submission;
     epd_refresh_note_activity();
 #endif
 }
 RTM_EXPORT(epd_app_direct_pipe_commit);
+
+uint32_t epd_app_direct_pipe_subframe(void)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    return epd_display_pipe_subframe();
+#else
+    return 0u;
+#endif
+}
+RTM_EXPORT(epd_app_direct_pipe_subframe);
+
+bool epd_app_direct_pipe_wait_vsync(uint32_t stride_sf, uint32_t timeout_ms)
+{
+#ifdef EPD_DISPLAY_CHUNKS
+    if ((!direct_pipe_active && animation_depth == 0u) || !epd_display_pipe_active())
+        return false;
+    return epd_display_pipe_wait_vsync(stride_sf, timeout_ms);
+#else
+    (void)stride_sf; (void)timeout_ms;
+    return false;
+#endif
+}
+RTM_EXPORT(epd_app_direct_pipe_wait_vsync);
 
 void epd_app_direct_pipe_end(lv_obj_t *screen, bool settle)
 {
@@ -1106,6 +1233,7 @@ void epd_app_direct_pipe_end(lv_obj_t *screen, bool settle)
     bool no_settle = (direct_pipe_flags & EPD_PIPE_FLAG_NO_SETTLE) != 0u;
     bool no_polish = (direct_pipe_flags & EPD_PIPE_FLAG_NO_POLISH) != 0u;
     bool settle_gl16 = (direct_pipe_flags & EPD_PIPE_FLAG_SETTLE_GL16) != 0u;
+    bool no_keepalive = (direct_pipe_flags & EPD_PIPE_FLAG_NO_KEEPALIVE) != 0u;
     lv_obj_t *owner = direct_pipe_screen;
     direct_pipe_active = false;
     direct_pipe_screen = NULL;
@@ -1113,7 +1241,14 @@ void epd_app_direct_pipe_end(lv_obj_t *screen, bool settle)
     bool want_settle = settle && !no_settle && current_screen && owner == current_screen &&
                        !locked && !maintenance;
     if (epd_display_pipe_active())
+    {
+        if (no_keepalive)
+        {
+            epd_display_set_rail_keepalive_ms(0u);
+            epd_display_set_vcom_keepalive_ms(0u);
+        }
         epd_display_pipe_end(!no_polish);
+    }
     if (no_polish)
         epd_display_clear_fast_polish();
     if (want_settle)
@@ -1484,6 +1619,8 @@ static void record_submission(bool used_interaction, uint32_t generation,
                               change_t change, bool reader_turn)
 {
     submitted_change = change;
+    if (change >= CHANGE_FULL)
+        continuous_pipe_started_at = 0u;
 #ifdef EPD_DISPLAY_CHUNKS
     screen_region_t *region = NULL;
     if (change == CHANGE_CONTENT && current_screen == foreground_screen && foreground_app[0] &&
@@ -1637,8 +1774,8 @@ static void schedule_handoff(void)
     }
     else if (first_frame_delay()) delay = first_frame_delay();
 #ifdef EPD_DISPLAY_CHUNKS
-    else if (direct_pipe_active && epd_display_pipe_active()) delay = 100;
-    else if (pipe_keepalive && pending_change == CHANGE_NONE && !redraw_pending && !prepared) delay = 100;
+    else if (direct_pipe_active && epd_display_pipe_active()) delay = 60;
+    else if (pipe_keepalive && pending_change == CHANGE_NONE && !redraw_pending && !prepared) delay = 60;
     else if (epd_display_pipe_active() && !pipe_wanted()) delay = 1;
 #endif
     else if (epd_refresh_update_due()) delay = 1;
@@ -1717,6 +1854,18 @@ static void handoff_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
 #ifdef EPD_DISPLAY_CHUNKS
+    /* Periodic GC16 depolarization protection for long-running continuous
+     * pipelines (guards panel longevity against slow analog VCOM/rail drift). */
+    if (epd_display_pipe_active() && !locked && !maintenance &&
+        (active_pipe_flags() & EPD_PIPE_FLAG_CONTINUOUS) != 0u &&
+        continuous_pipe_started_at != 0u &&
+        lv_tick_elaps(continuous_pipe_started_at) >= PIPE_CONTINUOUS_DEPOL_MS)
+    {
+        continuous_pipe_started_at = 0u;
+        epd_refresh_request_clean_full();
+        epd_refresh_process();
+        return;
+    }
     /* Pump background Ring-LUT block retirement during idle animation/keyboard/scroll
      * pipes so completed pixels retire cleanly before the 60-epoch ring wraps. */
     if (epd_display_pipe_active() && !direct_pipe_active && pipe_wanted() &&
@@ -1913,6 +2062,12 @@ bool epd_app_reader_landscape(lv_obj_t *screen, bool enabled)
 }
 RTM_EXPORT(epd_app_reader_landscape);
 
+bool epd_app_screen_landscape(lv_obj_t *screen, bool enabled)
+{
+    return epd_app_reader_landscape(screen, enabled);
+}
+RTM_EXPORT(epd_app_screen_landscape);
+
 static void page_lifecycle(const screen_t screen, gui_app_msg_type_t message)
 {
     lv_obj_t *object = (lv_obj_t *)screen;
@@ -1984,6 +2139,66 @@ static void invalidated(lv_event_t *event)
         change = CHANGE_STATUS;
     if (fast_ui_depth > 0u && change < CHANGE_FULL)
         change = CHANGE_FAST;
+    /* If the active scroll container was deleted during the warm settle window
+     * (e.g. tapping a list item to open a detail view), release scroll_pipe
+     * immediately without blocking so the new view renders in full GL16. */
+    if ((scroll_pipe_want || scroll_pipe_active) && scroll_pipe_obj &&
+        !lv_obj_is_valid(scroll_pipe_obj))
+    {
+        bool was_active = scroll_pipe_active;
+        cancel_scroll_pipe_state();
+        if (was_active && animation_depth == 0u && !slider_pipe_active && !direct_pipe_active)
+        {
+            sync_refr_timer_period();
+#ifdef EPD_DISPLAY_CHUNKS
+            if (epd_display_pipe_active())
+                epd_display_pipe_request_stop(false);
+            epd_display_clear_fast_polish();
+#endif
+        }
+    }
+    /* LVGL invokes LV_EVENT_PRESSING *before* lv_indev_scroll_handler(), so on
+     * the very first drag pixel crossing scroll_limit, pointer_event() still
+     * saw scroll_obj == NULL. Catch active pointer scrolling right here inside
+     * lv_obj_scroll_by_raw() so Frame 0 enters the 85.4 Hz pipe immediately
+     * instead of stalling ~350-450 ms on a GL16_FAST frame! */
+    if (!slider_dragging && !direct_pipe_active && !locked && !maintenance)
+    {
+        lv_indev_t *indev = lv_indev_active();
+        lv_obj_t *sobj = (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER &&
+                          lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED)
+                         ? lv_indev_get_scroll_obj(indev) : NULL;
+#ifdef EPD_DISPLAY_CHUNKS
+        if (scroll_vshift_cand)
+        {
+            if (!lv_obj_is_valid(scroll_vshift_cand))
+            {
+                scroll_vshift_cand = NULL;
+                scroll_vshift_cand_dirty = false;
+            }
+            else if (sobj != scroll_vshift_cand)
+            {
+                lv_area_t inter;
+                if (lv_area_intersect(&inter, area, &scroll_vshift_cand->coords))
+                {
+                    scroll_vshift_cand_dirty = true;
+                    if (scroll_vshift_obj == scroll_vshift_cand)
+                        scroll_vshift_valid = false;
+                }
+            }
+        }
+#endif
+        if (sobj)
+        {
+            epd_refresh_note_activity();
+            scroll_pipe_want = true;
+            scroll_pipe_obj = sobj;
+            scroll_pipe_pointer = indev;
+            scroll_settle_rearms = 0u;
+            if (scroll_settle_timer) lv_timer_pause(scroll_settle_timer);
+            (void)try_start_pipe(false);
+        }
+    }
     if ((animation_depth > 0u || scroll_pipe_active || scroll_pipe_want) && change < CHANGE_FULL)
     {
         change = CHANGE_A2;
@@ -2153,6 +2368,311 @@ static void l8_crisp_timer_cb(lv_timer_t *timer)
     lv_inv_area(refresh_display, &settle_area);
     if (refresh_display->inv_p && epd_refresh_can_prepare()) arm_refresh_timer();
     schedule_handoff();
+}
+
+static bool scroll_vshift_trim_overlay(lv_obj_t *node, lv_area_t *v)
+{
+    if (!node || lv_obj_has_flag(node, LV_OBJ_FLAG_HIDDEN)) return true;
+    lv_area_t ext = node->coords;
+    int32_t eds = lv_obj_get_ext_draw_size(node);
+    if (eds > 0) lv_area_increase(&ext, eds, eds);
+    lv_area_t inter;
+    if (!lv_area_intersect(&inter, &ext, v)) return true;
+
+    if (!l8_obj_transparent(node))
+    {
+        if (ext.y1 > v->y1 && ext.y2 >= v->y2 - 32)
+            v->y2 = LV_MIN(v->y2, ext.y1 - 1);
+        else if (ext.y2 < v->y2 && ext.y1 <= v->y1 + 32)
+            v->y1 = LV_MAX(v->y1, ext.y2 + 1);
+        else
+            return false;
+        if (v->y1 > v->y2) return false;
+    }
+
+    uint32_t cnt = lv_obj_get_child_count(node);
+    for (uint32_t i = 0; i < cnt; ++i)
+    {
+        if (!scroll_vshift_trim_overlay(lv_obj_get_child(node, (int32_t)i), v))
+            return false;
+    }
+    return true;
+}
+
+static bool scroll_vshift_bg_clean(lv_obj_t *sobj, const lv_area_t *v)
+{
+    if (lv_obj_get_style_bg_opa(sobj, LV_PART_MAIN) >= LV_OPA_COVER)
+        return true;
+
+    for (lv_obj_t *cur = sobj; cur; cur = lv_obj_get_parent(cur))
+    {
+        lv_obj_t *parent = lv_obj_get_parent(cur);
+        if (!parent) break;
+        int32_t idx = lv_obj_get_index(cur);
+        for (int32_t i = 0; i < idx; ++i)
+        {
+            lv_obj_t *sib = lv_obj_get_child(parent, i);
+            if (!sib || lv_obj_has_flag(sib, LV_OBJ_FLAG_HIDDEN)) continue;
+            lv_area_t inter;
+            if (!lv_area_intersect(&inter, &sib->coords, v)) continue;
+            if (l8_obj_transparent(sib))
+            {
+                if (l8_subtree_obscures(sib, v)) return false;
+                continue;
+            }
+            /* Permit a plain solid full-cover backdrop box (e.g. design_background). */
+            bool plain_solid =
+                lv_obj_get_class(sib) == &lv_obj_class &&
+                lv_obj_get_child_count(sib) == 0u &&
+                lv_obj_get_style_bg_grad_dir(sib, LV_PART_MAIN) == LV_GRAD_DIR_NONE &&
+                lv_obj_get_style_bg_image_src(sib, LV_PART_MAIN) == NULL &&
+                lv_obj_get_style_border_width(sib, LV_PART_MAIN) == 0 &&
+                lv_obj_get_style_radius(sib, LV_PART_MAIN) == 0 &&
+                lv_obj_get_style_shadow_width(sib, LV_PART_MAIN) == 0 &&
+                lv_obj_get_style_outline_width(sib, LV_PART_MAIN) == 0 &&
+                lv_area_is_in(v, &sib->coords, 0);
+            if (!plain_solid) return false;
+        }
+        if (lv_obj_get_style_bg_opa(parent, LV_PART_MAIN) > LV_OPA_TRANSP)
+        {
+            if (lv_obj_get_style_bg_grad_dir(parent, LV_PART_MAIN) != LV_GRAD_DIR_NONE ||
+                lv_obj_get_style_bg_image_src(parent, LV_PART_MAIN) != NULL)
+                return false;
+            if (lv_obj_get_style_bg_opa(parent, LV_PART_MAIN) >= LV_OPA_COVER)
+                return true;
+        }
+    }
+    return true;
+}
+
+static bool scroll_vshift_find_rect(lv_display_t *disp, lv_obj_t *sobj, lv_area_t *out_v)
+{
+    if (!disp || !sobj || !lv_obj_is_valid(sobj) ||
+        lv_obj_get_screen(sobj) != disp->act_scr)
+        return false;
+
+    for (lv_obj_t *p = sobj; p; p = lv_obj_get_parent(p))
+    {
+        if (lv_obj_has_flag(p, LV_OBJ_FLAG_HIDDEN) ||
+            lv_obj_get_style_opa(p, LV_PART_MAIN) < LV_OPA_MAX ||
+            lv_obj_get_style_opa_layered(p, LV_PART_MAIN) < LV_OPA_MAX ||
+            lv_obj_get_style_transform_rotation(p, LV_PART_MAIN) != 0 ||
+            lv_obj_get_style_transform_scale_x(p, LV_PART_MAIN) != LV_SCALE_NONE ||
+            lv_obj_get_style_transform_scale_y(p, LV_PART_MAIN) != LV_SCALE_NONE)
+            return false;
+    }
+    if (lv_obj_get_style_bg_image_src(sobj, LV_PART_MAIN) != NULL ||
+        lv_obj_get_style_bg_grad_dir(sobj, LV_PART_MAIN) != LV_GRAD_DIR_NONE)
+        return false;
+
+    lv_area_t scr = {0, 0,
+        lv_display_get_horizontal_resolution(disp) - 1,
+        lv_display_get_vertical_resolution(disp) - 1};
+    lv_area_t v;
+    lv_obj_get_content_coords(sobj, &v);
+    if (!lv_area_intersect(&v, &v, &scr)) return false;
+    for (lv_obj_t *p = lv_obj_get_parent(sobj); p; p = lv_obj_get_parent(p))
+    {
+        if (!lv_area_intersect(&v, &v, &p->coords)) return false;
+    }
+
+    int32_t rad = lv_obj_get_style_radius(sobj, LV_PART_MAIN);
+    if (rad > 0 && (lv_obj_get_style_border_width(sobj, LV_PART_MAIN) > 0 ||
+                    lv_obj_get_style_clip_corner(sobj, LV_PART_MAIN)))
+    {
+        int32_t half_h = (v.y2 - v.y1 + 1) / 2;
+        if (rad > half_h) rad = half_h;
+        v.y1 += rad;
+        v.y2 -= rad;
+        if (v.y1 > v.y2) return false;
+    }
+
+    if (lv_obj_get_scrollbar_mode(sobj) != LV_SCROLLBAR_MODE_OFF)
+    {
+        lv_area_t hor_sb = {0, 0, -1, -1}, ver_sb = {0, 0, -1, -1};
+        lv_obj_get_scrollbar_area(sobj, &hor_sb, &ver_sb);
+        lv_area_t inter;
+        if (ver_sb.x1 <= ver_sb.x2 && ver_sb.y1 <= ver_sb.y2 &&
+            lv_area_intersect(&inter, &ver_sb, &v))
+        {
+            if (ver_sb.x1 > v.x1) v.x2 = LV_MIN(v.x2, ver_sb.x1 - 2);
+            else if (ver_sb.x2 < v.x2) v.x1 = LV_MAX(v.x1, ver_sb.x2 + 2);
+        }
+        if (hor_sb.x1 <= hor_sb.x2 && hor_sb.y1 <= hor_sb.y2 &&
+            lv_area_intersect(&inter, &hor_sb, &v))
+        {
+            if (hor_sb.y1 > v.y1) v.y2 = LV_MIN(v.y2, hor_sb.y1 - 2);
+        }
+        if (v.x1 > v.x2 || v.y1 > v.y2) return false;
+    }
+
+    /* Exclude floating children inside sobj that stay stationary while scrolling. */
+    uint32_t ch_cnt = lv_obj_get_child_count(sobj);
+    for (uint32_t i = 0; i < ch_cnt; ++i)
+    {
+        lv_obj_t *ch = lv_obj_get_child(sobj, (int32_t)i);
+        if (ch && lv_obj_has_flag(ch, LV_OBJ_FLAG_FLOATING) &&
+            !scroll_vshift_trim_overlay(ch, &v))
+            return false;
+    }
+
+    /* Exclude any siblings / overlays drawn AFTER sobj (e.g. bottom floating dock). */
+    for (lv_obj_t *cur = sobj; cur; cur = lv_obj_get_parent(cur))
+    {
+        lv_obj_t *parent = lv_obj_get_parent(cur);
+        if (!parent) break;
+        int32_t idx = lv_obj_get_index(cur);
+        uint32_t pcnt = lv_obj_get_child_count(parent);
+        for (uint32_t i = (uint32_t)(idx + 1); i < pcnt; ++i)
+        {
+            if (!scroll_vshift_trim_overlay(lv_obj_get_child(parent, (int32_t)i), &v))
+                return false;
+        }
+    }
+    if (!scroll_vshift_trim_overlay(disp->top_layer, &v) ||
+        !scroll_vshift_trim_overlay(disp->sys_layer, &v))
+        return false;
+
+    if (v.x2 - v.x1 + 1 < 120 || v.y2 - v.y1 + 1 < 160)
+        return false;
+    if (!scroll_vshift_bg_clean(sobj, &v))
+        return false;
+
+    *out_v = v;
+    return true;
+}
+
+/* OS-wide 60-85 Hz vertical scroll accelerator: shifts the unobscured viewport
+ * interior in the 1-bit glass mirror (~2.5-3.5 ms) and strips it from LVGL's
+ * inv_areas[] so LVGL+EPIC only paints the newly exposed |dy|-px edge strip. */
+static void try_prepare_scroll_vshift(lv_display_t *display)
+{
+    if (!prepare_enabled || !frame.allowed || !display || !display->act_scr ||
+        display->prev_scr || !display->inv_p ||
+        direct_pipe_active || animation_depth > 0u || slider_pipe_active ||
+        !(scroll_pipe_want || scroll_pipe_active) ||
+        !scroll_pipe_obj || !lv_obj_is_valid(scroll_pipe_obj) ||
+        pending_change >= CHANGE_FULL ||
+        lv_display_get_rotation(display) != LV_DISPLAY_ROTATION_0)
+        return;
+
+    lv_obj_t *sobj = scroll_pipe_obj;
+    int32_t cur_x = lv_obj_get_scroll_x(sobj);
+    int32_t cur_y = lv_obj_get_scroll_y(sobj);
+
+    if (!scroll_vshift_valid || scroll_vshift_obj != sobj)
+    {
+        if (scroll_vshift_cand == sobj && !scroll_vshift_cand_dirty)
+        {
+            scroll_vshift_valid = true;
+            scroll_vshift_obj = sobj;
+            scroll_vshift_last_x = scroll_vshift_cand_x;
+            scroll_vshift_last_y = scroll_vshift_cand_y;
+        }
+        else
+        {
+            scroll_vshift_valid = true;
+            scroll_vshift_obj = sobj;
+            scroll_vshift_last_x = cur_x;
+            scroll_vshift_last_y = cur_y;
+            return;
+        }
+    }
+
+    int32_t delta_x = scroll_vshift_last_x - cur_x;
+    int32_t delta_y = scroll_vshift_last_y - cur_y;
+    scroll_vshift_last_x = cur_x;
+    scroll_vshift_last_y = cur_y;
+    if (delta_x != 0 || delta_y == 0) return;
+
+    lv_area_t v;
+    if (!scroll_vshift_find_rect(display, sobj, &v))
+        return;
+    int32_t vw = v.x2 - v.x1 + 1;
+    int32_t vh = v.y2 - v.y1 + 1;
+    int32_t abs_dy = delta_y < 0 ? -delta_y : delta_y;
+    if (abs_dy >= vh / 2) return;
+
+    if (!epd_display_pipe_active() && !try_start_pipe(true))
+    {
+        scroll_vshift_valid = false;
+        return;
+    }
+    if (!epd_display_pipe_active())
+    {
+        scroll_vshift_valid = false;
+        return;
+    }
+
+    lv_area_t shift_dst = v;
+    if (delta_y < 0) shift_dst.y2 = v.y2 - abs_dy;
+    else             shift_dst.y1 = v.y1 + abs_dy;
+
+    lv_area_t out[LV_INV_BUF_SIZE];
+    uint16_t out_p = 0;
+    bool hit_any = false;
+    for (uint16_t i = 0; i < display->inv_p; ++i)
+    {
+        if (display->inv_area_joined[i]) continue;
+        const lv_area_t *a = &display->inv_areas[i];
+        lv_area_t inter;
+        if (lv_area_intersect(&inter, a, &shift_dst))
+        {
+            hit_any = true;
+            lv_area_t r[4];
+            uint16_t n = 0;
+            if (inter.y1 > a->y1) r[n++] = (lv_area_t){a->x1, a->y1, a->x2, inter.y1 - 1};
+            if (inter.y2 < a->y2) r[n++] = (lv_area_t){a->x1, inter.y2 + 1, a->x2, a->y2};
+            if (inter.x1 > a->x1) r[n++] = (lv_area_t){a->x1, inter.y1, inter.x1 - 1, inter.y2};
+            if (inter.x2 < a->x2) r[n++] = (lv_area_t){inter.x2 + 1, inter.y1, a->x2, inter.y2};
+            if (out_p + n > LV_INV_BUF_SIZE) return;
+            for (uint16_t k = 0; k < n; ++k) out[out_p++] = r[k];
+        }
+        else
+        {
+            if (out_p >= LV_INV_BUF_SIZE) return;
+            out[out_p++] = *a;
+        }
+    }
+    if (!hit_any) return;
+
+    if (!epd_display_pipe_vshift_portrait((uint16_t)v.x1, (uint16_t)v.y1,
+                                          (uint16_t)vw, (uint16_t)vh, delta_y))
+        return;
+
+    if (frame.first_chunk)
+    {
+        frame.first_chunk = false;
+        frame.page_generation = page_generation;
+        frame.dirty_generation = dirty_generation;
+        frame.change = pending_change;
+        frame.piped = true;
+        pending_change = CHANGE_NONE;
+        unlock_frame_fast = false;
+        unlock_fast_pending = false;
+        unlock_frame_settle = false;
+        unlock_settling = false;
+        frame_settle_binary(frame.change, true);
+    }
+    if (!scroll_pipe_has_dirty)
+    {
+        scroll_pipe_dirty_area = v;
+        scroll_pipe_has_dirty = true;
+    }
+    else
+    {
+        lv_area_join(&scroll_pipe_dirty_area, &scroll_pipe_dirty_area, &v);
+    }
+
+    memcpy(display->inv_areas, out, out_p * sizeof(lv_area_t));
+    memset(display->inv_area_joined, 0, out_p);
+    display->inv_p = out_p;
+
+    if (out_p == 0)
+    {
+        epd_display_pipe_commit();
+        ++submission;
+    }
 }
 
 /* Bypass LVGL composition for large unobscured L8 images (e.g. reader body). */
@@ -2397,6 +2917,7 @@ static void display_event(lv_event_t *event)
         break;
     case LV_EVENT_RENDER_START:
 #ifdef EPD_DISPLAY_CHUNKS
+        try_prepare_scroll_vshift(refresh_display);
         try_prepare_l8_bypass(refresh_display);
 #endif
         break;
@@ -2463,6 +2984,10 @@ static void display_flush(lv_display_t *display, const lv_area_t *area, uint8_t 
                         slider_submitted_at = lv_tick_get();
                         slider_a2_used = true;
                     }
+                }
+                else
+                {
+                    reset_scroll_vshift();
                 }
             }
 #endif

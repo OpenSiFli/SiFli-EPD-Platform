@@ -467,8 +467,6 @@ RTM_EXPORT(lv_tick_diff);
 RTM_EXPORT(lv_tileview_class);
 RTM_EXPORT(lv_tileview_tile_class);
 RTM_EXPORT(lv_timer_get_idle);
-RTM_EXPORT(lv_timer_get_paused);
-RTM_EXPORT(lv_timer_ready);
 RTM_EXPORT(lv_trigo_cos);
 RTM_EXPORT(lv_trigo_sin);
 RTM_EXPORT(lv_utils_bsearch);

@@ -17,5 +17,6 @@ void notes_composer_poll(notes_composer_t *editor);
 void notes_composer_caret(notes_composer_t *editor, notes_caret_t *state, bool restore);
 bool notes_composer_selection(notes_composer_t *editor, uint32_t *id, uint32_t *start, uint32_t *end);
 void notes_composer_scroll(notes_composer_t *editor, int direction);
+void notes_composer_stop_scroll(notes_composer_t *editor);
 void notes_composer_hide_completed(notes_composer_t *editor, bool hide);
 #endif

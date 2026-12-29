@@ -15,10 +15,10 @@
 #define bind notes_bind
 
 enum { W=684, H=1216 };
-typedef enum { EPD_FONT_BODY, EPD_FONT_SMALL, EPD_FONT_TITLE, EPD_FONT_CAPTION, EPD_FONT_TEMPERATURE } epd_font_role_t;
-static lv_font_t *fonts[5], styled[5][3];
+typedef enum { EPD_FONT_BODY, EPD_FONT_SMALL, EPD_FONT_TITLE, EPD_FONT_CAPTION, EPD_FONT_TEMPERATURE, EPD_FONT_HEADLINE } epd_font_role_t;
+static lv_font_t *fonts[6], styled[6][3];
 typedef struct { lv_font_t *normal; unsigned flags; } font_wrap_t;
-static font_wrap_t wraps[5][3];
+static font_wrap_t wraps[6][3];
 static lv_style_t epd_style;
 static uint8_t frame[W*H*4];
 static note_t sample, ai_result;
@@ -428,7 +428,7 @@ static void check_audio(const char *directory){
 int main(int argc,char **argv){
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);_CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);_CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
     if(argc!=3)return 2;FILE *f=fopen(argv[1],"rb");if(!f)return 2;fseek(f,0,SEEK_END);long bytes=ftell(f);rewind(f);void *data=malloc(bytes);if(fread(data,1,bytes,f)!=(size_t)bytes)return 2;fclose(f);
-    font_data=data;font_size=bytes;lv_init();const int sizes[]={28,24,36,20,64};for(int r=0;r<5;r++){fonts[r]=lv_tiny_ttf_create_data_ex(data,bytes,sizes[r],LV_FONT_KERNING_NONE,256);if(!fonts[r]){fprintf(stderr,"tiny_ttf font initialization failed: role=%d size=%d path=%s\n",r,sizes[r],argv[1]);return 3;}fonts[r]->fallback=&lv_font_montserrat_14;for(int s=0;s<3;s++){wraps[r][s]=(font_wrap_t){fonts[r],(unsigned)s+1};styled[r][s]=*fonts[r];styled[r][s].get_glyph_dsc=styled_dsc;styled[r][s].get_glyph_bitmap=styled_bitmap;styled[r][s].release_glyph=styled_release;styled[r][s].user_data=&wraps[r][s];}}
+    font_data=data;font_size=bytes;lv_init();const int sizes[]={28,24,36,20,64,44};for(int r=0;r<6;r++){fonts[r]=lv_tiny_ttf_create_data_ex(data,bytes,sizes[r],LV_FONT_KERNING_NONE,256);if(!fonts[r]){fprintf(stderr,"tiny_ttf font initialization failed: role=%d size=%d path=%s\n",r,sizes[r],argv[1]);return 3;}fonts[r]->fallback=&lv_font_montserrat_14;for(int s=0;s<3;s++){wraps[r][s]=(font_wrap_t){fonts[r],(unsigned)s+1};styled[r][s]=*fonts[r];styled[r][s].get_glyph_dsc=styled_dsc;styled[r][s].get_glyph_bitmap=styled_bitmap;styled[r][s].release_glyph=styled_release;styled[r][s].user_data=&wraps[r][s];}}
     lv_style_init(&epd_style);lv_style_set_anim_duration(&epd_style,0);lv_style_set_bg_grad_dir(&epd_style,LV_GRAD_DIR_NONE);lv_style_set_shadow_width(&epd_style,0);
     lv_display_t *d=lv_display_create(W,H);lv_display_set_color_format(d,LV_COLOR_FORMAT_XRGB8888);void *buffer_memory=malloc(W*H*4+LV_DRAW_BUF_ALIGN);assert(buffer_memory);void *buffer=lv_draw_buf_align(buffer_memory,LV_COLOR_FORMAT_XRGB8888);lv_display_set_buffers(d,buffer,NULL,W*H*4,LV_DISPLAY_RENDER_MODE_FULL);lv_display_set_flush_cb(d,flush);
 

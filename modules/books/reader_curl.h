@@ -122,6 +122,11 @@ bool reader_curl_handle_touch(lv_obj_t *screen, lv_obj_t *reader_body,
 bool reader_curl_animate_turn(lv_obj_t *screen, lv_obj_t *reader_body,
                               int dir, int32_t anchor_y,
                               reader_curl_commit_cb_t on_commit, void *user);
+
+/* Same animated page-lift with immediate HV rail power-down on completion (for auto-turn). */
+bool reader_curl_animate_turn_ex(lv_obj_t *screen, lv_obj_t *reader_body,
+                                 int dir, int32_t anchor_y, bool low_power,
+                                 reader_curl_commit_cb_t on_commit, void *user);
 #endif
 
 #ifdef __cplusplus

@@ -430,7 +430,7 @@ static void page_next(void)
 static void do_action(action_t action,uint32_t value)
 {
     if(!commit_editor())return;
-    if(page->composer){notes_composer_caret(page->composer,&page->caret,false);if(page->caret.block)page->block=page->caret.block;}
+    if(page->composer){notes_composer_stop_scroll(page->composer);notes_composer_caret(page->composer,&page->caret,false);if(page->caret.block)page->block=page->caret.block;}
     edit_t edit={.action=action,.id=page->block,.value=value};
     switch(action){
     case A_BACK:

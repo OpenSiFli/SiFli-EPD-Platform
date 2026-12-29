@@ -124,7 +124,11 @@ static void ui_perf(int argc, char **argv)
             (unsigned long)((uint64_t)render.stage[i].ticks * 1000 / RT_TICK_PER_SECOND));
 }
 MSH_CMD_EXPORT(ui_perf, Report UI and render durations or reset the sampling window);
+#endif
 
+#if defined(RT_USING_FINSH) && (defined(EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED))
+#include <finsh.h>
+#include <string.h>
 static volatile uint8_t ui_inspection_pending;
 static void ui_state(int argc, char **argv)
 {
@@ -355,7 +359,11 @@ int main(void)
         epd_crash_mirror_pending_to_sd();
 #if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
         ui_duration_record(4, phase_started);
+#endif
+#if defined(RT_USING_FINSH) && (defined(EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED))
         ui_inspection_process();
+#endif
+#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE) && defined(EPD_HW_BENCH)
         {
             extern void epd_transition_debug_poll(void);
             extern void epd_video_pipe_debug_poll(void);

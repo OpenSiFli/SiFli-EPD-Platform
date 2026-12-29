@@ -4,6 +4,7 @@
 #include "books_prefs.h"
 #include "reader_controls.h"
 #include "reader_curl.h"
+#include "reader_vscroll.h"
 #include "reader_aloud.h"
 #include "../common/reader/reader.h"
 #include "../common/reader/reader_note_ui.h"
@@ -12,10 +13,12 @@
 #include <string.h>
 
 enum {
-    AUTOTURN_TICK_MS       = 250u,
-    AUTOTURN_KEEPAWAKE_MS  = 4000u,
-    AUTOTURN_EOF_SETTLE_MS = 1200u,
-    AUTOTURN_TURN_MAX_MS   = 5000u
+    AUTOTURN_TURN_POLL_MS      = 200u,
+    AUTOTURN_PAUSED_POLL_MS    = 1000u,
+    AUTOTURN_FIRE_SLOP_MS      = 30u,
+    AUTOTURN_EOF_SETTLE_MS     = 1200u,
+    AUTOTURN_TURN_MAX_MS       = 5000u,
+    AUTOTURN_UNATTENDED_MAX_MS = 30u * 60u * 1000u
 };
 
 static struct {
@@ -23,7 +26,7 @@ static struct {
     lv_timer_t *timer;
     uint32_t accum_ms;
     uint32_t last_tick;
-    uint32_t last_keepawake_tick;
+    uint32_t last_user_tick;
     bool turning;
     uint32_t turn_started_tick;
     unsigned pre_page;
@@ -52,6 +55,15 @@ static void timer_destroy(void)
         lv_timer_delete(s_at.timer);
         s_at.timer = NULL;
     }
+}
+
+static void autoturn_schedule(uint32_t delay_ms)
+{
+    if (!s_at.timer) return;
+    if (delay_ms < 20u) delay_ms = 20u;
+    lv_timer_set_period(s_at.timer, delay_ms);
+    lv_timer_reset(s_at.timer);
+    lv_timer_resume(s_at.timer);
 }
 
 static void snapshot_position(void)
@@ -83,7 +95,7 @@ static void stop_internal(bool show_toast, const char *custom_toast)
     s_at.interval_sec = 0u;
     s_at.accum_ms = 0u;
     s_at.last_tick = 0u;
-    s_at.last_keepawake_tick = 0u;
+    s_at.last_user_tick = 0u;
     s_at.turning = false;
     s_at.turn_started_tick = 0u;
     s_at.pre_has_anchor = false;
@@ -104,20 +116,26 @@ static void autoturn_curl_commit_cb(int dir, void *user)
         return;
     if (!books_aloud_turn(dir))
         ui_reader_turn(dir);
+    reader_pipe_commit_bind();
     if (books_service)
         epd_service_ui_request(books_service, 0);
+}
+
+static bool is_user_modal_paused(void)
+{
+    if (!current) return false;
+    return current->reader_panel != NULL || current->popup != NULL ||
+           epd_reader_note_visible() || reader_curl_active() || reader_vscroll_active();
 }
 
 static bool is_paused(void)
 {
     if (!current || !current->foreground || current->id != UI_PAGE_READER) return true;
-    if (current->reader_panel || current->popup) return true;
+    if (is_user_modal_paused()) return true;
     if (current->reader_rotating || current->reader_rotate_pending || current->reader_reflow_pending)
         return true;
-    if (epd_reader_note_visible()) return true;
     if (books_aloud_active()) return true;
     if (storage_changing() || pending_page != NAV_IDLE) return true;
-    if (reader_curl_active()) return true;
     const ui_reader_view_t *v = ui_reader_view();
     if (!v->ready || ui_reader_waiting()) return true;
     return false;
@@ -146,6 +164,7 @@ static void autoturn_tick_cb(lv_timer_t *timer)
     }
 
     uint32_t now = lv_tick_get();
+    uint32_t target_ms = (uint32_t)s_at.interval_sec * 1000u;
 
     /* While waiting for our triggered page turn to commit and settle: */
     if (s_at.turning) {
@@ -155,13 +174,18 @@ static void autoturn_tick_cb(lv_timer_t *timer)
             s_at.turning = false;
             s_at.accum_ms = 0u;
             s_at.last_tick = now;
+            if (is_user_modal_paused()) s_at.last_user_tick = now;
+            autoturn_schedule(AUTOTURN_PAUSED_POLL_MS);
             return;
         }
-        if (reader_curl_active() || ui_reader_waiting() || !v->ready) {
+        if (reader_curl_active() || reader_vscroll_active() || ui_reader_waiting() || !v->ready) {
             if (lv_tick_elaps(s_at.turn_started_tick) >= AUTOTURN_TURN_MAX_MS) {
                 s_at.turning = false;
                 s_at.accum_ms = 0u;
                 s_at.last_tick = now;
+                autoturn_schedule(target_ms);
+            } else {
+                autoturn_schedule(AUTOTURN_TURN_POLL_MS);
             }
             return;
         }
@@ -169,6 +193,8 @@ static void autoturn_tick_cb(lv_timer_t *timer)
             s_at.turning = false;
             s_at.accum_ms = 0u;
             s_at.last_tick = now;
+            /* Enter full unbroken sleep interval (5/10/15/20 s) for DEEP standby. */
+            autoturn_schedule(target_ms);
             return;
         }
         if ((lv_refreshing_done() && lv_tick_elaps(s_at.turn_started_tick) >= AUTOTURN_EOF_SETTLE_MS) ||
@@ -179,34 +205,43 @@ static void autoturn_tick_cb(lv_timer_t *timer)
             stop_internal(false, BR(autoturn_eof));
             return;
         }
+        autoturn_schedule(AUTOTURN_TURN_POLL_MS);
         return;
     }
 
     /* Hold & reset countdown cleanly while modal/menu/popup/rotation/curl is active. */
     if (is_paused()) {
+        if (is_user_modal_paused()) s_at.last_user_tick = now;
         s_at.accum_ms = 0u;
         s_at.last_tick = now;
+        autoturn_schedule(AUTOTURN_PAUSED_POLL_MS);
         return;
     }
 
-    /* Keep screen awake while actively auto-reading so Screen Sleep doesn't interrupt. */
-    if (!s_at.last_keepawake_tick || lv_tick_elaps(s_at.last_keepawake_tick) >= AUTOTURN_KEEPAWAKE_MS) {
-        lv_display_trigger_activity(NULL);
-        s_at.last_keepawake_tick = now;
+    /* Fall-asleep safety cap: stop after 30 min with no user interaction so
+     * Auto-Lock and system Deep Sleep can engage instead of draining the battery. */
+    if (s_at.last_user_tick && lv_tick_elaps(s_at.last_user_tick) >= AUTOTURN_UNATTENDED_MAX_MS) {
+#if !defined(BUILD_DLMODULE) || (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+        rt_kprintf("books autoturn: unattended timeout page=%u\n", v->page);
+#endif
+        stop_internal(false, BR(autoturn_timeout));
+        return;
     }
 
     if (!s_at.last_tick) {
         s_at.last_tick = now;
+        autoturn_schedule(target_ms);
         return;
     }
     uint32_t dt = now - s_at.last_tick;
     s_at.last_tick = now;
-    if (dt > 2000u) dt = AUTOTURN_TICK_MS;
+    if (dt > target_ms) dt = target_ms;
     s_at.accum_ms += dt;
 
-    uint32_t target_ms = (uint32_t)s_at.interval_sec * 1000u;
-    if (s_at.accum_ms < target_ms)
+    if (s_at.accum_ms + AUTOTURN_FIRE_SLOP_MS < target_ms) {
+        autoturn_schedule(target_ms - s_at.accum_ms);
         return;
+    }
 
     /* Fast end-of-book check before firing a turn. */
     if (v->pages > 0u && !v->indexing && v->page >= v->pages) {
@@ -218,16 +253,22 @@ static void autoturn_tick_cb(lv_timer_t *timer)
     }
 
     /* Wait until panel refresh is idle unless curl keep-alive pipe is ready. */
-    if (!lv_refreshing_done() && !epd_app_direct_pipe_active())
+    if (!lv_refreshing_done() && !epd_app_direct_pipe_active()) {
+        autoturn_schedule(AUTOTURN_TURN_POLL_MS);
         return;
+    }
+
+    /* Refresh LVGL inactivity once per page turn (5..20 s < 60 s min lock timeout)
+     * so Screen Lock doesn't interrupt without needing any mid-interval wakeups. */
+    lv_display_trigger_activity(NULL);
 
     snapshot_position();
     bool dispatched_curl = false;
     if (books_prefs_get()->tap_zone == BOOKS_TAP_CURL &&
         current->screen && current->reader_body) {
-        dispatched_curl = reader_curl_animate_turn(
+        dispatched_curl = reader_curl_animate_turn_ex(
             current->screen, current->reader_body, +1,
-            (lv_obj_get_height(current->screen) * 78) / 100,
+            (lv_obj_get_height(current->screen) * 78) / 100, true,
             autoturn_curl_commit_cb, NULL);
         if (!dispatched_curl) {
             bool at_edge = false;
@@ -244,6 +285,7 @@ static void autoturn_tick_cb(lv_timer_t *timer)
         }
     }
     if (!dispatched_curl) {
+        reader_vscroll_cancel(false);
         ui_reader_turn(+1);
         if (books_service) epd_service_ui_request(books_service, 0);
     }
@@ -255,6 +297,7 @@ static void autoturn_tick_cb(lv_timer_t *timer)
     s_at.turn_started_tick = now;
     s_at.accum_ms = 0u;
     s_at.last_tick = now;
+    autoturn_schedule(AUTOTURN_TURN_POLL_MS);
 }
 
 uint8_t books_autoturn_seconds(void)
@@ -281,23 +324,23 @@ void books_autoturn_set(uint8_t seconds, bool show_toast)
     if (books_aloud_active())
         books_aloud_stop();
 
+    uint32_t now = lv_tick_get();
     s_at.interval_sec = clean;
     s_at.accum_ms = 0u;
-    s_at.last_tick = lv_tick_get();
-    s_at.last_keepawake_tick = 0u;
+    s_at.last_tick = now;
+    s_at.last_user_tick = now;
     s_at.turning = false;
     s_at.turn_started_tick = 0u;
     s_at.pre_has_anchor = false;
     const char *ident = ui_reader_identity();
     snprintf(s_at.bound_identity, sizeof(s_at.bound_identity), "%s", ident ? ident : "");
 
+    lv_display_trigger_activity(NULL);
+    uint32_t init_delay = is_paused() ? AUTOTURN_PAUSED_POLL_MS : (uint32_t)clean * 1000u;
     if (!s_at.timer)
-        s_at.timer = lv_timer_create(autoturn_tick_cb, AUTOTURN_TICK_MS, NULL);
-    else {
-        lv_timer_set_period(s_at.timer, AUTOTURN_TICK_MS);
-        lv_timer_reset(s_at.timer);
-        lv_timer_resume(s_at.timer);
-    }
+        s_at.timer = lv_timer_create(autoturn_tick_cb, init_delay, NULL);
+    else
+        autoturn_schedule(init_delay);
 
     reader_footer_refresh();
 #if !defined(BUILD_DLMODULE) || (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
@@ -318,7 +361,11 @@ void books_autoturn_stop(bool show_toast)
 void books_autoturn_reset(void)
 {
     if (!s_at.interval_sec) return;
+    uint32_t now = lv_tick_get();
     s_at.accum_ms = 0u;
-    s_at.last_tick = lv_tick_get();
+    s_at.last_tick = now;
+    s_at.last_user_tick = now;
     s_at.turning = false;
+    uint32_t delay = is_paused() ? AUTOTURN_PAUSED_POLL_MS : (uint32_t)s_at.interval_sec * 1000u;
+    autoturn_schedule(delay);
 }

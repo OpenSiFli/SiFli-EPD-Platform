@@ -3457,6 +3457,7 @@ typedef struct {
 } view_command_t;
 static struct {
     epd_activity_work_t *activity;
+    epd_activity_work_t *resume_activity;
     rt_thread_t thread;
     rt_sem_t wake, stopped, next_lock;
     bool stop, paused, suspended, replace, aloud_prefetch, aloud_active;
@@ -7637,11 +7638,13 @@ static void next_page_publish(view_state_t *current)
         next_page_last.neighbor_edge[1] == edge_next)
         return;
 
-    bool wake_ui = ready && (!next_page_last.valid ||
+    bool wake_ui = (ready && (!next_page_last.valid ||
         next_page_last.session != session ||
         !cursor_equal(next_page_last.bound_start, bound_start) ||
         !next_page_last.ready ||
-        (pixels_ready && !next_page_last.pixels_ready));
+        (pixels_ready && !next_page_last.pixels_ready))) ||
+        (nbr_prev && nbr_prev != next_page_last.neighbor[0]) ||
+        (nbr_next && nbr_next != next_page_last.neighbor[1]);
 
     frame_ref(nbr_prev);
     frame_ref(nbr_next);
@@ -7781,6 +7784,7 @@ static void view_worker(void *unused)
     epd_memory_credit_t entered_credit = EPD_MEMORY_OWNER_INVALID;
     epd_resource_kind_t background_kind = EPD_RESOURCE_OPTIONAL;
     bool settled = false, near_denied = false, admission_retried = false, request_denied = false;
+    bool resume_anchor_only = false;
     bool aloud_active_seen = false;
     rt_tick_t aloud_retry_at = 0;
     view_near_retry_t near_retry = {0};
@@ -7790,22 +7794,62 @@ static void view_worker(void *unused)
         view_resource_publish(); view_resource_step();
         rt_enter_critical();
         epd_activity_work_t *accepted = mailbox.activity; mailbox.activity = NULL;
+        epd_activity_work_t *resumed_activity = mailbox.resume_activity; mailbox.resume_activity = NULL;
+        bool has_pending_cmd = mailbox.command.kind != INTENT_NONE || mailbox.configuration != NULL;
         bool stopping = mailbox.stop, suspend_work = mailbox.suspended;
         bool paused_now = mailbox.paused, aloud_prefetch = mailbox.aloud_prefetch;
         bool aloud_active = mailbox.aloud_active;
         rt_exit_critical();
         if (accepted) {
+            epd_activity_work_close(resumed_activity); resumed_activity = NULL;
             epd_activity_work_close(nearby); nearby = NULL;
             epd_activity_work_close(activity); activity = accepted;
             entered_activity = 0; entered_credit = EPD_MEMORY_OWNER_INVALID;
             settled = near_denied = false;
+            resume_anchor_only = false;
             aloud_retry_at = 0;
             memset(&near_retry, 0, sizeof(near_retry));
             admission_retried = request_denied = false;
+        } else if (resumed_activity) {
+            if (stopping || suspend_work) {
+                epd_activity_work_close(resumed_activity); resumed_activity = NULL;
+            } else {
+                /* Replace any ended pre-sleep INTERACTIVE anchor with a fresh
+                 * foreground-page anchor so NEARBY pre-rendering resumes cleanly. */
+                epd_activity_work_close(nearby); nearby = NULL;
+                epd_activity_work_close(activity); activity = resumed_activity;
+                entered_activity = 0; entered_credit = EPD_MEMORY_OWNER_INVALID;
+                settled = near_denied = false;
+                state = current;
+                if (current) {
+                    /* Sleep/pause freed transient buffers (e.g. vscroll pipe/ring)
+                     * and wallpaper may have evicted neighbor frames. Clear any
+                     * pre-sleep optional-pixel/layout block latches so immediate
+                     * +1/-1 neighbors rebuild cleanly after resume. */
+                    view_state_t *contexts[7];
+                    unsigned count = window_contexts(current, contexts);
+                    for (unsigned i = 0; i < count; ++i) {
+                        view_state_t *ctx = contexts[i];
+                        ctx->pixels_blocked = false;
+                        ctx->pixels_memory_blocked = false;
+                        ctx->pixels_retry_ready = false;
+                        ctx->optional_images_blocked = false;
+                        ctx->cache_blocked = UINT_MAX;
+                        ctx->neighbor_attempts = 0;
+                    }
+                }
+                resume_anchor_only = !has_pending_cmd && current && current->initialized &&
+                    current->status.ready && current->frame_published &&
+                    current->published_intent == current->intent &&
+                    !render_frame && !worker_target_needed();
+                aloud_retry_at = 0;
+                memset(&near_retry, 0, sizeof(near_retry));
+                admission_retried = request_denied = false;
+            }
         }
         if (stopping || suspend_work) {
             epd_activity_work_close(nearby); nearby = NULL;
-            if (!settled) { epd_activity_work_close(activity); activity = NULL; }
+            if (!settled) { epd_activity_work_close(activity); activity = NULL; resume_anchor_only = false; }
         }
         if (!stopping && !suspend_work && !paused_now && !request_denied &&
             settled && current && current->initialized && current->status.ready)
@@ -7817,7 +7861,9 @@ static void view_worker(void *unused)
         epd_activity_guard_t guard;
         bool entered = false, admission_failed = false;
         if (!stopping && !suspend_work && !request_denied) {
-            if (!activity && !settled && current && (!current->init_attempted || worker_target_needed())) activity = view_activity_new();
+            if (!activity && !settled && current &&
+                (!current->init_attempted || worker_target_needed() || has_pending_cmd))
+                activity = view_activity_new();
             epd_resource_kind_t kind = worker_aloud_mode ? EPD_RESOURCE_CONTINUOUS :
                 (current ? worker_background_kind(current) : EPD_RESOURCE_OPTIONAL);
             if (worker_aloud_mode) {
@@ -7889,6 +7935,13 @@ static void view_worker(void *unused)
                     else epd_activity_work_close(nearby);
                     nearby = NULL; near_denied = true;
                     if (worker_aloud_mode) aloud_retry_at = rt_tick_get() + rt_tick_from_millisecond(300);
+                }
+                else if (resume_anchor_only) {
+                    /* Resume anchor refresh failed on an already-displayed page:
+                     * settle cleanly without failing the visible page so OPTIONAL
+                     * background work can still rebuild evicted neighbors. */
+                    epd_activity_work_close(activity); activity = NULL;
+                    settled = true; resume_anchor_only = false;
                 }
                 else {
                     /* A queued input owns its command until admission. Allow
@@ -8129,10 +8182,19 @@ static void view_worker(void *unused)
                     neighbors_prepare(current);
                     window_prepare(current, false);
                 } else if (near_frames_pending() || preview_ahead_pending()) {
-                    /* Neighbor input and layout can advance between local
-                     * frames. Pixel preparation keeps its normal turn order. */
-                    neighbors_prepare(current);
-                    window_prepare(current, false);
+                    /* Finish immediate in-chapter +1 page pixels with uncontested ACPU
+                     * before opening adjacent-chapter EPUB/TXT decompression, so vertical
+                     * scroll and forward page turn unlock ~600-800 ms sooner after open/wake. */
+                    bool local_next_first = current->display &&
+                        !current->pixels_blocked && current->cache_blocked == UINT_MAX &&
+                        !window_end(current, current->display->cursor, current->display->eof) &&
+                        !neighbor_find_ready(current, +1, NULL);
+                    if (!local_next_first) {
+                        /* Neighbor input and layout can advance between local
+                         * frames. Pixel preparation keeps its normal turn order. */
+                        neighbors_prepare(current);
+                        window_prepare(current, false);
+                    }
                 } else window_service(current, &speculative);
             }
             if (view.status.ready && view.display && !view.failure && !view.display_pending) {
@@ -8215,11 +8277,16 @@ static void view_worker(void *unused)
             epd_activity_work_close(nearby); nearby = NULL;
             epd_activity_work_close(activity); activity = NULL;
             settled = near_denied = true;
+            resume_anchor_only = false;
         }
-        if (activity && !settled && current && (view.failure || request_memory_failed(current) ||
+        bool just_settled = false;
+        if (!settled && current && (view.failure || request_memory_failed(current) ||
             (view.frame_published && view.published_intent == view.intent && !render_frame && !worker_target_needed()))) {
-            if (!view.failure && !request_memory_failed(current) && epd_activity_work_settle(activity)) settled = true;
+            if (activity && !view.failure && !request_memory_failed(current) && epd_activity_work_settle(activity))
+                settled = true;
             else { epd_activity_work_close(activity); activity = NULL; settled = true; }
+            resume_anchor_only = false;
+            just_settled = true;
         }
         if (settled && current && !paused && !suspended) core_background_pause(false);
         /* Compute the idle delay BEFORE closing nearby: ending a credit bumps
@@ -8246,8 +8313,15 @@ static void view_worker(void *unused)
         if (current && !suspended && !request_denied && !view.init_attempted)
             worker_wait(current, rt_tick_from_millisecond(20));
         else if (idle) worker_wait(current, RT_WAITING_FOREVER);
+        else if (just_settled && !nearby && !near_denied &&
+                 (worker_aloud_mode || idle_delay < rt_tick_from_millisecond(100)))
+            worker_wait(current, 0);
         else worker_wait(current, near_denied ? rt_tick_from_millisecond(100) : idle_delay);
     }
+    rt_enter_critical();
+    epd_activity_work_t *rem_resume = mailbox.resume_activity; mailbox.resume_activity = NULL;
+    rt_exit_critical();
+    epd_activity_work_close(rem_resume);
     epd_activity_work_close(nearby); epd_activity_work_close(activity);
     neighbor_frames_clear();
     state = primary_state = NULL;
@@ -8308,6 +8382,13 @@ static void ui_root_deleted(lv_event_t *event)
     if (lv_event_get_target_obj(event) != ui.root) return;
     epd_reader_note_close();
     ui.root = ui.bitmap = NULL;
+}
+void epd_reader_neighbor_release_dir(int direction)
+{
+    if (!direction) return;
+    unsigned idx = direction > 0 ? 1u : 0u;
+    frame_release(ui.curl_pinned[idx]);
+    ui.curl_pinned[idx] = NULL;
 }
 void epd_reader_neighbor_release(void)
 {
@@ -8385,6 +8466,7 @@ void epd_reader_close(void)
     frame_release(ui.bound); frame_release(ui.ready); ui.bound = ui.ready = NULL;
     rt_enter_critical();
     epd_activity_work_t *activity = mailbox.activity; mailbox.activity = NULL;
+    epd_activity_work_t *resume_activity = mailbox.resume_activity; mailbox.resume_activity = NULL;
     view_state_t *incoming = mailbox.incoming, *configuration = mailbox.configuration;
     view_frame_t *ready = mailbox.ready, *ack = mailbox.ack;
     mailbox.incoming = mailbox.configuration = NULL; mailbox.ready = mailbox.ack = NULL;
@@ -8403,6 +8485,7 @@ void epd_reader_close(void)
 #endif
     rt_exit_critical();
     epd_activity_work_close(activity);
+    epd_activity_work_close(resume_activity);
     /* These contexts have not been admitted to the worker. */
     if (incoming) state_dispose(incoming);
     if (configuration) state_dispose(configuration);
@@ -8802,8 +8885,27 @@ void epd_reader_aloud_active(bool active)
 void epd_reader_suspend(bool suspended)
 {
     if (suspended) epd_reader_note_close();
-    rt_enter_critical(); bool changed = mailbox.suspended != suspended; mailbox.suspended = suspended; rt_exit_critical();
-    if (!changed) return;
+    epd_activity_work_t *fresh_anchor = NULL;
+    if (!suspended && ui.session && !font_request.context)
+        fresh_anchor = view_activity_new();
+    epd_activity_work_t *old_anchor = NULL;
+    bool installed_anchor = false;
+    rt_enter_critical();
+    bool changed = mailbox.suspended != suspended;
+    mailbox.suspended = suspended;
+    if (suspended) {
+        old_anchor = mailbox.resume_activity;
+        mailbox.resume_activity = NULL;
+    } else if (fresh_anchor) {
+        old_anchor = mailbox.resume_activity;
+        mailbox.resume_activity = fresh_anchor;
+        fresh_anchor = NULL;
+        installed_anchor = true;
+    }
+    rt_exit_critical();
+    epd_activity_work_close(old_anchor);
+    epd_activity_work_close(fresh_anchor);
+    if (!changed && !installed_anchor) return;
     if (suspended) view_cancel();
     epd_reader_worker_wake(); wake_view();
 }

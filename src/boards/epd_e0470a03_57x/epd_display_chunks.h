@@ -55,6 +55,10 @@ void epd_display_set_prepare_binary(bool enable);
 bool epd_display_pipe_begin(uint8_t drive_b, uint8_t drive_w, uint8_t pre_b);
 bool epd_display_pipe_active(void);
 void epd_display_pipe_set_dither(bool enable);
+void epd_display_pipe_set_continuous(bool enable);
+void epd_display_pipe_set_dc_balanced(bool enable);
+uint32_t epd_display_pipe_subframe(void);
+bool epd_display_pipe_wait_vsync(uint32_t stride_sf, uint32_t timeout_ms);
 void epd_display_pipe_l8_portrait(const uint8_t *pixels, uint32_t stride,
                                   uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
 void epd_display_pipe_l8_landscape(const uint8_t *pixels, uint32_t stride,
@@ -94,6 +98,21 @@ uint32_t epd_display_pipe_curl_frame(bool landscape, uint16_t canvas_x, uint16_t
                                      int dir,
                                      const epd_display_curl_page_t *top_page,
                                      const epd_display_curl_page_t *bot_page);
+uint32_t epd_display_pipe_vscroll_portrait(uint16_t vx, uint16_t vy,
+                                           uint16_t vw, uint16_t vh,
+                                           const uint64_t *strip_bits,
+                                           uint16_t strip_w,
+                                           uint16_t ring_words,
+                                           int32_t scroll_y);
+/* Shift portrait rectangle [vx, vx+vw) x [vy, vy+vh) vertically by delta_y px
+ * directly in the 1-bit glass mirror + Ring-LUT mixed[] (~2.5-3.5 ms):
+ *   delta_y < 0: content moves UP by |delta_y| (scrolling down)
+ *   delta_y > 0: content moves DOWN by delta_y (scrolling up)
+ * Returns true when the shift was applied; leaves the newly exposed |delta_y|-px
+ * edge strip untouched for LVGL/EPIC to paint in the same subframe batch. */
+bool epd_display_pipe_vshift_portrait(uint16_t vx, uint16_t vy,
+                                      uint16_t vw, uint16_t vh,
+                                      int32_t delta_y);
 void epd_display_pipe_commit(void);
 void epd_display_pipe_request_stop(bool polish_after);
 void epd_display_pipe_abort(void);

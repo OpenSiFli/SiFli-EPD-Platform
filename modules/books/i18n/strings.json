@@ -520,6 +520,10 @@
       "zh_cn": "翻页",
       "en_us": "Flip"
     },
+    "books_reader_tap_vscroll": {
+      "zh_cn": "滚动",
+      "en_us": "Scroll"
+    },
     "books_reader_key_swap": {
       "zh_cn": "实体键反转",
       "en_us": "Swap keys"
@@ -743,6 +747,10 @@
     "books_reader_autoturn_eof": {
       "zh_cn": "已到最后一页，自动翻页已停止",
       "en_us": "Reached the last page. Auto turn stopped."
+    },
+    "books_reader_autoturn_timeout": {
+      "zh_cn": "长时间无操作，自动翻页已停止",
+      "en_us": "No activity for 30 min. Auto turn stopped."
     },
     "books_reader_autoturn_badge": {
       "zh_cn": "自动%u秒",

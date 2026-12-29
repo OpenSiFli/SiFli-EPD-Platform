@@ -94,6 +94,8 @@ enum { SOURCE_IO_OPEN, SOURCE_IO_FSTAT, SOURCE_IO_SEEK, SOURCE_IO_CLOSE, SOURCE_
 #if LOCAL_BUILTIN_ENABLED
 #define LOCAL_BUILTIN_CACHE_BYTES (64u * 1024u)
 #define LOCAL_BUILTIN_MEMORY_LIMIT (512u * 1024u)
+#define WARM_PIXEL_LIMIT (512u * 1024u)
+#define WARM_HASH_SIZE 64u
 typedef struct {
     remote_font_t *active_font;
     crf_codepoint letters[EPD_FONT_BATCH_MAX];
@@ -135,6 +137,10 @@ struct glyph {
     lv_draw_buf_t bitmap;
     void *allocation;
     size_t charge, resource_bytes;
+#if LOCAL_BUILTIN_ENABLED
+    crf_style warm_style;
+    uint32_t warm_signature;
+#endif
 };
 struct remote_font {
     lv_font_t font;
@@ -145,6 +151,10 @@ struct remote_font {
     crf_style style;
     crf_metrics metrics;
     uint32_t id, generation, references, draws, request;
+#if LOCAL_BUILTIN_ENABLED
+    uint32_t warm_sig;
+    bool keep_warm;
+#endif
     rt_tick_t pixel_wait_since, retry_since, remote_memory_since;
     epd_memory_recovery_t memory_recovery, descriptor_recovery;
     unsigned purpose, bypasses;
@@ -170,6 +180,10 @@ extern struct rt_memheap app_image_psram_memheap;
 static int remote_resource_shrink(void *, uint32_t, size_t, size_t *);
 static remote_font_t *fonts, *work_head, *work_tail;
 static glyph_t *buckets[HASH_SIZE], *tickets[HASH_SIZE], *oldest, *newest;
+#if LOCAL_BUILTIN_ENABLED
+static glyph_t *warm_buckets[WARM_HASH_SIZE];
+static size_t warm_pixel_bytes;
+#endif
 static size_t descriptor_bytes, pixel_bytes;
 static unsigned font_count;
 static uint32_t generation, glyph_ticket;
@@ -400,6 +414,47 @@ static bool valid(remote_font_t *f)
 
 static unsigned hash(remote_font_t *f, uint32_t letter)
 { return (unsigned)(((uintptr_t)f >> 4) ^ letter) % HASH_SIZE; }
+#if LOCAL_BUILTIN_ENABLED
+static unsigned warm_hash(crf_style style, uint32_t letter)
+{
+    uint32_t h = letter ^ ((uint32_t)style.size_px * 2654435761u) ^
+                 ((uint32_t)style.weight << 16) ^ ((uint32_t)style.oblique << 20);
+    return (unsigned)(h & (WARM_HASH_SIZE - 1u));
+}
+static bool warm_style_eq(crf_style a, crf_style b)
+{ return a.size_px == b.size_px && a.weight == b.weight && a.oblique == b.oblique; }
+static glyph_t *warm_lookup(crf_style style, uint32_t signature, uint32_t letter)
+{
+    for (glyph_t *g = warm_buckets[warm_hash(style, letter)]; g; g = g->hash_next)
+        if (g->letter == letter && g->warm_signature == signature &&
+            warm_style_eq(g->warm_style, style))
+            return g;
+    return NULL;
+}
+static void warm_park(glyph_t *g, crf_style style, uint32_t signature)
+{
+    glyph_t **link = &buckets[hash(g->font, g->letter)];
+    while (*link != g) link = &(*link)->hash_next;
+    *link = g->hash_next;
+    link = &tickets[g->ticket % HASH_SIZE];
+    while (*link != g) link = &(*link)->ticket_next;
+    *link = g->ticket_next;
+    g->font = NULL;
+    g->ticket = 0;
+    g->ticket_next = NULL;
+    g->wanted = g->busy = g->render = g->remote_memory = false;
+    g->eager = EAGER_NONE;
+    g->purpose = 0;
+    g->bypasses = 0;
+    g->warm_style = style;
+    g->warm_signature = signature;
+    unsigned wb = warm_hash(style, g->letter);
+    g->hash_next = warm_buckets[wb];
+    warm_buckets[wb] = g;
+    warm_pixel_bytes += g->charge;
+    resource_glyph_refresh(g);
+}
+#endif
 static glyph_t *lookup(remote_font_t *f, uint32_t letter)
 {
     for (glyph_t *g = buckets[hash(f, letter)]; g; g = g->hash_next)
@@ -420,6 +475,9 @@ static void touch(glyph_t *g)
 }
 static void drop_pixels(glyph_t *g)
 {
+#if LOCAL_BUILTIN_ENABLED
+    if (!g->font) warm_pixel_bytes -= g->charge;
+#endif
     epd_app_free(g->allocation); g->allocation = NULL;
     pixel_bytes -= g->charge; g->charge = 0; g->pixels = false;
     memset(&g->bitmap, 0, sizeof(g->bitmap));
@@ -429,15 +487,67 @@ static void drop_glyph(glyph_t *g)
 {
     remote_font_t *font = g->font;
     bool pending = g->remote_memory;
-    glyph_t **link = &buckets[hash(g->font, g->letter)];
-    while (*link != g) link = &(*link)->hash_next;
-    *link = g->hash_next;
-    link = &tickets[g->ticket % HASH_SIZE];
-    while (*link != g) link = &(*link)->ticket_next;
-    *link = g->ticket_next;
+    if (g->font) {
+        glyph_t **link = &buckets[hash(g->font, g->letter)];
+        while (*link != g) link = &(*link)->hash_next;
+        *link = g->hash_next;
+        link = &tickets[g->ticket % HASH_SIZE];
+        while (*link != g) link = &(*link)->ticket_next;
+        *link = g->ticket_next;
+    }
+#if LOCAL_BUILTIN_ENABLED
+    else {
+        glyph_t **link = &warm_buckets[warm_hash(g->warm_style, g->letter)];
+        while (*link != g) link = &(*link)->hash_next;
+        *link = g->hash_next;
+    }
+#endif
     unlink_lru(g); drop_pixels(g); remote_reclaimable -= g->resource_bytes; descriptor_bytes -= sizeof(*g); epd_app_free(g);
-    if (pending) remote_memory_progress(font);
+    if (pending && font) remote_memory_progress(font);
 }
+#if LOCAL_BUILTIN_ENABLED
+static glyph_t *warm_adopt(remote_font_t *f, uint32_t letter)
+{
+    if (!f || f->id || f->leased || !f->primary || f->primary->identity.source_id)
+        return NULL;
+    uint32_t sig = f->primary->identity.signature;
+    unsigned wb = warm_hash(f->style, letter);
+    glyph_t **link = &warm_buckets[wb];
+    while (*link) {
+        glyph_t *g = *link;
+        if (g->letter == letter && g->warm_signature == sig &&
+            warm_style_eq(g->warm_style, f->style)) {
+            if (glyph_ticket == UINT32_MAX) return NULL;
+            *link = g->hash_next;
+            warm_pixel_bytes -= g->charge;
+            g->font = f;
+            g->ticket = ++glyph_ticket;
+            g->dsc.gid.index = g->ticket;
+            unsigned b = hash(f, letter);
+            g->hash_next = buckets[b];
+            buckets[b] = g;
+            b = g->ticket % HASH_SIZE;
+            g->ticket_next = tickets[b];
+            tickets[b] = g;
+            touch(g);
+            resource_glyph_refresh(g);
+            return g;
+        }
+        link = &(*link)->hash_next;
+    }
+    return NULL;
+}
+static void retire_glyph(glyph_t *g, const remote_font_t *f)
+{
+    if (f->keep_warm && g->descriptor && g->pixels && !g->error &&
+        warm_pixel_bytes + g->charge <= WARM_PIXEL_LIMIT &&
+        !warm_lookup(f->style, f->warm_sig, g->letter)) {
+        warm_park(g, f->style, f->warm_sig);
+        return;
+    }
+    drop_glyph(g);
+}
+#endif
 static bool evictable(const glyph_t *g)
 { return !g->pins && !g->draws && !g->busy && !g->wanted; }
 size_t ui_reader_font_remote_reclaim_pixels(size_t min_available)
@@ -593,6 +703,10 @@ static glyph_t *get_glyph_recovery(remote_font_t *f, uint32_t letter, epd_memory
 {
     glyph_t *g = lookup(f, letter);
     if (g) { touch(g); return g; }
+#if LOCAL_BUILTIN_ENABLED
+    g = warm_adopt(f, letter);
+    if (g) return g;
+#endif
     g = cache_allocate_recovery_for(f->owner, sizeof(*g), false, recovery);
     if (!g) return NULL;
     memset(g, 0, sizeof(*g)); g->font = f; g->letter = letter;
@@ -785,6 +899,8 @@ void ui_reader_font_remote_resume_cleanup(void)
     bool cleanup = false;
     lock();
     for (remote_font_t *f = fonts; f; f = f->next) {
+        f->pixel_waiting = false;
+        f->pixel_wait_reported = false;
         if (!f->sleep_parked) continue;
         f->sleep_parked = false;
         schedule(f);
@@ -1927,6 +2043,10 @@ static bool run_local_batch(batch_t *batch)
     bool done_ok = true;
     while (first < batch->count) {
         if (!source_valid(f)) { done_ok = false; break; }
+        if (lowered && f->purpose == EPD_COMPUTE_FOREGROUND) {
+            rt_thread_control(rt_thread_self(), RT_THREAD_CTRL_CHANGE_PRIORITY, &fg_prio);
+            lowered = false;
+        }
         uint32_t remaining = batch->count - first;
         uint32_t chunk = (batch->render && remaining > 16u) ? 16u : remaining;
         crf_result res;
@@ -2248,14 +2368,27 @@ static void retire(remote_font_t *f)
     if (f->batches[0].failures || f->batches[1].failures)
         batch_report(f->id, f->generation, f->batches);
     lock(); face_t *a = f->primary, *b = f->fallback;
+#if LOCAL_BUILTIN_ENABLED
+    f->keep_warm = !f->id && !f->leased && a && !a->identity.source_id && ui_font_source_builtin_ready();
+    f->warm_sig = f->keep_warm ? a->identity.signature : 0u;
+#endif
     f->primary = f->fallback = NULL; unlock();
     release_source(a); release_source(b);
     lock();
     if (f->leased) { reading_font_release(&f->lease); f->leased = false; }
     f->retired = true;
-    for (glyph_t *g = oldest, *next; g; g = next) {
-        next = g->newer;
-        if (g->font == f) { g->wanted = false; g->busy = false; resource_glyph_refresh(g); if (!g->pins && !g->draws) drop_glyph(g); }
+    for (glyph_t *g = newest, *prev; g; g = prev) {
+        prev = g->older;
+        if (g->font == f) {
+            g->wanted = false; g->busy = false; resource_glyph_refresh(g);
+            if (!g->pins && !g->draws) {
+#if LOCAL_BUILTIN_ENABLED
+                retire_glyph(g, f);
+#else
+                drop_glyph(g);
+#endif
+            }
+        }
     }
     unlock();
 }
@@ -2366,7 +2499,16 @@ static void worker_entry(void *unused)
                 if (g->font == f && g->wanted && !g->error) { pending = true; break; }
             bool freed_slot = f->error && f->retired && !f->references && !f->draws;
             if (freed_slot) {
-                for (glyph_t *g = oldest, *next; g; g = next) { next = g->newer; if (g->font == f) drop_glyph(g); }
+                for (glyph_t *g = newest, *prev; g; g = prev) {
+                    prev = g->older;
+                    if (g->font == f) {
+#if LOCAL_BUILTIN_ENABLED
+                        retire_glyph(g, f);
+#else
+                        drop_glyph(g);
+#endif
+                    }
+                }
                 remote_font_t **p = &fonts; while (*p != f) p = &(*p)->next; *p = f->next;
                 if (f->parent) unref(f->parent);
                 if (f->owner != EPD_MEMORY_OWNER_SYSTEM && f->owner != EPD_MEMORY_OWNER_INVALID)

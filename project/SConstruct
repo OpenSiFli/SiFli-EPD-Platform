@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.abspath('../tools'))
 test_debug = ARGUMENTS.get('TEST_DEBUG') == '1'
 release_slim = ARGUMENTS.get('RELEASE_SLIM') == '1'
 skip_oobe = ARGUMENTS.get('SKIP_OOBE') == '1'
-debug_console = test_debug or (ARGUMENTS.get('DEBUG_CONSOLE') == '1')
+debug_console = (ARGUMENTS.get('DEBUG_CONSOLE') == '1') or (test_debug and ARGUMENTS.get('DEBUG_CONSOLE') != '0')
 if release_slim and (test_debug or skip_oobe or ARGUMENTS.get('DEBUG_CONSOLE') == '1'):
     raise ValueError('RELEASE_SLIM=1 cannot be combined with TEST_DEBUG=1, SKIP_OOBE=1 or DEBUG_CONSOLE=1')
 

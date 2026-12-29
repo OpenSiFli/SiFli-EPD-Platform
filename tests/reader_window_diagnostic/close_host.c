@@ -15,7 +15,7 @@ static struct {
     void *save,*user;bool pending;int turn_delta;reader_view_t info;
 } ui;
 static struct {
-    epd_activity_work_t *activity;view_state_t *incoming,*configuration;
+    epd_activity_work_t *activity,*resume_activity;view_state_t *incoming,*configuration;
     view_frame_t *ready,*ack;bool replace,stop,paused,suspended,rejected;
     uint32_t session,intent;unsigned error,work;
     struct {view_frame_t *origin;unsigned kind;} command;

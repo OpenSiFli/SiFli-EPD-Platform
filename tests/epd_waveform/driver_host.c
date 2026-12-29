@@ -104,7 +104,7 @@ static unsigned overflow_complete_at;
 static unsigned power_good_waits, vcom_resumes, standby_offs, standby_drops;
 static bool fail_power, mock_tps_standby;
 static rt_tick_t rail_start;
-static int modes_seen[1024];
+static int modes_seen[4096];
 static void BSP_LCD_PowerUp(void){++power_ons;}
 static void BSP_LCD_GMODE_Set(int x){(void)x;}
 static void BSP_GPIO_Set(int x,int y,int z){(void)x;(void)y;(void)z;}
@@ -119,9 +119,9 @@ static void HAL_LCDC_LayerSetFormat(LCDC_HandleTypeDef*l,int n,int f){l->Layer[n
 static void HAL_LCDC_LayerSetData(LCDC_HandleTypeDef*l,int n,void*p,int a,int b,int c,int d){(void)l;(void)n;(void)p;(void)a;(void)b;(void)c;(void)d;}
 typedef uint32_t LCDC_AColorDef;
 static void HAL_LCDC_LayerSetLTab(LCDC_HandleTypeDef*l,int n,LCDC_AColorDef*p){(void)l;(void)n;(void)p;}
-static uint8_t lels_seen[1024];
+static uint8_t lels_seen[4096];
 static uint8_t current_lel = 20u;
-static int HAL_LCDC_SendLayerData_IT(LCDC_HandleTypeDef*l){CHECK(sends<1024);lels_seen[sends]=current_lel;modes_seen[sends++]=ref57_wave_get_selected_mode();if(sends==fail_send_at){if(l->XferErrorCallback)l->XferErrorCallback(l);return -1;}return HAL_OK;}
+static int HAL_LCDC_SendLayerData_IT(LCDC_HandleTypeDef*l){CHECK(sends<4096);lels_seen[sends]=current_lel;modes_seen[sends++]=ref57_wave_get_selected_mode();if(sends==fail_send_at){if(l->XferErrorCallback)l->XferErrorCallback(l);return -1;}return HAL_OK;}
 static void epd_e0470a03_timing_stop(void){}
 static void epd_e0470a03_timing_release(void){}
 static bool epd_e0470a03_timing_prepare(LCDC_HandleTypeDef*l){(void)l;return true;}
@@ -164,6 +164,7 @@ static void tps_enable_vcom(void){++vcom_resumes;host_tick+=2;}
 static int rt_sem_init(struct rt_semaphore*s,const char*n,int v,int f){(void)n;(void)f;s->count=v;return 0;}
 static int rt_sem_release(struct rt_semaphore*s){++s->count;return 0;}
 static int rt_sem_take(struct rt_semaphore*s,int t){(void)t;CHECK(s->count);--s->count;return 0;}
+static int rt_sem_trytake(struct rt_semaphore*s){if(!s->count)return -1;--s->count;return 0;}
 static rt_thread_t rt_thread_create(const char*n,void(*f)(void*),void*p,int stack,int prio,int tick){(void)n;(void)f;(void)p;(void)stack;(void)prio;(void)tick;return (void*)1;}
 static int rt_thread_startup(rt_thread_t t){(void)t;return 0;}
 static void *epd_app_alloc(size_t n,int place){(void)place;return malloc(n);}
@@ -1309,8 +1310,331 @@ static void driver_p0_checks(void)
         }
         epd_display_discard_prepared();
         CHECK(!prepare_binary);
+
+        /* 85.4 Hz 1-bit Ring-Buffer Vertical Scroll (epd_display_pipe_vscroll_portrait):
+         * - Unaligned vy=100, vw=64, vh=160, ring_words=32 (2048 px wraparound)
+         * - Pixels outside [vx,vx+vw)x[vy,vy+vh) stay strictly untouched (0x77 sentinel)
+         * - Same scroll_y returns 0 dirty words (1-cycle glass[] skip)
+         * - Scrolling across ring boundary (scroll_y=2020) matches exact bit-shifted pattern */
+        memset(mixed, 0x77, sizeof(mixed));
+        shadow_known = true;
+        {
+            enum { VS_VX = 32, VS_VY = 100, VS_VW = 64, VS_VH = 160, VS_RW = 32 };
+            static uint64_t vs_ring[VS_VW * VS_RW];
+            memset(vs_ring, 0xff, sizeof(vs_ring));
+            for (uint32_t lx = 0; lx < VS_VW; ++lx) {
+                uint64_t *col = vs_ring + (size_t)lx * VS_RW;
+                for (uint32_t ry = 0; ry < VS_RW * 64u; ++ry) {
+                    bool black = ((ry % 29u) < 7u) && (((lx + ry) & 3u) == 0u);
+                    if (black) col[ry >> 6] &= ~(1ull << (ry & 63u));
+                }
+            }
+            CHECK(epd_display_pipe_begin(20, 20, 0));
+            const int32_t scrolls[] = { 0, 75, 2020 };
+            for (unsigned si = 0; si < 3u; ++si) {
+                int32_t sy = scrolls[si];
+                uint32_t dw = epd_display_pipe_vscroll_portrait(
+                    VS_VX, VS_VY, VS_VW, VS_VH, vs_ring, VS_VW, VS_RW, sy);
+                CHECK(dw > 0u);
+                epd_display_pipe_commit();
+                uint32_t dw_same = epd_display_pipe_vscroll_portrait(
+                    VS_VX, VS_VY, VS_VW, VS_VH, vs_ring, VS_VW, VS_RW, sy);
+                CHECK(dw_same == 0u);
+                for (unsigned f = 0; f < 4u; ++f) eof();
+            }
+            epd_display_pipe_request_stop(false);
+            while (epd_display_pipe_active()) {
+                if (!finishing) eof();
+                else pump_finish();
+            }
+            CHECK(frame_succeeded && !fast_polish_pending);
+            for (uint32_t lx = 0; lx < VS_VW; ++lx) {
+                uint32_t sx = VS_VX + lx;
+                uint32_t row_base = (PANEL_HEIGHT - 1u - sx) * PANEL_WIDTH;
+                CHECK(mixed[row_base + (VS_VY - 1u)] == 0x77u);
+                CHECK(mixed[row_base + (VS_VY + VS_VH)] == 0x77u);
+                for (uint32_t ly = 0; ly < VS_VH; ++ly) {
+                    uint32_t ry = (uint32_t)(2020 + (int32_t)ly) & (VS_RW * 64u - 1u);
+                    bool black = ((ry % 29u) < 7u) && (((lx + ry) & 3u) == 0u);
+                    uint8_t want = black ? 0x00u : 0xffu;
+                    CHECK(mixed[row_base + VS_VY + ly] == want);
+                }
+            }
+            CHECK(mixed[(PANEL_HEIGHT - 1u - (VS_VX - 1u)) * PANEL_WIDTH + VS_VY + 10u] == 0x77u);
+            CHECK(mixed[(PANEL_HEIGHT - 1u - (VS_VX + VS_VW)) * PANEL_WIDTH + VS_VY + 10u] == 0x77u);
+        }
+
+        /* Full-width 11B/26W/0pre L1-hot inline retirement torture test across
+         * 180 subframes (3 full PIPE_EPOCHS ring wraps): every pixel must retire
+         * cleanly via the inline cyclic slice with zero wraparound re-fire! */
+        memset(mixed, 0xff, sizeof(mixed));
+        shadow_known = true;
+        {
+            enum { FW_RW = 32, FW_VY = 56, FW_VH = 1106 };
+            uint64_t *fw_ring = (uint64_t *)malloc((size_t)PANEL_HEIGHT * FW_RW * sizeof(uint64_t));
+            CHECK(fw_ring != NULL);
+            memset(fw_ring, 0xff, (size_t)PANEL_HEIGHT * FW_RW * sizeof(uint64_t));
+            for (uint32_t lx = 24u; lx < PANEL_HEIGHT - 24u; ++lx) {
+                uint64_t *col = fw_ring + (size_t)lx * FW_RW;
+                for (uint32_t ry = 0u; ry < FW_RW * 64u; ++ry) {
+                    if (((ry % 48u) < 20u) && (((lx + ry) % 5u) == 0u))
+                        col[ry >> 6] &= ~(1ull << (ry & 63u));
+                }
+            }
+            CHECK(epd_display_pipe_begin(11, 26, 0));
+            /* Touch a pixel at row 0, y=60 on sf=0, then scroll for 180 sf (3x PIPE_EPOCHS)
+             * with pixel (x=0, y=60) staying white throughout: it must stay 0xff and
+             * never wrap around or produce any non-HOLD drive after its 26W erase! */
+            int32_t sy = 0;
+            for (unsigned step = 0u; step < 90u; ++step) {
+                sy += 13;
+                uint32_t dw = epd_display_pipe_vscroll_portrait(
+                    0u, FW_VY, PANEL_HEIGHT, FW_VH, fw_ring, PANEL_HEIGHT, FW_RW, sy);
+                CHECK(dw > 0u);
+                epd_display_pipe_commit();
+                eof();
+                eof();
+                /* Margin pixel (lx=0, ly=0) is always pure white paper -> must stay 0xFF! */
+                CHECK(mixed[(PANEL_HEIGHT - 1u) * PANEL_WIDTH + FW_VY] == 0xffu);
+            }
+            /* Verify inline retirement kept pipe_min_end_sf within urgent limit! */
+            CHECK(pipe_subframe >= 180u);
+            CHECK(pipe_subframe <= pipe_min_end_sf + pipe_urgent_age_limit());
+            epd_display_pipe_request_stop(false);
+            while (epd_display_pipe_active()) {
+                if (!finishing) eof();
+                else pump_finish();
+            }
+            CHECK(frame_succeeded && !fast_polish_pending);
+            /* Spot-check final glass state across top, middle, and bottom panel rows! */
+            for (uint32_t lx = 0u; lx < PANEL_HEIGHT; lx += 37u) {
+                uint32_t row_base = (PANEL_HEIGHT - 1u - lx) * PANEL_WIDTH;
+                for (uint32_t ly = 0u; ly < FW_VH; ly += 19u) {
+                    uint32_t ry = (uint32_t)(sy + (int32_t)ly) & (FW_RW * 64u - 1u);
+                    bool white = ((fw_ring[(size_t)lx * FW_RW + (ry >> 6)] >> (ry & 63u)) & 1ull) != 0ull;
+                    CHECK(mixed[row_base + FW_VY + ly] == (white ? 0xffu : 0x00u));
+                }
+            }
+            free(fw_ring);
+        }
+
+        /* Shallow-well scroll profile 11B/26W/0pre + aligned interior tile cache hit regression:
+         * 1) Settled GL16 mid-grays 0x66/0x88/0xCC MUST get full 26W (w_full).
+         * 2) Active B_END after 3 +B sf MUST erase in 12W (b_fired+9); finished B_END -> 20W.
+         * 3) Interrupted W_END after 2 -W sf MUST recover with 7B (qb/2+2).
+         * 4) Non-32-aligned x0=24 repeated portrait blits hit tile cache continue without hang! */
+        memset(mixed, 0xff, sizeof(mixed));
+        CHECK(epd_display_pipe_begin(11, 26, 0));
+        CHECK(pipe_drive_b == 11u && pipe_drive_w == 26u && pipe_pre_b == 0u && !pipe_needs_polish());
+        pipe_build_trans_lut(10u, 12u, 0u);
+        CHECK(pipe_to_w[0x66u] == pipe_encode_w(12u));
+        CHECK(pipe_to_w[0x88u] == pipe_encode_w(12u));
+        CHECK(pipe_to_w[0xccu] == pipe_encode_w(12u));
+        CHECK(pipe_to_w[pipe_encode_b_end((10u + 10u) % PIPE_EPOCHS)] == pipe_encode_w_end((12u + 12u) % PIPE_EPOCHS));
+        CHECK(pipe_to_w[pipe_encode_b_end(9u)] == pipe_encode_w_end((12u + 20u) % PIPE_EPOCHS));
+        CHECK(pipe_to_b[pipe_encode_w_end((10u + 26u) % PIPE_EPOCHS)] == pipe_encode_b_end((12u + 7u) % PIPE_EPOCHS));
+        CHECK(pipe_to_b[pipe_encode_w_end((10u + 18u) % PIPE_EPOCHS)] == pipe_encode_b(12u));
+        static uint8_t l8_box[96 * 64];
+        memset(l8_box, 0xff, sizeof(l8_box));
+        l8_box[10 * 96 + 40] = 0x00u; /* x=64, y=42 inside aligned interior tile */
+        epd_display_pipe_l8_portrait(l8_box, 96, 24, 32, 119, 95);
+        epd_display_pipe_commit();
+        /* Second identical blit hits tile-cache continue on every aligned 32x32 interior tile! */
+        epd_display_pipe_l8_portrait(l8_box, 96, 24, 32, 119, 95);
+        epd_display_pipe_commit();
+        mixed[200] = 0x00u;
+        uint8_t wpx = 0xffu, bpx = 0x00u;
+        epd_display_pipe_l8_landscape(&wpx, 1, 200, 0, 200, 0);
+        epd_display_pipe_commit();
+        for (unsigned s = 1; s <= 200; ++s) {
+            eof();
+            if ((s % 5u) == 0u) epd_display_pipe_commit();
+            if ((s % 25u) == 0u) {
+                bpx ^= 0xffu;
+                epd_display_pipe_l8_landscape(&bpx, 1, 0, 0, 0, 0);
+                epd_display_pipe_commit();
+            }
+            if (s >= 48u) CHECK(mixed[200] == 0xffu && (lut[mixed[200]] & 3u) == 0u);
+        }
+        epd_display_pipe_request_stop(false);
+        while (epd_display_pipe_active()) {
+            if (!finishing) eof();
+            else pump_finish();
+        }
+        CHECK(frame_succeeded && mixed[200] == 0xffu && !fast_polish_pending &&
+              mixed[(PANEL_HEIGHT - 1u - 64u) * PANEL_WIDTH + 42u] == 0x00u);
+
+        /* Hardware 1-bit glass vertical blit-shift (epd_display_pipe_vshift_portrait)
+         * + live bp->glass sync across epd_display_pipe_l8_portrait exposed-strip fills:
+         * 1) Mid-gray 0x44 (<8 -> black) vs 0xCC (>=8 -> white) threshold polarity preserved.
+         * 2) Shift UP (-20 px, crossing 64-px word boundary), paint newly exposed bottom strip
+         *    via epd_display_pipe_l8_portrait (bp->glass_valid stays true!), then shift UP
+         *    again (-16 px) verifying the newly painted strip shifted cleanly!
+         * 3) Shift DOWN (+70 px, crossing >1 full 64-px word!) with exact pixel verification
+         *    and zero bleed outside [vx..vx+vw) x [vy..vy+vh). */
+        {
+            enum { SH_VX = 24u, SH_VY = 100u, SH_VW = 96u, SH_VH = 220u };
+            memset(mixed, 0x77, sizeof(mixed));
+            uint8_t expect[SH_VW][SH_VH];
+            for (uint32_t lx = 0; lx < SH_VW; ++lx) {
+                uint32_t sx = SH_VX + lx;
+                uint32_t row_base = (PANEL_HEIGHT - 1u - sx) * PANEL_WIDTH;
+                for (uint32_t ly = 0; ly < SH_VH; ++ly) {
+                    uint8_t src_v;
+                    if (ly == 40u) src_v = 0x44u;       /* dark mid-gray -> black (0x00) */
+                    else if (ly == 41u) src_v = 0xccu;  /* light mid-gray -> white (0xFF) */
+                    else if (((lx + ly) % 19u) < 4u) src_v = 0x00u;
+                    else src_v = 0xffu;
+                    mixed[row_base + SH_VY + ly] = src_v;
+                    expect[lx][ly] = (src_v >= 0x80u) ? 0xffu : 0x00u;
+                }
+            }
+            CHECK(epd_display_pipe_begin(11, 26, 0));
+            CHECK(epd_display_pipe_vshift_portrait(SH_VX, SH_VY, SH_VW, SH_VH, -20));
+            CHECK(pipe_curl_bp && pipe_curl_bp->glass_valid);
+            for (uint32_t lx = 0; lx < SH_VW; ++lx)
+                memmove(&expect[lx][0], &expect[lx][20], SH_VH - 20u);
+            /* Paint newly exposed 20-px bottom strip [SH_VY+200 .. SH_VY+219] via L8 portrait. */
+            static uint8_t strip_l8[20 * SH_VW];
+            for (uint32_t ly = 0; ly < 20u; ++ly) {
+                for (uint32_t lx = 0; lx < SH_VW; ++lx) {
+                    bool dark = ((lx ^ ly) & 7u) == 0u;
+                    strip_l8[ly * SH_VW + lx] = dark ? 0x10u : 0xf0u;
+                    expect[lx][SH_VH - 20u + ly] = dark ? 0x00u : 0xffu;
+                }
+            }
+            epd_display_pipe_l8_portrait(strip_l8, SH_VW, SH_VX, SH_VY + SH_VH - 20u,
+                                         SH_VX + SH_VW - 1u, SH_VY + SH_VH - 1u);
+            /* bp->glass MUST stay live (zero cold re-sync!) after L8 exposed-strip paint. */
+            CHECK(pipe_curl_bp && pipe_curl_bp->glass_valid);
+            epd_display_pipe_commit();
+            for (unsigned f = 0; f < 4u; ++f) eof();
+
+            /* Second shift UP (-16 px): proves newly painted strip moved cleanly from live bp->glass! */
+            CHECK(epd_display_pipe_vshift_portrait(SH_VX, SH_VY, SH_VW, SH_VH, -16));
+            for (uint32_t lx = 0; lx < SH_VW; ++lx)
+                memmove(&expect[lx][0], &expect[lx][16], SH_VH - 16u);
+            static uint8_t strip2_l8[16 * SH_VW];
+            memset(strip2_l8, 0xff, sizeof(strip2_l8));
+            for (uint32_t lx = 0; lx < SH_VW; ++lx) {
+                strip2_l8[5 * SH_VW + lx] = (lx & 1u) ? 0x00u : 0xffu;
+                for (uint32_t ly = 0; ly < 16u; ++ly)
+                    expect[lx][SH_VH - 16u + ly] = (ly == 5u && (lx & 1u)) ? 0x00u : 0xffu;
+            }
+            epd_display_pipe_l8_portrait(strip2_l8, SH_VW, SH_VX, SH_VY + SH_VH - 16u,
+                                         SH_VX + SH_VW - 1u, SH_VY + SH_VH - 1u);
+            epd_display_pipe_commit();
+            for (unsigned f = 0; f < 4u; ++f) eof();
+
+            /* Third shift DOWN (+70 px, > 1 full 64-px word!) + exposed top 70 px paint. */
+            CHECK(epd_display_pipe_vshift_portrait(SH_VX, SH_VY, SH_VW, SH_VH, +70));
+            for (uint32_t lx = 0; lx < SH_VW; ++lx)
+                memmove(&expect[lx][70], &expect[lx][0], SH_VH - 70u);
+            static uint8_t top_l8[70 * SH_VW];
+            for (uint32_t ly = 0; ly < 70u; ++ly) {
+                for (uint32_t lx = 0; lx < SH_VW; ++lx) {
+                    bool dark = (ly == 12u || ly == 63u) && ((lx % 5u) == 0u);
+                    top_l8[ly * SH_VW + lx] = dark ? 0x20u : 0xffu;
+                    expect[lx][ly] = dark ? 0x00u : 0xffu;
+                }
+            }
+            epd_display_pipe_l8_portrait(top_l8, SH_VW, SH_VX, SH_VY,
+                                         SH_VX + SH_VW - 1u, SH_VY + 69u);
+            epd_display_pipe_commit();
+            epd_display_pipe_request_stop(false);
+            while (epd_display_pipe_active()) {
+                if (!finishing) eof();
+                else pump_finish();
+            }
+            CHECK(frame_succeeded && !fast_polish_pending);
+            for (uint32_t lx = 0; lx < SH_VW; ++lx) {
+                uint32_t sx = SH_VX + lx;
+                uint32_t row_base = (PANEL_HEIGHT - 1u - sx) * PANEL_WIDTH;
+                CHECK(mixed[row_base + (SH_VY - 1u)] == 0x77u);
+                CHECK(mixed[row_base + (SH_VY + SH_VH)] == 0x77u);
+                for (uint32_t ly = 0; ly < SH_VH; ++ly)
+                    CHECK(mixed[row_base + SH_VY + ly] == expect[lx][ly]);
+            }
+            CHECK(mixed[(PANEL_HEIGHT - 1u - (SH_VX - 1u)) * PANEL_WIDTH + SH_VY + 50u] == 0x77u);
+            CHECK(mixed[(PANEL_HEIGHT - 1u - (SH_VX + SH_VW)) * PANEL_WIDTH + SH_VY + 50u] == 0x77u);
+        }
+
+        /* Strict subframe-level Coulomb conservation proof for pipe_dc_balanced (26B/26W):
+         * Drive pixel 0 (dark bg 0x00) and pixel 1 (light bg 0xFF) through 300 rapid
+         * irregular mid-flight reversals (dwell 1..14 subframes, well under 26) then
+         * return both to their starting rails. Cumulative net charge MUST equal 0! */
+        {
+            reset();
+            memset(mixed, 0x00, sizeof(mixed));
+            mixed[0] = 0x00u; /* dark bg */
+            mixed[1] = 0xffu; /* light bg */
+            CHECK(epd_display_pipe_begin(26, 26, 0));
+            epd_display_pipe_set_continuous(true);
+            epd_display_pipe_set_dc_balanced(true);
+            int32_t net_q0 = 0, net_q1 = 0;
+            uint32_t pulses0 = 0, pulses1 = 0;
+            uint32_t rng = 0x12345678u;
+            uint8_t tgt0 = 0x00u, tgt1 = 0xffu;
+            uint32_t next_flip0 = 1u, next_flip1 = 1u;
+            for (uint32_t step = 0; step < 2200u; ++step) {
+                bool chg = false;
+                if (step < 2100u) {
+                    if (step == next_flip0) {
+                        rng = rng * 1664525u + 1013904223u;
+                        tgt0 = (tgt0 == 0x00u) ? 0xffu : 0x00u;
+                        next_flip0 = step + 1u + ((rng >> 24) % 14u);
+                        chg = true;
+                    }
+                    if (step == next_flip1) {
+                        rng = rng * 1664525u + 1013904223u;
+                        tgt1 = (tgt1 == 0x00u) ? 0xffu : 0x00u;
+                        next_flip1 = step + 1u + ((rng >> 24) % 14u);
+                        chg = true;
+                    }
+                } else if (step == 2100u) {
+                    tgt0 = 0x00u;
+                    tgt1 = 0xffu;
+                    chg = true;
+                }
+                if (chg) {
+                    uint8_t pair[2] = { tgt0, tgt1 };
+                    epd_display_pipe_l8_landscape(pair, 2, 0, 0, 1, 0);
+                    epd_display_pipe_commit();
+                } else if ((step & 3u) == 0u) {
+                    /* Match epd_refresh handoff_timer_cb periodic background retire. */
+                    epd_display_pipe_commit();
+                }
+                eof();
+                uint32_t c0 = lut[mixed[0]] & 3u;
+                uint32_t c1 = lut[mixed[1]] & 3u;
+                if (c0 == 1u) { ++net_q0; ++pulses0; }
+                else if (c0 == 2u) { --net_q0; ++pulses0; }
+                if (c1 == 1u) { ++net_q1; ++pulses1; }
+                else if (c1 == 2u) { --net_q1; ++pulses1; }
+                /* At EVERY instant, net charge stays strictly bounded in [-26, +26]! */
+                CHECK(net_q0 >= -26 && net_q0 <= 26);
+                CHECK(net_q1 >= -26 && net_q1 <= 26);
+            }
+            epd_display_pipe_request_stop(false);
+            while (epd_display_pipe_active()) {
+                if (!finishing) {
+                    eof();
+                    uint32_t c0 = lut[mixed[0]] & 3u;
+                    uint32_t c1 = lut[mixed[1]] & 3u;
+                    if (c0 == 1u) { ++net_q0; ++pulses0; }
+                    else if (c0 == 2u) { --net_q0; ++pulses0; }
+                    if (c1 == 1u) { ++net_q1; ++pulses1; }
+                    else if (c1 == 2u) { --net_q1; ++pulses1; }
+                } else pump_finish();
+            }
+            CHECK(frame_succeeded && mixed[0] == 0x00u && mixed[1] == 0xffu);
+            CHECK(pulses0 > 500u && pulses1 > 500u);
+            CHECK(net_q0 == 0 && net_q1 == 0);
+            printf("PASS: strict zero-DC Coulomb conservation (dark pulses=%lu net_q=%ld, light pulses=%lu net_q=%ld)\n",
+                   (unsigned long)pulses0, (long)net_q0, (unsigned long)pulses1, (long)net_q1);
+        }
     }
-    puts("PASS: 85.4 Hz 4-band Coulomb-balanced End-Epoch Ring-LUT pipeline, SHADOW/W_END/W_PRE, wrap-proof retirement, Bayer dither, direct stroke and ingest barrier");
+    puts("PASS: 85.4 Hz 4-band Coulomb-balanced End-Epoch Ring-LUT pipeline, SHADOW/W_END/W_PRE, wrap-proof retirement, Bayer dither, direct stroke, vscroll, vshift and ingest barrier");
 }
 static void driver_rail_checks(void)
 {

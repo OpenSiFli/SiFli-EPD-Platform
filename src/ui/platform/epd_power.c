@@ -1012,10 +1012,36 @@ void epd_power_process(void)
     }
 }
 
-#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
+#if defined(RT_USING_FINSH) && (defined(EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED))
+#if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
+static rt_timer_t test_sleep_wake_timer;
+static void test_sleep_wake_cb(void *param)
+{
+    (void)param;
+    (void)epd_power_key_wakeup();
+}
+#endif
 static void sys_sleep(int argc, char **argv)
 {
+    unsigned wake_sec = 0u;
+#if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
+    if (argc == 2)
+    {
+        for (const char *p = argv[1]; *p; ++p)
+        {
+            if (*p < '0' || *p > '9') { wake_sec = 999u; break; }
+            wake_sec = wake_sec * 10u + (unsigned)(*p - '0');
+        }
+        if (wake_sec < 1u || wake_sec > 60u)
+        {
+            rt_kprintf("usage: sys_sleep [wake_sec 1..60]\n");
+            return;
+        }
+    }
+    else
+#else
     (void)argv;
+#endif
     if (argc != 1)
     {
         rt_kprintf("usage: sys_sleep\n");
@@ -1027,6 +1053,21 @@ static void sys_sleep(int argc, char **argv)
         state != POWER_ACTIVE || sleep_requested ? "in progress" : NULL;
     if (!message) sleep_requested = true;
     rt_hw_interrupt_enable(level);
+#if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
+    if (!message && wake_sec)
+    {
+        rt_tick_t ticks = rt_tick_from_millisecond((int32_t)(wake_sec * 1000u));
+        if (!test_sleep_wake_timer)
+            test_sleep_wake_timer = rt_timer_create("slpwake", test_sleep_wake_cb, RT_NULL,
+                                                    ticks, RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+        if (test_sleep_wake_timer)
+        {
+            rt_timer_stop(test_sleep_wake_timer);
+            rt_timer_control(test_sleep_wake_timer, RT_TIMER_CTRL_SET_TIME, &ticks);
+            rt_timer_start(test_sleep_wake_timer);
+        }
+    }
+#endif
     rt_kprintf("sys_sleep: %s\n", message ? message : "requested");
     if (!message) epd_power_notify();
 }
@@ -1037,7 +1078,9 @@ static void sys_wake(void)
     rt_kprintf("sys_wake: %s\n", epd_power_key_wakeup() ? "requested" : "already active");
 }
 MSH_CMD_EXPORT(sys_wake, Request the normal power key wakeup);
+#endif
 
+#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
 static void lowbat_preview(int argc, char **argv)
 {
     int req = (argc >= 2 && !strcmp(argv[1], "off")) ? -1 : 1;

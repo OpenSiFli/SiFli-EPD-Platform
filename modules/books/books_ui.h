@@ -112,6 +112,7 @@ typedef struct
 extern books_page_t *current;
 extern int pending_page;
 extern bool reader_session;
+bool books_content_launch_pending(void);
 /* Explicit UI-thread diagnostic; no scan or render side effects. */
 void books_page_diagnostic(void);
 
@@ -148,6 +149,8 @@ unsigned bookshelf_page_size(void);
 unsigned bookshelf_saved_first(void);
 void reader_apply_chrome_mode(void);
 void reader_footer_refresh(void);
+void reader_vscroll_flush_chrome(void);
+void reader_pipe_commit_bind(void);
 void reader_start(lv_obj_t *screen);
 void reader_foreground(void);
 void reader_pause(void);

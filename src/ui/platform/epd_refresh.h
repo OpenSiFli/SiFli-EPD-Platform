@@ -26,8 +26,11 @@ void epd_refresh_status_end(void);
 #define EPD_PIPE_FLAG_TURBO       (1u << 0)
 #define EPD_PIPE_FLAG_DITHER      (1u << 1)
 #define EPD_PIPE_FLAG_NO_SETTLE   (1u << 2)
-#define EPD_PIPE_FLAG_NO_POLISH   (1u << 3)
-#define EPD_PIPE_FLAG_SETTLE_GL16 (1u << 4)
+#define EPD_PIPE_FLAG_NO_POLISH    (1u << 3)
+#define EPD_PIPE_FLAG_SETTLE_GL16  (1u << 4)
+#define EPD_PIPE_FLAG_NO_KEEPALIVE (1u << 5)
+#define EPD_PIPE_FLAG_DOTMATRIX    (1u << 6)
+#define EPD_PIPE_FLAG_CONTINUOUS   (1u << 7)
 
 void epd_refresh_set_animation(bool enabled);
 void epd_refresh_set_animation_ex(bool enabled, uint32_t flags);

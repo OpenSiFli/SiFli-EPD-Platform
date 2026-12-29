@@ -110,6 +110,7 @@ typedef struct {
  * release a refcounted neighbor page (-1 prev, +1 next) for live 3D page curl. */
 bool epd_reader_current_surface(lv_obj_t *body, epd_reader_page_surface_t *out);
 bool epd_reader_neighbor_acquire(int direction, epd_reader_page_surface_t *out, bool *out_edge);
+void epd_reader_neighbor_release_dir(int direction);
 void epd_reader_neighbor_release(void);
 void epd_reader_detach(void);
 void epd_reader_seek(unsigned page); /* One-based whole-book page; requires completed book counts. */

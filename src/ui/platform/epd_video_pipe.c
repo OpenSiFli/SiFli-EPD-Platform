@@ -8,7 +8,7 @@
 #include <rtm.h>
 #include <string.h>
 #include "bf0_hal.h"
-#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
+#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE) && defined(EPD_HW_BENCH)
 #include <finsh.h>
 #endif
 
@@ -269,7 +269,7 @@ void epd_app_video_pipe_end(lv_obj_t *screen, bool settle)
 }
 RTM_EXPORT(epd_app_video_pipe_end);
 
-#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
+#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE) && defined(EPD_HW_BENCH)
 /* 32x32 baseline YCbCr 4:2:0 gradient JPEG for MJPEG -> EPIC VL -> Pipe benchmark */
 static const uint8_t s_vbench_jpeg[734] = {
     0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,

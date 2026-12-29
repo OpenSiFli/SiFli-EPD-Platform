@@ -806,28 +806,78 @@ PROXY_STATIC void epd_lv_proxy_timer_set_cb(lv_timer_t *timer, lv_timer_cb_t cb)
 }
 EPD_RTM_EXPORT_ALIAS(epd_lv_proxy_timer_set_cb, lv_timer_set_cb);
 
+static bool timer_caller_allowed(lv_timer_t *timer, proxy_timer_t **out_pt)
+{
+    if (out_pt) *out_pt = NULL;
+    if (!timer) return false;
+    proxy_timer_t *pt = timer_find(timer);
+    epd_memory_owner_t caller = epd_memory_owner_current();
+    if (!pt)
+        return caller == EPD_MEMORY_OWNER_SYSTEM;
+    if (caller != EPD_MEMORY_OWNER_SYSTEM && !app_lv_same_app(pt->owner, caller))
+        return false;
+    if (out_pt) *out_pt = pt;
+    return true;
+}
+
 PROXY_STATIC void *epd_lv_proxy_timer_get_user_data(lv_timer_t *timer)
 {
-    if (!timer) return NULL;
-    proxy_timer_t *pt = timer_find(timer);
+    proxy_timer_t *pt = NULL;
+    if (!timer_caller_allowed(timer, &pt)) return NULL;
     return pt ? pt->real_user_data : lv_timer_get_user_data(timer);
 }
 EPD_RTM_EXPORT_ALIAS(epd_lv_proxy_timer_get_user_data, lv_timer_get_user_data);
 
 PROXY_STATIC void epd_lv_proxy_timer_set_repeat_count(lv_timer_t *timer, int32_t repeat_count)
 {
-    if (!timer) return;
-    proxy_timer_t *pt = timer_find(timer);
-    if (pt)
-    {
-        epd_memory_owner_t caller = epd_memory_owner_current();
-        if (caller != EPD_MEMORY_OWNER_SYSTEM && !app_lv_same_app(pt->owner, caller))
-            return;
-        pt->remaining_repeats = repeat_count;
-    }
+    proxy_timer_t *pt = NULL;
+    if (!timer_caller_allowed(timer, &pt)) return;
+    if (pt) pt->remaining_repeats = repeat_count;
     lv_timer_set_repeat_count(timer, repeat_count);
 }
 EPD_RTM_EXPORT_ALIAS(epd_lv_proxy_timer_set_repeat_count, lv_timer_set_repeat_count);
+
+PROXY_STATIC void epd_lv_proxy_timer_pause(lv_timer_t *timer)
+{
+    if (!timer_caller_allowed(timer, NULL)) return;
+    lv_timer_pause(timer);
+}
+EPD_RTM_EXPORT_ALIAS(epd_lv_proxy_timer_pause, lv_timer_pause);
+
+PROXY_STATIC void epd_lv_proxy_timer_resume(lv_timer_t *timer)
+{
+    if (!timer_caller_allowed(timer, NULL)) return;
+    lv_timer_resume(timer);
+}
+EPD_RTM_EXPORT_ALIAS(epd_lv_proxy_timer_resume, lv_timer_resume);
+
+PROXY_STATIC void epd_lv_proxy_timer_reset(lv_timer_t *timer)
+{
+    if (!timer_caller_allowed(timer, NULL)) return;
+    lv_timer_reset(timer);
+}
+EPD_RTM_EXPORT_ALIAS(epd_lv_proxy_timer_reset, lv_timer_reset);
+
+PROXY_STATIC void epd_lv_proxy_timer_ready(lv_timer_t *timer)
+{
+    if (!timer_caller_allowed(timer, NULL)) return;
+    lv_timer_ready(timer);
+}
+EPD_RTM_EXPORT_ALIAS(epd_lv_proxy_timer_ready, lv_timer_ready);
+
+PROXY_STATIC void epd_lv_proxy_timer_set_period(lv_timer_t *timer, uint32_t period)
+{
+    if (!timer_caller_allowed(timer, NULL)) return;
+    lv_timer_set_period(timer, period);
+}
+EPD_RTM_EXPORT_ALIAS(epd_lv_proxy_timer_set_period, lv_timer_set_period);
+
+PROXY_STATIC bool epd_lv_proxy_timer_get_paused(lv_timer_t *timer)
+{
+    if (!timer_caller_allowed(timer, NULL)) return true;
+    return lv_timer_get_paused(timer);
+}
+EPD_RTM_EXPORT_ALIAS(epd_lv_proxy_timer_get_paused, lv_timer_get_paused);
 
 static void async_pump_cb(lv_timer_t *t)
 {

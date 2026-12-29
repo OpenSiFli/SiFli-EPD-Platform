@@ -473,13 +473,22 @@ void popup_show(books_notice_t notice, reader_error_t error, rt_err_t content_er
     popup_refresh();
 }
 
+bool books_content_launch_pending(void)
+{
+    return content_path[0] != 0;
+}
+
 static bool books_initialize(void)
 {
     if (initialized) return true;
     initialization_attempted = true;
     if (bookshelf_service_init() != RT_EOK) return false;
     ui_bookshelf_metadata_request(bookshelf_saved_first(), bookshelf_page_size());
-    ui_bookshelf_refresh();
+    /* When launching directly into a book from Home/external content intent,
+     * skip the eager 32-book SD shelf scan so storage_lock() and books_worker
+     * serve the book open immediately; the shelf scans on demand when visited. */
+    if (!content_path[0])
+        ui_bookshelf_refresh();
     storage_generation = storage_revision();
     initialized = true;
     return true;
@@ -548,6 +557,7 @@ static void content_process(void)
     content_error = RT_EOK;
     if (error)
     {
+        if (!ui_bookshelf_storage_ready()) ui_bookshelf_refresh();
         popup_show(BOOKS_NOTICE_CONTENT, READER_ERROR_NONE, error);
         return;
     }
@@ -573,6 +583,7 @@ static void content_process(void)
         reader_session = false;
     }
     open_trace_stop();
+    if (!ui_bookshelf_storage_ready()) ui_bookshelf_refresh();
     if (current && current->foreground)
         popup_show(available ? BOOKS_NOTICE_OPEN : BOOKS_NOTICE_STORAGE, READER_ERROR_NONE, RT_EOK);
 }
@@ -897,14 +908,25 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
 
 int app_main(intent_t intent)
 {
-    if (!books_service_start()) return -RT_ENOMEM;
+    /* Receive direct book-open intent BEFORE books_service_start() so
+     * books_initialize() knows not to kick off a competing full SD shelf scan. */
+    char incoming_path[STORAGE_PATH_MAX] = {0};
+    rt_err_t incoming_error = app_content_receive(intent, incoming_path, sizeof(incoming_path));
+    if (incoming_error == -ENOENT) incoming_error = RT_EOK;
+    uint32_t incoming_session = storage_card_session();
+    memcpy(content_path, incoming_path, sizeof(content_path));
+    content_error = incoming_error;
+    content_session = incoming_session;
+    if (!books_service_start()) {
+        if (!live_pages) { content_path[0] = 0; content_error = RT_EOK; }
+        return -RT_ENOMEM;
+    }
     ++content_generation;
-    content_error = app_content_receive(intent, content_path, sizeof(content_path));
-    if (content_error == -ENOENT) content_error = RT_EOK;
-    content_session = storage_card_session();
     int result = gui_app_regist_msg_handler_ext("books", page_message,
                                                (void *)(uintptr_t)UI_PAGE_BOOKSHELF, sizeof(books_page_t));
     if (result != RT_EOK && !live_pages) {
+        content_path[0] = 0;
+        content_error = RT_EOK;
         restart_pending = false;
         if (books_service) epd_service_ui_request(books_service, 0);
     }

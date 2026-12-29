@@ -721,7 +721,7 @@ bool epd_app_transition_active(void)
 }
 RTM_EXPORT(epd_app_transition_active);
 
-#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE) && \
+#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE) && defined(EPD_HW_BENCH) && \
     defined(EPIC_SUPPORT_TRANS_MATRIX) && defined(EPD_DISPLAY_CHUNKS)
 static void demo_fill_page(uint8_t *buf, uint16_t w, uint16_t h, uint16_t stride, bool dark_card)
 {

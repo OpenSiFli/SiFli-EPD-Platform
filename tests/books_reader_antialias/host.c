@@ -51,6 +51,7 @@ typedef int rt_err_t;
 #define BOOKS_TAP_LEFT 1
 #define BOOKS_TAP_SWIPE 2
 #define BOOKS_TAP_CURL 3
+#define BOOKS_TAP_VSCROLL 4
 #define BOOKS_AUTOTURN_COUNT 5u
 #define READING_FONT_FAILED 2
 
@@ -114,7 +115,7 @@ static epd_service_t g_service;
 static epd_service_t *books_service = &g_service;
 static lv_obj_t g_screen, g_panel, g_head, g_sheet, g_keyboard, g_chapter;
 static lv_obj_t g_aa_btn, g_guides[3], g_w_aa, g_w_neg, g_w_chrome, g_w_key_swap;
-static lv_obj_t g_slider, g_light_val, g_tones[3], g_taps[4], g_autoturn[BOOKS_AUTOTURN_COUNT];
+static lv_obj_t g_slider, g_light_val, g_tones[3], g_taps[5], g_autoturn[BOOKS_AUTOTURN_COUNT];
 static uint8_t g_autoturn_sec;
 static ui_reader_view_t g_view = {.page = 1, .pages = 10, .percent = 10, .ready = true};
 static books_prefs_t g_prefs;
@@ -194,6 +195,7 @@ static void books_prefs_set_chrome(uint8_t c) { g_prefs.chrome_mode = c; }
 static void books_prefs_flush(void) {}
 static uint8_t books_autoturn_seconds(void) { return g_autoturn_sec; }
 static void books_autoturn_set(uint8_t s, bool show_toast) { (void)show_toast; g_autoturn_sec = s; }
+static void books_autoturn_reset(void) {}
 static void reader_apply_chrome_mode(void) {}
 static bool books_reader_request_rotation(bool l) { ++g_rotate_calls; g_last_rotate_landscape = l; return true; }
 static void epd_reader_pagination_request(bool a) { g_pagination_requested = a; }
@@ -316,7 +318,7 @@ static void reset_env(bool landscape, unsigned initial_appearance)
         menu.type_guides[i] = &g_guides[i];
         menu.disp_tones[i] = &g_tones[i];
     }
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < 5; ++i) {
         menu.disp_taps[i] = &g_taps[i];
     }
     for (unsigned i = 0; i < BOOKS_AUTOTURN_COUNT; ++i) {
@@ -682,6 +684,9 @@ static void test_issue5_and_7_landscape_parity_and_header_no_page0(void)
     CHECK(books_menu_action(TAP_CURL));
     books_menu_process();
     CHECK(g_prefs.tap_zone == BOOKS_TAP_CURL && g_taps[3].selected && !g_taps[2].selected);
+    CHECK(books_menu_action(TAP_VSCROLL));
+    books_menu_process();
+    CHECK(g_prefs.tap_zone == BOOKS_TAP_VSCROLL && g_taps[4].selected && !g_taps[3].selected);
 
     /* Header must show percent instead of "page 0" when v->page == 0 */
     g_view.page = 0;

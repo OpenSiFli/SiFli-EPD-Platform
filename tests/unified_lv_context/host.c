@@ -508,15 +508,53 @@ int main(void)
     lv_timer_handler();
     CHECK(timer_hits == 2);
 
-    /* Timer quota (32 max) */
+    /* Timer quota (32 max) + stale/cancelled timer UAF guard */
     current_owner = OWN_A_P1;
-    for (unsigned i = 0; i < 32; ++i)
+    lv_timer_t *t_stale = epd_lv_proxy_timer_create(timer_once_cb, 5000, &ud1);
+    CHECK(t_stale != NULL);
+    epd_lv_proxy_timer_pause(t_stale);
+    CHECK(epd_lv_proxy_timer_get_paused(t_stale) == true);
+    epd_lv_proxy_timer_resume(t_stale);
+    CHECK(epd_lv_proxy_timer_get_paused(t_stale) == false);
+    /* Cross-app mutators denied */
+    current_owner = OWN_B_P1;
+    epd_lv_proxy_timer_pause(t_stale);
+    CHECK(epd_lv_proxy_timer_get_paused(t_stale) == true);
+    CHECK(epd_lv_proxy_timer_get_user_data(t_stale) == NULL);
+    current_owner = OWN_A_P1;
+    CHECK(epd_lv_proxy_timer_get_paused(t_stale) == false);
+    for (unsigned i = 1; i < 32; ++i)
         CHECK(epd_lv_proxy_timer_create(timer_once_cb, 5000, &ud1) != NULL);
     CHECK(epd_lv_proxy_timer_create(timer_once_cb, 5000, &ud1) == NULL);
     current_owner = OWN_SYS;
     owner_closed[OWN_A_ROOT] = true;
     app_lv_proxy_cancel_owner(OWN_A_ROOT);
     owner_closed[OWN_A_ROOT] = false;
+    /* Calling timer mutators on a cancelled/freed timer pointer from a dynamic
+     * app must be a safe no-op and must NEVER corrupt reused heap memory! */
+    uint8_t sentinel_buf[64];
+    memset(sentinel_buf, 0xA5, sizeof(sentinel_buf));
+    lv_timer_t *fake_reused = (lv_timer_t *)sentinel_buf;
+    current_owner = OWN_A_P1;
+    epd_lv_proxy_timer_pause(t_stale);
+    epd_lv_proxy_timer_resume(t_stale);
+    epd_lv_proxy_timer_reset(t_stale);
+    epd_lv_proxy_timer_ready(t_stale);
+    epd_lv_proxy_timer_set_period(t_stale, 8);
+    epd_lv_proxy_timer_set_repeat_count(t_stale, 1);
+    CHECK(epd_lv_proxy_timer_get_paused(t_stale) == true);
+    CHECK(epd_lv_proxy_timer_get_user_data(t_stale) == NULL);
+    epd_lv_proxy_timer_pause(fake_reused);
+    epd_lv_proxy_timer_resume(fake_reused);
+    epd_lv_proxy_timer_reset(fake_reused);
+    epd_lv_proxy_timer_ready(fake_reused);
+    epd_lv_proxy_timer_set_period(fake_reused, 8);
+    epd_lv_proxy_timer_set_repeat_count(fake_reused, 1);
+    CHECK(epd_lv_proxy_timer_get_paused(fake_reused) == true);
+    CHECK(epd_lv_proxy_timer_get_user_data(fake_reused) == NULL);
+    for (unsigned i = 0; i < sizeof(sentinel_buf); ++i)
+        CHECK(sentinel_buf[i] == 0xA5);
+    current_owner = OWN_SYS;
 
     /* 8. Async call queue + cancel */
     current_owner = OWN_A_P1;

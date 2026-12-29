@@ -709,8 +709,9 @@ RTM_EXPORT(gui_app_this_page_userdata);
 RTM_EXPORT(gui_app_create_page_for_app_ext);
 RTM_EXPORT(gui_app_close_anim);
 /* lv_screen_active, lv_obj_create, lv_obj_add_event_cb, lv_event_get_user_data,
- * lv_timer_create/delete/get_user_data, lv_group_create/delete, and
- * lv_display_add/remove_event_cb_with_user_data are exported via app_lv_proxy.c. */
+ * lv_timer_create/delete/pause/resume/reset/ready/set_period/get_paused/get_user_data,
+ * lv_group_create/delete, and lv_display_add/remove_event_cb_with_user_data
+ * are exported via app_lv_proxy.c. */
 RTM_EXPORT(lv_color_white);
 RTM_EXPORT(lv_color_black);
 RTM_EXPORT(lv_image_create);
@@ -759,10 +760,6 @@ RTM_EXPORT(lv_obj_align);
 RTM_EXPORT(lv_obj_center);
 RTM_EXPORT(lv_obj_delete);
 RTM_EXPORT(lv_obj_clean);
-RTM_EXPORT(lv_timer_pause);
-RTM_EXPORT(lv_timer_resume);
-RTM_EXPORT(lv_timer_reset);
-RTM_EXPORT(lv_timer_set_period);
 RTM_EXPORT(lv_canvas_get_draw_buf);
 RTM_EXPORT(lv_color_hex);
 RTM_EXPORT(lv_event_get_target_obj);
@@ -793,6 +790,7 @@ RTM_EXPORT(lv_tick_elaps);
 RTM_EXPORT(lv_tick_get);
 RTM_EXPORT(lv_display_trigger_activity);
 RTM_EXPORT(lv_display_get_default);
+RTM_EXPORT(lv_display_enable_invalidation);
 
 void epd_app_status(epd_app_status_t *out)
 {
@@ -1016,3 +1014,33 @@ RTM_EXPORT(lv_slider_create);
 RTM_EXPORT(lv_slider_get_value);
 RTM_EXPORT(lv_slider_set_range);
 RTM_EXPORT(lv_slider_set_value);
+
+epd_usb_cdc_t epd_app_usb_cdc_open(epd_usb_cdc_cb_t cb, void *user)
+{
+    return usb_cdc_open(cb, user);
+}
+RTM_EXPORT(epd_app_usb_cdc_open);
+
+void epd_app_usb_cdc_close(epd_usb_cdc_t handle)
+{
+    usb_cdc_close(handle);
+}
+RTM_EXPORT(epd_app_usb_cdc_close);
+
+bool epd_app_usb_cdc_connected(epd_usb_cdc_t handle)
+{
+    return usb_cdc_connected(handle);
+}
+RTM_EXPORT(epd_app_usb_cdc_connected);
+
+int epd_app_usb_cdc_read(epd_usb_cdc_t handle, void *buf, size_t cap)
+{
+    return usb_cdc_read(handle, buf, cap);
+}
+RTM_EXPORT(epd_app_usb_cdc_read);
+
+int epd_app_usb_cdc_write(epd_usb_cdc_t handle, const void *data, size_t len, uint32_t timeout_ms)
+{
+    return usb_cdc_write(handle, data, len, timeout_ms);
+}
+RTM_EXPORT(epd_app_usb_cdc_write);

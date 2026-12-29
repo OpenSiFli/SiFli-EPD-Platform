@@ -3,7 +3,7 @@
 #define BOOKS_READER_GESTURE_H
 #include "../common/reader/reader_view_touch.h"
 
-/* tap_zone: 0=right-hand tap, 1=left-hand tap, 2=swipe turn (mutually exclusive with tap turn) */
+/* tap_zone: 0=right-hand tap, 1=left-hand tap, 2=swipe turn, 3=flat lift, 4=vertical scroll */
 static inline reader_touch_action_t books_gesture_update_ex(reader_view_touch_t *touch,
     reader_touch_phase_t phase, int32_t x, int32_t y,
     int32_t width, int32_t height, uint8_t tap_zone, bool touch_enabled)
@@ -32,10 +32,15 @@ static inline reader_touch_action_t books_gesture_update_ex(reader_view_touch_t 
     if (phase == READER_TOUCH_UP)
     {
         touch->active = false;
-        /* Swipe UP always opens reader menu (even when touch-locked so user is never trapped!) */
-        if (dy <= -64 && ay > 2 * ax) return READER_TOUCH_SETTINGS;
-        /* Swipe DOWN in content opens Quick AI Companion */
-        if (touch_enabled && dy >= 64 && ay > 2 * ax) return READER_TOUCH_AI;
+        /* In unlocked VSCROLL mode, vertical swipes belong to reading scroll
+         * (when touch-locked, swipe UP still opens menu so user is never trapped!). */
+        if (!(touch_enabled && tap_zone == 4u))
+        {
+            /* Swipe UP always opens reader menu (even when touch-locked so user is never trapped!) */
+            if (dy <= -64 && ay > 2 * ax) return READER_TOUCH_SETTINGS;
+            /* Swipe DOWN in content opens Quick AI Companion */
+            if (touch_enabled && dy >= 64 && ay > 2 * ax) return READER_TOUCH_AI;
+        }
         /* Tap recognition */
         if (!touch->moved && ax <= 20 && ay <= 20)
         {
@@ -48,6 +53,12 @@ static inline reader_touch_action_t books_gesture_update_ex(reader_view_touch_t 
             bool in_center = x >= left_edge && x <= right_edge && y >= top_edge && y <= bottom_edge;
             if (in_center) return READER_TOUCH_SETTINGS;
             if (!touch_enabled || tap_zone == 2u) return READER_TOUCH_NONE;
+            if (tap_zone == 4u)
+            {
+                if (y < top_edge) return READER_TOUCH_PREVIOUS;
+                if (y >= bottom_edge) return READER_TOUCH_NEXT;
+                return x < left_edge ? READER_TOUCH_PREVIOUS : READER_TOUCH_NEXT;
+            }
             if (y >= bottom_edge) return READER_TOUCH_NEXT;
             if (tap_zone == 1u) /* Left-hand mirror */
                 return x > right_edge ? READER_TOUCH_PREVIOUS : READER_TOUCH_NEXT;

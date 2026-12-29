@@ -588,6 +588,7 @@ void reader_curl_render_band(const reader_curl_geom_t *g,
 #define CURL_TICK_PERIOD_MS    8u     /* 125 Hz coalesced tick matching 120 Hz touch & 85.4 Hz Ring-LUT */
 #define CURL_PIPE_KA_PERIOD_MS 48u    /* 4-subframe retirement pump while pipe is warm */
 #define CURL_PIPE_IDLE_MS      380u   /* > 26W+3stag (339 ms) and < PIPE_IDLE_SUBFRAMES (632 ms) */
+#define CURL_PIPE_IDLE_LP_MS   340u   /* Exact 26W+3stag completion for isolated auto-turns (0 extra pad) */
 #define CURL_PIPE_WAIT_MAX_MS  1400u  /* Hard cap if reader turn is still binding when idle expires */
 #define CURL_WAIT_PIPE_MAX_MS  650u   /* Hard safety cap if panel is busy on cold start */
 #define CURL_DRAG_TRIGGER_PX   14     /* Prevents accidental prev-page triggers on thumb lift jitter */
@@ -601,6 +602,7 @@ void reader_curl_render_band(const reader_curl_geom_t *g,
 
 typedef struct {
     bool active;
+    bool low_power;
     lv_obj_t *screen;
     lv_timer_t *idle_timer;
     uint32_t armed_tick;
@@ -616,6 +618,7 @@ typedef struct {
     bool anim_pending_start;
     bool pipe_started;
     bool commit_target;
+    bool low_power;
     bool negative;
     bool has_nbr;
     bool dirty;
@@ -692,6 +695,7 @@ static void curl_pipe_ka_end(bool settle)
     if (!g_curl_pipe.active) return;
     lv_obj_t *scr = g_curl_pipe.screen;
     g_curl_pipe.active = false;
+    g_curl_pipe.low_power = false;
     g_curl_pipe.screen = NULL;
     /* Always release direct_pipe ownership in epd_refresh even if the driver
      * idle watchdog already closed pipe_active (prevents direct_pipe_active leak). */
@@ -712,7 +716,8 @@ static void curl_pipe_ka_idle_cb(lv_timer_t *timer)
         return;
     }
     uint32_t idle_ms = lv_tick_elaps(g_curl_pipe.armed_tick);
-    if (idle_ms >= CURL_PIPE_IDLE_MS)
+    uint32_t idle_limit = g_curl_pipe.low_power ? CURL_PIPE_IDLE_LP_MS : CURL_PIPE_IDLE_MS;
+    if (idle_ms >= idle_limit)
     {
         if (!epd_reader_waiting())
         {
@@ -742,7 +747,7 @@ static void curl_pipe_ka_idle_cb(lv_timer_t *timer)
     epd_app_direct_pipe_commit();
 }
 
-static void curl_pipe_ka_arm(lv_obj_t *scr)
+static void curl_pipe_ka_arm(lv_obj_t *scr, bool low_power)
 {
     if (!scr || !epd_app_direct_pipe_active())
     {
@@ -750,6 +755,7 @@ static void curl_pipe_ka_arm(lv_obj_t *scr)
         return;
     }
     g_curl_pipe.active = true;
+    g_curl_pipe.low_power = low_power;
     g_curl_pipe.screen = scr;
     g_curl_pipe.armed_tick = lv_tick_get();
     if (!g_curl_pipe.idle_timer)
@@ -764,28 +770,36 @@ static void curl_pipe_ka_arm(lv_obj_t *scr)
         curl_pipe_ka_end(false);
 }
 
-static bool curl_pipe_ensure(lv_obj_t *scr)
+static bool curl_pipe_ensure(lv_obj_t *scr, bool low_power)
 {
     if (!scr) return false;
+    uint32_t flags = EPD_PIPE_FLAG_TURBO | EPD_PIPE_FLAG_DITHER |
+                     EPD_PIPE_FLAG_NO_POLISH | EPD_PIPE_FLAG_SETTLE_GL16;
+    if (low_power) flags |= EPD_PIPE_FLAG_NO_KEEPALIVE;
     if (g_curl_pipe.active && g_curl_pipe.screen != scr)
         curl_pipe_ka_end(false);
     if (g_curl_pipe.active && epd_app_direct_pipe_active())
     {
+        if (g_curl_pipe.low_power != low_power)
+        {
+            g_curl_pipe.low_power = low_power;
+            (void)epd_app_direct_pipe_begin(scr, flags);
+        }
         if (g_curl_pipe.idle_timer) lv_timer_pause(g_curl_pipe.idle_timer);
         return true;
     }
     g_curl_pipe.active = false;
+    g_curl_pipe.low_power = false;
     g_curl_pipe.screen = NULL;
     /* Keep NO_POLISH (zero useless 18B/18W blink) + SETTLE_GL16 (guaranteed zero-black-flash
      * GL16_FAST settle when curl_pipe_ka_end(true) runs after the user pauses to read). */
-    if (!epd_app_direct_pipe_begin(scr,
-            EPD_PIPE_FLAG_TURBO | EPD_PIPE_FLAG_DITHER |
-            EPD_PIPE_FLAG_NO_POLISH | EPD_PIPE_FLAG_SETTLE_GL16))
+    if (!epd_app_direct_pipe_begin(scr, flags))
     {
         CURL_DBG("curl_dbg pipe_begin_fail\n");
         return false;
     }
     g_curl_pipe.active = true;
+    g_curl_pipe.low_power = low_power;
     g_curl_pipe.screen = scr;
     if (g_curl_pipe.idle_timer) lv_timer_pause(g_curl_pipe.idle_timer);
     return true;
@@ -895,7 +909,7 @@ static bool curl_render_frame(bool force_full)
     }
     if (!g_curl.pipe_started)
     {
-        if (!curl_pipe_ensure(g_curl.screen))
+        if (!curl_pipe_ensure(g_curl.screen, g_curl.low_power))
             return false;
         g_curl.pipe_started = true;
     }
@@ -987,6 +1001,7 @@ static void curl_finish_internal(bool commit, bool settle, bool force_close_pipe
     lv_obj_t *scr = g_curl.screen;
     bool was_piped = g_curl.pipe_started;
     bool had_nbr = g_curl.has_nbr;
+    bool low_power = g_curl.low_power;
     int dir = g_curl.dir;
     reader_curl_commit_cb_t cb = g_curl.on_commit;
     void *user = g_curl.user;
@@ -1003,7 +1018,7 @@ static void curl_finish_internal(bool commit, bool settle, bool force_close_pipe
     if (was_piped)
     {
         bool keep_hot = !force_close_pipe && !settle && (!commit || had_nbr);
-        if (keep_hot) curl_pipe_ka_arm(scr);
+        if (keep_hot) curl_pipe_ka_arm(scr, low_power);
         else          curl_pipe_ka_end(!commit && settle);
     }
     else if (force_close_pipe)
@@ -1038,7 +1053,7 @@ static void curl_tick_cb(lv_timer_t *timer)
 
     if (g_curl.anim_pending_start)
     {
-        if (!curl_pipe_ensure(g_curl.screen))
+        if (!curl_pipe_ensure(g_curl.screen, g_curl.low_power))
         {
             if (lv_tick_elaps(g_curl.wait_pipe_start) >= CURL_WAIT_PIPE_MAX_MS)
                 curl_finish_internal(g_curl.commit_target, false, true);
@@ -1166,6 +1181,7 @@ static bool curl_begin_session(lv_obj_t *screen, lv_obj_t *reader_body, int dir,
     g_curl.anim_pending_start = false;
     g_curl.pipe_started = false;
     g_curl.commit_target = false;
+    g_curl.low_power = false;
     g_curl.negative = cur_surf.negative;
     g_curl.has_nbr = true;
     g_curl.dirty = false;
@@ -1340,9 +1356,9 @@ void reader_curl_cancel(bool settle)
         curl_pipe_ka_end(settle);
 }
 
-bool reader_curl_animate_turn(lv_obj_t *screen, lv_obj_t *reader_body,
-                              int dir, int32_t anchor_y,
-                              reader_curl_commit_cb_t on_commit, void *user)
+bool reader_curl_animate_turn_ex(lv_obj_t *screen, lv_obj_t *reader_body,
+                                 int dir, int32_t anchor_y, bool low_power,
+                                 reader_curl_commit_cb_t on_commit, void *user)
 {
     if (g_curl.active)
     {
@@ -1362,6 +1378,7 @@ bool reader_curl_animate_turn(lv_obj_t *screen, lv_obj_t *reader_body,
                          ? anchor_y : ((scr_h * 82) / 100);
     if (!curl_begin_session(screen, reader_body, dir, tap_anchor, on_commit, user, true))
         return false;
+    g_curl.low_power = low_power;
     int32_t W = g_curl.canvas_w;
     int32_t H = g_curl.canvas_h;
     int32_t mid_y0 = (H * 35) / 100;
@@ -1376,6 +1393,13 @@ bool reader_curl_animate_turn(lv_obj_t *screen, lv_obj_t *reader_body,
     (void)curl_render_frame(false);
     curl_start_spring(true, 280u);
     return true;
+}
+
+bool reader_curl_animate_turn(lv_obj_t *screen, lv_obj_t *reader_body,
+                              int dir, int32_t anchor_y,
+                              reader_curl_commit_cb_t on_commit, void *user)
+{
+    return reader_curl_animate_turn_ex(screen, reader_body, dir, anchor_y, false, on_commit, user);
 }
 
 bool reader_curl_handle_touch(lv_obj_t *screen, lv_obj_t *reader_body,

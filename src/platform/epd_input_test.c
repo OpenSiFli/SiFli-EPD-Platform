@@ -253,7 +253,7 @@ void epd_input_test_process_keys(void)
     settling = false;
 }
 
-#if defined(RT_USING_FINSH) && defined(EPD_DEBUG_CONSOLE)
+#if defined(RT_USING_FINSH) && (defined(EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED))
 #include <finsh.h>
 static bool number(const char *text, uint32_t limit, uint32_t *value)
 {
