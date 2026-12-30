@@ -623,6 +623,8 @@ rt_err_t epd_input_init(void)
             lv_indev_get_driver_data(indev) != touch->user_data) continue;
 
         touch_pointer = indev;
+        lv_indev_set_scroll_limit(indev, 6);
+        lv_indev_set_scroll_throw(indev, 10);
         lv_timer_t *timer = lv_indev_get_read_timer(indev);
         if (timer) lv_timer_pause(timer);
         rt_base_t level = rt_hw_interrupt_disable();

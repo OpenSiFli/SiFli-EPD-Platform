@@ -27,7 +27,7 @@ static struct {
     uint32_t revision,generation,last_update,locale_revision;
     book_ai_status_t last_status;
     int message_width,kb_x,kb_y,kb_w,kb_max_h,chat_x,chat_w,body_pad;
-    bool landscape,keyboard_visible,expanded,scroll_anim_active;
+    bool landscape,keyboard_visible,expanded;
     bool following,scrolling_programmatically,rebuilding,force,last_auto_read,last_authorized;
 } ui;
 static void editor_event(lv_event_t *event);
@@ -51,22 +51,7 @@ static void scroll_to_latest(void)
 }
 static void body_scroll_event(lv_event_t *event)
 {
-    lv_event_code_t code = lv_event_get_code(event);
-    if (code == LV_EVENT_SCROLL_BEGIN)
-    {
-        if (!ui.scrolling_programmatically && !ui.scroll_anim_active && current && current->screen)
-            ui.scroll_anim_active = epd_app_animation_begin(current->screen);
-        return;
-    }
-    if (code == LV_EVENT_SCROLL_END)
-    {
-        if (ui.scroll_anim_active)
-        {
-            ui.scroll_anim_active = false;
-            epd_app_animation_end(current ? current->screen : NULL);
-        }
-        return;
-    }
+    (void)event;
     if (!ui.scrolling_programmatically && !ui.rebuilding && ui.body)
     {
         ui.following = lv_obj_get_scroll_bottom(ui.body) <= epd_ui_px(24);
@@ -375,13 +360,11 @@ void books_ai_ui_open(lv_obj_t *parent)
     lv_obj_set_style_pad_right(ui.body,body_pad,0);
     lv_obj_set_style_pad_top(ui.body,0,0);
     lv_obj_set_style_pad_bottom(ui.body,16,0);
-    lv_obj_add_flag(ui.body,LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(ui.body,LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
+    lv_obj_add_flag(ui.body,LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
+    lv_obj_remove_flag(ui.body,LV_OBJ_FLAG_SCROLL_ELASTIC);
     lv_obj_set_scroll_dir(ui.body,LV_DIR_VER);
     lv_obj_set_scrollbar_mode(ui.body,LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_event_cb(ui.body,body_scroll_event,LV_EVENT_SCROLL,NULL);
-    lv_obj_add_event_cb(ui.body,body_scroll_event,LV_EVENT_SCROLL_BEGIN,NULL);
-    lv_obj_add_event_cb(ui.body,body_scroll_event,LV_EVENT_SCROLL_END,NULL);
 
     ui.welcome=panel_create(ui.body,0,8,ui.message_width,landscape?308:348);
     lv_obj_set_style_border_width(ui.welcome,0,0);
@@ -647,10 +630,6 @@ void books_ai_ui_process(void)
 void books_ai_ui_close(void)
 {
     if(!ui.root)return;
-    if(ui.scroll_anim_active){
-        ui.scroll_anim_active=false;
-        epd_app_animation_end(current ? current->screen : NULL);
-    }
     if(ui.input)books_ai_draft(lv_textarea_get_text(ui.input));
     books_ai_cancel();epd_app_free(ui.scratch);epd_app_free(ui.page_text);memset(&ui,0,sizeof(ui));
 }

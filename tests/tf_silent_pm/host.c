@@ -235,6 +235,7 @@ static uint32_t mock_last_outer_cmd_code = 0;
 static uint32_t mock_last_outer_cmd_arg = 0;
 static uint32_t mock_hclk_hz = 240000000u;
 static uint32_t mock_last_req_div = 0;
+static uint32_t mock_connect_bus_div = 0;
 static int mock_fail_next_data_req = 0;
 static int mock_sem_ack = 0;
 static int mock_app_cmd_armed = 0;
@@ -272,7 +273,11 @@ static void bsp_tf_card_set_power(bool enabled) {
         mock_dat0_pin = GPIO_PIN_RESET; /* Analog input when unpowered */
     }
 }
-static void bsp_tf_card_connect_bus(void) { ++mock_tf_connect_bus_calls; mock_dat0_pin = GPIO_PIN_SET; }
+static void bsp_tf_card_connect_bus(void) {
+    ++mock_tf_connect_bus_calls;
+    mock_dat0_pin = GPIO_PIN_SET;
+    mock_connect_bus_div = ((mock_sdmmc2.CLKCR & SD_CLKCR_DIV) >> SD_CLKCR_DIV_Pos) + 1u;
+}
 
 static void dfs_lock(void) {}
 static void dfs_unlock(void) {}
@@ -368,7 +373,12 @@ static rt_int32_t mmcsd_select_card(struct rt_mmcsd_card *card) {
 /* Mock low-level SDK host ops */
 static void mock_sdk_set_iocfg(struct rt_mmcsd_host *host, struct rt_mmcsd_io_cfg *cfg) {
     (void)host;
-    (void)cfg;
+    if (cfg && cfg->clock > 0u) {
+        uint32_t div = (mock_hclk_hz + cfg->clock - 1u) / cfg->clock;
+        if (div < 2u) div = 2u;
+        mock_sdmmc2.CLKCR = (mock_sdmmc2.CLKCR & ~(SD_CLKCR_DIV | SD_CLKCR_STOP_CLK)) |
+                            (((div - 1u) << SD_CLKCR_DIV_Pos) & SD_CLKCR_DIV);
+    }
 }
 
 static void mock_sdk_request(struct rt_mmcsd_host *host, struct rt_mmcsd_req *req) {
@@ -478,6 +488,7 @@ static void reset_env(void) {
     tf_last_resume_us = 0;
     mock_hclk_hz = 240000000u;
     mock_last_req_div = 0;
+    mock_connect_bus_div = 0;
     mock_fail_next_data_req = 0;
     mock_tick = 1000;
     mock_gtimer = 0;
@@ -764,6 +775,60 @@ int main(void) {
     CHECK(rcmd.err == RT_EOK && rdata.err == RT_EOK);
     CHECK(mock_last_req_div == 5u);
 
-    puts("PASS tf_silent_pm (all 10 test groups: idle/write guards, writer veto, RO allowed, RCA patch, retry, CID mismatch isolation, removal, 144MHz div=3 guard, 48MHz DCRCFAIL fallback)");
+    /* 11. Deep-sleep 48->240 MHz stale div=2 (120 MHz) MUST drop to 400 kHz BEFORE
+     * bsp_tf_card_connect_bus() connects the TF pads (so card never sees >400 kHz)! */
+    reset_env();
+    mock_hclk_hz = 240000000u;
+    mock_sdmmc2.CLKCR = (1u << SD_CLKCR_DIV_Pos); /* Stale div=2 from 48 MHz pre-sleep */
+    CHECK(!board_pm_tf_maybe_power_down(false)); /* Seeds tf_io_seen */
+    mock_tick += 21000u;
+    CHECK(board_pm_tf_maybe_power_down(false));
+    CHECK(board_pm_tf_is_silent_powered_off());
+    mock_tick += 100u;
+    memset(&rcmd, 0, sizeof(rcmd));
+    rcmd.cmd_code = 17;
+    rcmd.arg = 123u;
+    rreq.cmd = &rcmd;
+    rreq.data = &rdata;
+    mmcsd_send_request(&mock_host, &rreq);
+    CHECK(rcmd.err == RT_EOK);
+    CHECK(mock_connect_bus_div >= 600u); /* 240 MHz / 600 = 400 kHz when pads connected! */
+
+    /* 12. 3-attempt progressive failure uses bounded 500 ms cooldown instead of
+     * permanently latching tf_silent_fault, and self-heals once cooldown expires! */
+    mock_tick += 21000u;
+    CHECK(board_pm_tf_maybe_power_down(false));
+    phys_fail_first_cmd0 = 3; /* Fail all 3 attempts on first burst */
+    mock_tick += 100u;
+    memset(&rcmd, 0, sizeof(rcmd));
+    rcmd.cmd_code = 17;
+    rcmd.arg = 124u;
+    rreq.cmd = &rcmd;
+    rreq.data = &rdata;
+    mmcsd_send_request(&mock_host, &rreq);
+    CHECK(rcmd.err == -RT_EIO);
+    CHECK(!tf_silent_fault); /* Must NOT permanently brick card on transient timeout! */
+    CHECK(tf_fail_cooldown);
+    CHECK(tf_poweroff_resume_fails == 1u);
+    /* During 500 ms cooldown, immediate recovery CMD13 fails fast without re-powering U14 */
+    power_on_before = mock_tf_power_on_calls;
+    memset(&scmd, 0, sizeof(scmd));
+    scmd.cmd_code = SEND_STATUS;
+    scmd.arg = mock_card.rca << 16;
+    CHECK(mmcsd_send_cmd(&mock_host, &scmd, 1) == -RT_EIO);
+    CHECK(mock_tf_power_on_calls == power_on_before);
+    /* After 500 ms cooldown expires, next read cleanly self-heals and succeeds! */
+    mock_tick += 500u;
+    memset(&rcmd, 0, sizeof(rcmd));
+    rcmd.cmd_code = 17;
+    rcmd.arg = 124u;
+    rreq.cmd = &rcmd;
+    rreq.data = &rdata;
+    mmcsd_send_request(&mock_host, &rreq);
+    CHECK(rcmd.err == RT_EOK);
+    CHECK(!board_pm_tf_is_silent_powered_off());
+    CHECK(!tf_fail_cooldown);
+
+    puts("PASS tf_silent_pm (all 12 test groups: idle/write guards, writer veto, RO allowed, RCA patch, retry, CID mismatch isolation, removal, 144MHz div=3 guard, 48MHz DCRCFAIL fallback, 120MHz-before-connect guard, non-bricking cooldown self-heal)");
     return 0;
 }

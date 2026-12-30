@@ -429,7 +429,7 @@ void city_input_create(lv_obj_t *screen)
 
     lv_obj_t *list = panel_create(screen, MARGIN, PAGE_CONTENT_Y + 80, CONTENT_WIDTH, 400);
     lv_obj_remove_flag(list, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_style_border_width(list, 0, 0);

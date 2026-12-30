@@ -8,8 +8,8 @@
 #define VSCROLL_SEAM_PAD_FULL  28
 #define VSCROLL_SEAM_PAD_SHORT 64
 #define VSCROLL_SHORT_TAIL_PX  140
-#define VSCROLL_INIT_PAD_PX    64
-#define VSCROLL_PAD_PX         128
+#define VSCROLL_INIT_PAD_PX    16
+#define VSCROLL_PAD_PX         64
 #define VSCROLL_MARGIN_PX      48
 
 /* 8x8 Bayer ordered dithering thresholds (0..252) for full-picture/PDF/comic pages. */
@@ -676,7 +676,8 @@ void reader_vscroll_stream_ensure_window(reader_vscroll_stream_t *s,
 
     if (vis_bot > s->win_bot - VSCROLL_MARGIN_PX && s->win_bot >= pack_top && s->win_bot < pack_bot)
     {
-        int32_t nb = vs_min(pack_bot, vis_bot + pad);
+        int32_t eff_pad = (vis_bot - s->win_bot > pad) ? 16 : pad;
+        int32_t nb = vs_min(pack_bot, vis_bot + eff_pad);
         if (nb > s->win_bot)
         {
             if (nb - s->win_top > max_win) s->win_top = nb - max_win;
@@ -686,7 +687,8 @@ void reader_vscroll_stream_ensure_window(reader_vscroll_stream_t *s,
     }
     if (vis_top < s->win_top + VSCROLL_MARGIN_PX && s->win_top <= pack_bot && s->win_top > pack_top)
     {
-        int32_t nt = vs_max(pack_top, vis_top - pad);
+        int32_t eff_pad = (s->win_top - vis_top > pad) ? 16 : pad;
+        int32_t nt = vs_max(pack_top, vis_top - eff_pad);
         if (nt < s->win_top)
         {
             if (s->win_bot - nt > max_win) s->win_bot = nt + max_win;
@@ -708,6 +710,8 @@ void reader_vscroll_stream_ensure_window(reader_vscroll_stream_t *s,
 #define VSCROLL_TICK_MS         12u   /* 83.3 Hz matching 85.4 Hz Ring-LUT subframe */
 #define VSCROLL_DRAG_TICK_MS    11u   /* 1 frame per 11.7 ms subframe (no redundant same-sf work) */
 #define VSCROLL_DRAG_POLL_MS    4u    /* Low-jitter drag timer wakeup when deferred past drain */
+#define VSCROLL_BG_YIELD_MS     2u    /* Real sleep breather for rdview/reader_font when busy */
+#define VSCROLL_MIN_GAP_MS      0u    /* Zero artificial delay when neighbors are ready */
 #define VSCROLL_PENDING_POLL_MS 12u   /* Lightweight poll while waiting on neighbor/book open */
 #define VSCROLL_RETIRE_MS       48u   /* 4-subframe retirement pump while warm */
 #define VSCROLL_KEEPALIVE_MS    1050u /* Warm pipe window (< 1264 ms driver idle watchdog) */
@@ -744,6 +748,8 @@ typedef struct {
     int32_t vx, vy, vw, vh;
     uint64_t *ring_bits;
     uint32_t *col32_scratch;
+    bool ring_in_lv;
+    bool scratch_in_lv;
     reader_vscroll_stream_t stream;
 
     /* Touch tracking */
@@ -763,6 +769,8 @@ typedef struct {
     uint32_t anim_dur_ms;
 
     uint32_t commit_tick;
+    uint32_t next_present_tick;
+    uint32_t last_coast_tick;
     uint32_t retire_tick;
     uint32_t idle_since;
     uint32_t pages_since_gc;
@@ -783,6 +791,18 @@ typedef struct {
     uint32_t perf_frames;
     uint32_t perf_sum_ms;
     uint32_t perf_max_ms;
+    uint32_t perf_pipe_max_ms;
+    uint32_t perf_pack_max_ms;
+    uint32_t perf_prev_tick;
+    uint32_t perf_max_gap_ms;
+    uint32_t perf_jank50;
+    uint32_t perf_jank80;
+    uint32_t perf_clamp_stalls;
+    uint32_t perf_commits;
+    uint32_t perf_moved_px;
+    int32_t perf_prev_scroll_y;
+    bool perf_in_motion;
+    uint32_t perf_pending_start;
 #endif
 } reader_vscroll_ctx_t;
 
@@ -817,13 +837,17 @@ static void vscroll_free_buffers(void)
 {
     if (g_vs.ring_bits)
     {
-        epd_app_free(g_vs.ring_bits);
+        if (g_vs.ring_in_lv) lv_free(g_vs.ring_bits);
+        else epd_app_free(g_vs.ring_bits);
         g_vs.ring_bits = NULL;
+        g_vs.ring_in_lv = false;
     }
     if (g_vs.col32_scratch)
     {
-        epd_app_free(g_vs.col32_scratch);
+        if (g_vs.scratch_in_lv) lv_free(g_vs.col32_scratch);
+        else epd_app_free(g_vs.col32_scratch);
         g_vs.col32_scratch = NULL;
+        g_vs.scratch_in_lv = false;
     }
 }
 
@@ -834,9 +858,29 @@ static bool vscroll_alloc_buffers(int32_t vw)
     vscroll_free_buffers();
     size_t ring_bytes = (size_t)vw * READER_VSCROLL_RING_WORDS * sizeof(uint64_t);
     size_t col_bytes = (size_t)vw * sizeof(uint32_t);
-    g_vs.ring_bits = epd_app_alloc(ring_bytes, EPD_APP_PSRAM);
+    /* Prefer lv_psram (separate 2 MB LVGL PSRAM pool) so the 350 KB scroll ring
+     * never eats app_image_psram headroom or fragments 831 KB reader page slots. */
+    g_vs.ring_bits = lv_malloc(ring_bytes);
+    if (g_vs.ring_bits)
+    {
+        g_vs.ring_in_lv = true;
+    }
+    else
+    {
+        g_vs.ring_bits = epd_app_alloc(ring_bytes, EPD_APP_PSRAM);
+        g_vs.ring_in_lv = false;
+    }
     if (!g_vs.ring_bits) return false;
-    g_vs.col32_scratch = epd_app_alloc(col_bytes, EPD_APP_PSRAM);
+    g_vs.col32_scratch = lv_malloc(col_bytes);
+    if (g_vs.col32_scratch)
+    {
+        g_vs.scratch_in_lv = true;
+    }
+    else
+    {
+        g_vs.col32_scratch = epd_app_alloc(col_bytes, EPD_APP_PSRAM);
+        g_vs.scratch_in_lv = false;
+    }
     if (!g_vs.col32_scratch)
     {
         vscroll_free_buffers();
@@ -1047,13 +1091,26 @@ static void vscroll_close_pipe(bool preserve_rest, bool invalidate_body)
     if (was_pipe && g_vs.perf_frames > 0u)
     {
         uint32_t avg10 = (g_vs.perf_sum_ms * 10u) / g_vs.perf_frames;
-        rt_kprintf("vscroll_perf begin_ms=%lu frames=%lu avg_ms=%lu.%lu max_ms=%lu\n",
+        rt_kprintf("vscroll_perf begin_ms=%lu frames=%lu avg_ms=%lu.%lu max_ms=%lu max_gap_ms=%lu jank50=%lu jank80=%lu clamp=%lu moved_px=%lu commits=%lu pipe_max=%lu pack_max=%lu\n",
                    (unsigned long)g_vs.perf_begin_ms, (unsigned long)g_vs.perf_frames,
                    (unsigned long)(avg10 / 10u), (unsigned long)(avg10 % 10u),
-                   (unsigned long)g_vs.perf_max_ms);
+                   (unsigned long)g_vs.perf_max_ms, (unsigned long)g_vs.perf_max_gap_ms,
+                   (unsigned long)g_vs.perf_jank50, (unsigned long)g_vs.perf_jank80,
+                   (unsigned long)g_vs.perf_clamp_stalls, (unsigned long)g_vs.perf_moved_px,
+                   (unsigned long)g_vs.perf_commits,
+                   (unsigned long)g_vs.perf_pipe_max_ms, (unsigned long)g_vs.perf_pack_max_ms);
         g_vs.perf_frames = 0u;
         g_vs.perf_sum_ms = 0u;
         g_vs.perf_max_ms = 0u;
+        g_vs.perf_pipe_max_ms = 0u;
+        g_vs.perf_pack_max_ms = 0u;
+        g_vs.perf_max_gap_ms = 0u;
+        g_vs.perf_jank50 = 0u;
+        g_vs.perf_jank80 = 0u;
+        g_vs.perf_clamp_stalls = 0u;
+        g_vs.perf_commits = 0u;
+        g_vs.perf_moved_px = 0u;
+        g_vs.perf_in_motion = false;
     }
 #endif
 
@@ -1081,18 +1138,21 @@ static void vscroll_close_pipe(bool preserve_rest, bool invalidate_body)
             epd_app_direct_pipe_end(scr, false);
         else if (epd_app_direct_pipe_active())
             epd_app_direct_pipe_end(NULL, false);
-        if (preserve_rest)
+        if (scr && lv_obj_is_valid(scr))
             reader_vscroll_flush_chrome();
     }
 }
 
-static void vscroll_try_commit_boundary(void)
+static bool vscroll_try_commit_boundary(void)
 {
-    if (!g_vs.pipe_active || g_vs.commit_pending || epd_reader_waiting()) return;
+    if (!g_vs.pipe_active || g_vs.commit_pending || epd_reader_waiting()) return false;
     int dir = reader_vscroll_stream_check_commit(&g_vs.stream);
-    if (!dir) return;
+    if (!dir) return false;
 
     ++g_vs.pages_since_gc;
+#if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+    ++g_vs.perf_commits;
+#endif
     g_vs.commit_pending = true;
     /* Release old pinned neighbors before reader_bind_body() replaces ui.bound. */
     epd_reader_neighbor_release();
@@ -1104,6 +1164,7 @@ static void vscroll_try_commit_boundary(void)
     }
     /* Immediately re-pin the newly bound page & its +/-1 neighbors if ready! */
     vscroll_poll_surfaces(0, 0);
+    return true;
 }
 
 static void vscroll_sample_velocity(void)
@@ -1140,25 +1201,86 @@ static void vscroll_present(void)
     if (g_vs.stream.scroll_y < min_y) g_vs.stream.scroll_y = min_y;
     if (g_vs.stream.scroll_y > max_y) g_vs.stream.scroll_y = max_y;
 
-    /* Pack visible + lookahead rows BEFORE releasing neighbor pins on commit
-     * so rapid chapter crossings stay 100% populated in ring_bits. */
+    int32_t prev_wtop = g_vs.stream.win_top;
+    int32_t prev_wbot = g_vs.stream.win_bot;
+#if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+    uint32_t pack_t0 = lv_tick_get();
+#endif
+    /* Pack visible rows BEFORE presenting so ring_bits is always 100% valid. */
     reader_vscroll_stream_ensure_window(&g_vs.stream, g_vs.ring_bits, g_vs.col32_scratch,
                                         READER_VSCROLL_RING_WORDS);
-    vscroll_pump_pack_ahead(64);
-    vscroll_try_commit_boundary();
-    reader_vscroll_stream_ensure_window(&g_vs.stream, g_vs.ring_bits, g_vs.col32_scratch,
-                                        READER_VSCROLL_RING_WORDS);
+    bool did_pack = (g_vs.stream.win_top != prev_wtop || g_vs.stream.win_bot != prev_wbot);
+#if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+    uint32_t pack_ms = lv_tick_elaps(pack_t0);
+    uint32_t pipe_t0 = lv_tick_get();
+#endif
 
     (void)epd_app_direct_pipe_vscroll((uint16_t)g_vs.vx, (uint16_t)g_vs.vy,
                                       (uint16_t)g_vs.vw, (uint16_t)g_vs.vh,
                                       g_vs.ring_bits, (uint16_t)g_vs.vw,
                                       READER_VSCROLL_RING_WORDS, g_vs.stream.scroll_y);
     epd_app_direct_pipe_commit();
-    g_vs.commit_tick = t0;
-    g_vs.retire_tick = t0;
-    g_vs.dirty_scroll = false;
 #if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
-    uint32_t dur = lv_tick_elaps(t0);
+    uint32_t pipe_ms = lv_tick_elaps(pipe_t0);
+#endif
+
+    /* Spread boundary commit & lookahead packing across frames so no single
+     * frame piles ensure_window + pump_pack + on_commit on top of pipe_vscroll. */
+    bool committed = vscroll_try_commit_boundary();
+    if (!committed && !did_pack)
+    {
+#if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+        uint32_t pump_t0 = lv_tick_get();
+#endif
+        vscroll_pump_pack_ahead(32);
+#if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+        pack_ms += lv_tick_elaps(pump_t0);
+#endif
+    }
+
+    uint32_t t_end = lv_tick_get();
+    g_vs.commit_tick = t0;
+    g_vs.retire_tick = t_end;
+    g_vs.dirty_scroll = false;
+
+    /* Give lower-priority rdview/reader_font a real 2 ms sleep breather ONLY
+     * when a boundary commit or immediate neighbor is still pending:
+     * epd_app_direct_pipe_commit() sets WAKE_EVENT_WORK which causes
+     * epd_power_wait() to return immediately for up to 8 frames (~250 ms).
+     * Never reset the LVGL timer to 12 ms after a ~30 ms frame (that would
+     * add +12 ms of dead idle time to every coast/anim frame!). */
+    bool need_bg = epd_reader_waiting() || g_vs.commit_pending ||
+                   (!g_vs.stream.next.valid && !g_vs.stream.next_edge) ||
+                   (!g_vs.stream.prev.valid && !g_vs.stream.prev_edge &&
+                    g_vs.stream.scroll_y < g_vs.stream.cur.y0 + 384);
+    uint32_t rest_ms = need_bg ? VSCROLL_BG_YIELD_MS : VSCROLL_MIN_GAP_MS;
+    if (g_vs.dragging || g_vs.coasting || g_vs.animating)
+    {
+        if (rest_ms > 0u) rt_thread_mdelay(rest_ms);
+        g_vs.next_present_tick = lv_tick_get();
+        if (g_vs.timer)
+            lv_timer_set_period(g_vs.timer, VSCROLL_DRAG_POLL_MS);
+    }
+    else
+    {
+        g_vs.next_present_tick = t_end;
+    }
+
+#if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+    uint32_t dur = t_end - t0;
+    if (pipe_ms > g_vs.perf_pipe_max_ms) g_vs.perf_pipe_max_ms = pipe_ms;
+    if (pack_ms > g_vs.perf_pack_max_ms) g_vs.perf_pack_max_ms = pack_ms;
+    if (g_vs.perf_in_motion)
+    {
+        uint32_t gap = t0 - g_vs.perf_prev_tick;
+        if (gap > g_vs.perf_max_gap_ms) g_vs.perf_max_gap_ms = gap;
+        if (gap > 50u) ++g_vs.perf_jank50;
+        if (gap > 80u) ++g_vs.perf_jank80;
+        g_vs.perf_moved_px += (uint32_t)vs_abs(g_vs.stream.scroll_y - g_vs.perf_prev_scroll_y);
+    }
+    g_vs.perf_prev_tick = t0;
+    g_vs.perf_prev_scroll_y = g_vs.stream.scroll_y;
+    g_vs.perf_in_motion = (g_vs.dragging || g_vs.coasting || g_vs.animating);
     ++g_vs.perf_frames;
     g_vs.perf_sum_ms += dur;
     if (dur > g_vs.perf_max_ms) g_vs.perf_max_ms = dur;
@@ -1226,12 +1348,12 @@ static void vscroll_timer_cb(lv_timer_t *timer)
 
     if (g_vs.dragging)
     {
-        if (g_vs.dirty_scroll && lv_tick_elaps(g_vs.commit_tick) >= VSCROLL_DRAG_TICK_MS)
+        if (g_vs.dirty_scroll && (int32_t)(now - g_vs.next_present_tick) >= 0)
         {
             vscroll_sample_velocity();
             vscroll_present();
         }
-        else if (lv_tick_elaps(g_vs.retire_tick) >= VSCROLL_RETIRE_MS)
+        else if (!g_vs.dirty_scroll && lv_tick_elaps(g_vs.retire_tick) >= VSCROLL_RETIRE_MS)
         {
             epd_app_direct_pipe_commit();
             g_vs.retire_tick = now;
@@ -1241,6 +1363,8 @@ static void vscroll_timer_cb(lv_timer_t *timer)
 
     if (g_vs.animating)
     {
+        if ((int32_t)(now - g_vs.next_present_tick) < 0)
+            return;
         uint32_t elapsed = lv_tick_elaps(g_vs.anim_start_tick);
         int32_t min_y = 0, max_y = 0;
         reader_vscroll_stream_bounds(&g_vs.stream, &min_y, &max_y);
@@ -1254,6 +1378,7 @@ static void vscroll_timer_cb(lv_timer_t *timer)
             next_y = target;
             g_vs.animating = false;
             g_vs.idle_since = now;
+            if (g_vs.timer) lv_timer_set_period(g_vs.timer, VSCROLL_TICK_MS);
         }
         else
         {
@@ -1279,9 +1404,16 @@ static void vscroll_timer_cb(lv_timer_t *timer)
 
     if (g_vs.coasting)
     {
+        if ((int32_t)(now - g_vs.next_present_tick) < 0)
+            return;
+        uint32_t dt = now - g_vs.last_coast_tick;
+        if (dt < VSCROLL_TICK_MS) dt = VSCROLL_TICK_MS;
+        if (dt > 48u) dt = 48u;
+        g_vs.last_coast_tick = now;
+
         int32_t min_y = 0, max_y = 0;
         reader_vscroll_stream_bounds(&g_vs.stream, &min_y, &max_y);
-        g_vs.scroll_fp += g_vs.vel_fp;
+        g_vs.scroll_fp += (int32_t)(((int64_t)g_vs.vel_fp * (int64_t)dt) / (int32_t)VSCROLL_TICK_MS);
         int32_t next_y = (g_vs.scroll_fp + 128) >> 8;
         bool hit_edge = false;
         if (next_y <= min_y)
@@ -1296,12 +1428,14 @@ static void vscroll_timer_cb(lv_timer_t *timer)
             g_vs.scroll_fp = max_y << 8;
             hit_edge = true;
         }
-        g_vs.vel_fp = (g_vs.vel_fp * 93) / 100;
+        for (uint32_t d = dt; d >= 6u; d = (d > VSCROLL_TICK_MS) ? (d - VSCROLL_TICK_MS) : 0u)
+            g_vs.vel_fp = (g_vs.vel_fp * 93) / 100;
         if (hit_edge || vs_abs(g_vs.vel_fp) < VSCROLL_COAST_STOP_FP)
         {
             g_vs.coasting = false;
             g_vs.vel_fp = 0;
             g_vs.idle_since = now;
+            if (g_vs.timer) lv_timer_set_period(g_vs.timer, VSCROLL_TICK_MS);
         }
         if (next_y != g_vs.stream.scroll_y)
         {
@@ -1369,8 +1503,22 @@ static bool vscroll_begin(lv_obj_t *screen, lv_obj_t *reader_body,
         {
             g_vs.on_commit = on_commit;
             g_vs.user = user;
-            if (g_vs.timer) lv_timer_set_period(g_vs.timer, VSCROLL_DRAG_POLL_MS);
             vscroll_poll_surfaces(0, 0);
+            bool blocked_on_nbr = false;
+            if (!reader_vscroll_stream_can_move(&g_vs.stream, dir_hint, &blocked_on_nbr))
+            {
+                if (!blocked_on_nbr)
+                {
+                    if (out_at_edge) *out_at_edge = true;
+                    return false;
+                }
+                /* Already clamped at min_y/max_y while neighbor is still rendering:
+                 * close the hot pipe immediately so 71 MB/s LCDC DMA stops competing
+                 * with rdview, and let lightweight pending_drag take over cleanly! */
+                vscroll_close_pipe(true, false);
+                return false;
+            }
+            if (g_vs.timer) lv_timer_set_period(g_vs.timer, VSCROLL_DRAG_POLL_MS);
             return true;
         }
         vscroll_close_pipe(true, false);
@@ -1470,14 +1618,26 @@ static bool vscroll_begin(lv_obj_t *screen, lv_obj_t *reader_body,
     g_vs.on_commit = on_commit;
     g_vs.user = user;
     g_vs.dirty_scroll = false;
-    g_vs.commit_tick = lv_tick_get() - VSCROLL_DRAG_TICK_MS;
-    g_vs.retire_tick = lv_tick_get();
-    g_vs.idle_since = lv_tick_get();
+    uint32_t now_tick = lv_tick_get();
+    g_vs.commit_tick = now_tick - VSCROLL_DRAG_TICK_MS;
+    g_vs.next_present_tick = now_tick;
+    g_vs.last_coast_tick = now_tick;
+    g_vs.retire_tick = now_tick;
+    g_vs.idle_since = now_tick;
 #if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
     g_vs.perf_begin_ms = lv_tick_elaps(begin_t0);
     g_vs.perf_frames = 0u;
     g_vs.perf_sum_ms = 0u;
     g_vs.perf_max_ms = 0u;
+    g_vs.perf_pipe_max_ms = 0u;
+    g_vs.perf_pack_max_ms = 0u;
+    g_vs.perf_max_gap_ms = 0u;
+    g_vs.perf_jank50 = 0u;
+    g_vs.perf_jank80 = 0u;
+    g_vs.perf_clamp_stalls = 0u;
+    g_vs.perf_commits = 0u;
+    g_vs.perf_moved_px = 0u;
+    g_vs.perf_in_motion = false;
 #endif
 
     /* Ensure initial scroll_y is within currently available bounds (e.g. if a
@@ -1596,8 +1756,8 @@ bool reader_vscroll_animate_step(lv_obj_t *screen, lv_obj_t *reader_body,
     g_vs.anim_dur_ms = VSCROLL_STEP_ANIM_MS;
     if (g_vs.timer)
     {
-        lv_timer_set_period(g_vs.timer, VSCROLL_TICK_MS);
-        lv_timer_reset(g_vs.timer);
+        lv_timer_set_period(g_vs.timer, VSCROLL_DRAG_POLL_MS);
+        lv_timer_ready(g_vs.timer);
     }
     vscroll_present();
     return true;
@@ -1656,7 +1816,12 @@ bool reader_vscroll_handle_touch(lv_obj_t *screen, lv_obj_t *reader_body,
             g_vs.idle_since = now;
         }
         if (g_vs.pipe_active)
+        {
             g_vs.start_scroll_y = g_vs.stream.scroll_y;
+#if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+            g_vs.perf_in_motion = false;
+#endif
+        }
         return false;
     }
 
@@ -1702,6 +1867,10 @@ bool reader_vscroll_handle_touch(lv_obj_t *screen, lv_obj_t *reader_body,
                 /* Waiting on a brief status refresh, cold open, or neighbor render:
                  * poll lightly with ZERO LCDC DMA so rdview runs at full speed and
                  * jump directly to start_y - cur_py the instant it becomes ready! */
+#if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+                if (!g_vs.pending_drag)
+                    g_vs.perf_pending_start = lv_tick_get();
+#endif
                 g_vs.pending_drag = true;
                 g_vs.pending_dir = (int8_t)dir_hint;
                 g_vs.suppress_tap = true;
@@ -1738,6 +1907,11 @@ bool reader_vscroll_handle_touch(lv_obj_t *screen, lv_obj_t *reader_body,
         if (target > max_y) target = max_y;
         if (target != raw_target)
         {
+#if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+            if ((raw_target > max_y && !g_vs.stream.next_edge) ||
+                (raw_target < min_y && !g_vs.stream.prev_edge))
+                ++g_vs.perf_clamp_stalls;
+#endif
             /* Re-anchor at boundary so reversing finger responds immediately. */
             g_vs.start_scroll_y = target;
             g_vs.start_y = y;
@@ -1752,7 +1926,7 @@ bool reader_vscroll_handle_touch(lv_obj_t *screen, lv_obj_t *reader_body,
              * epd_input_read() drains all queued touch samples in <50 us to the
              * exact live finger Y, then lv_timer_handler() runs immediately in
              * the SAME main-loop turn (0 ms FIFO backlog, zero stale frames!). */
-            if (g_vs.timer && lv_tick_elaps(g_vs.commit_tick) >= VSCROLL_DRAG_TICK_MS)
+            if (g_vs.timer && (int32_t)(lv_tick_get() - g_vs.next_present_tick) >= 0)
                 lv_timer_ready(g_vs.timer);
         }
         return true;
@@ -1799,13 +1973,19 @@ bool reader_vscroll_handle_touch(lv_obj_t *screen, lv_obj_t *reader_body,
             if (vs_abs(g_vs.vel_fp) >= VSCROLL_FLING_MIN_FP)
             {
                 g_vs.coasting = true;
+                g_vs.last_coast_tick = now;
                 g_vs.scroll_fp = g_vs.stream.scroll_y << 8;
-                if (g_vs.timer) lv_timer_reset(g_vs.timer);
+                if (g_vs.timer)
+                {
+                    lv_timer_set_period(g_vs.timer, VSCROLL_DRAG_POLL_MS);
+                    lv_timer_ready(g_vs.timer);
+                }
             }
             else
             {
                 g_vs.vel_fp = 0;
                 g_vs.idle_since = now;
+                if (g_vs.timer) lv_timer_set_period(g_vs.timer, VSCROLL_TICK_MS);
             }
             return true;
         }
@@ -1825,12 +2005,19 @@ bool reader_vscroll_handle_touch(lv_obj_t *screen, lv_obj_t *reader_body,
             if (on_commit && !epd_reader_waiting() &&
                 epd_reader_current_surface(reader_body, &cur_chk) &&
                 cur_chk.image && cur_chk.image->data &&
-                (!g_vs.rest_valid || g_vs.rest_offset_y == 0) &&
                 vs_abs(dy) >= 48 && vs_abs(dy) > vs_abs(dx))
             {
                 int dir = dy < 0 ? +1 : -1;
                 if (!pdir || dir == pdir)
+                {
+                    g_vs.rest_valid = false;
+                    g_vs.rest_offset_y = 0;
+#if (defined(EPD_DEBUG_CONSOLE) && EPD_DEBUG_CONSOLE) || (defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED)
+                    rt_kprintf("vscroll_pending_fb dir=%d wait_ms=%lu\n",
+                               dir, (unsigned long)lv_tick_elaps(g_vs.perf_pending_start));
+#endif
                     on_commit(dir, user);
+                }
             }
             return true;
         }

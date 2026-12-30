@@ -28,6 +28,8 @@ static void remember_load_required(const char *root, const char *id, size_t peak
                                    const app_package_revision_t *revision)
 { (void)root; (void)id; (void)peak; (void)revision; }
 static bool builtin_id(const char *id) { (void)id; return false; }
+static bool catalog_find_cached(const char *id, storage_volume_t volume, epd_app_entry_t *out)
+{ (void)id; (void)volume; (void)out; return false; }
 /* Firmware entry handles are 32-bit. Exercise the original function body on
  * the 64-bit host without dereferencing its truncated UI output handles. */
 #pragma warning(push)

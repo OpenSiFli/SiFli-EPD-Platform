@@ -404,7 +404,7 @@ static void rebuild(void)
         int ow=page->width,oh=page->height;page->width-=epd_ui_px(64);page->height=inner_h;
         switch(page->mode){
         case IMAGE:image_render();break;
-        default:lv_obj_add_flag(page->body,LV_OBJ_FLAG_SCROLLABLE);lv_obj_set_scroll_dir(page->body,LV_DIR_VER);menus_render();break;
+        default:lv_obj_add_flag(page->body,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_SCROLL_MOMENTUM);lv_obj_set_scroll_dir(page->body,LV_DIR_VER);menus_render();break;
         }
         page->width=ow;page->height=oh;page->body=outer;break;
     }}

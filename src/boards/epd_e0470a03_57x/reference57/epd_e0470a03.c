@@ -1706,16 +1706,17 @@ static EPD_GRAY_HOT bool pipe_retire_word_inline(unsigned wi, uint32_t cur_sf,
         if (blk >= EPD_GRAY_BLOCKS) { new_mask &= ~(1u << bit); continue; }
         unsigned off = blk * EPD_GRAY_BLOCK_BYTES;
         bool dirty_out = false, still_active = false;
-        for (unsigned i = off; i < off + EPD_GRAY_BLOCK_BYTES; i += 4u)
+        uint32_t *wp = (uint32_t *)(mixed + off);
+        for (unsigned i = 0u; i < (EPD_GRAY_BLOCK_BYTES >> 2); ++i)
         {
-            uint32_t w;
-            memcpy(&w, mixed + i, 4u);
+            uint32_t w = wp[i];
             if (w == 0xffffffffu || w == 0x00000000u) continue;
             uint32_t d = (w ^ (w >> 4)) & 0x0f0f0f0fu;
             if (!d) continue;
             uint32_t out_w = w;
-            for (unsigned k = 0; k < 4u; ++k)
+            for (unsigned k = 0u; k < 4u; ++k)
             {
+                if (!((d >> (k * 8u)) & 0x0fu)) continue;
                 uint8_t code = (uint8_t)((w >> (k * 8u)) & 0xffu);
                 uint8_t act = retire_map[code];
                 if (!act) continue;
@@ -1731,7 +1732,7 @@ static EPD_GRAY_HOT bool pipe_retire_word_inline(unsigned wi, uint32_t cur_sf,
             }
             if (out_w != w)
             {
-                memcpy(mixed + i, &out_w, 4u);
+                wp[i] = out_w;
                 dirty_out = true;
             }
         }
@@ -3737,10 +3738,10 @@ static void pipe_flush_dirty(void)
     }
 }
 
-static void pipe_open_batch(void)
+static void pipe_open_batch_ex(bool skip_pre_retire)
 {
     uint32_t cur_sf = pipe_subframe;
-    if (!pipe_batch_open && cur_sf > pipe_min_end_sf &&
+    if (!skip_pre_retire && !pipe_batch_open && cur_sf > pipe_min_end_sf &&
         (cur_sf - pipe_min_end_sf) >= pipe_urgent_age_limit())
     {
         pipe_retire_blocks(false, cur_sf, true);
@@ -3763,6 +3764,11 @@ static void pipe_open_batch(void)
         pipe_batch_b_stagger = 0u;
         pipe_batch_open = true;
     }
+}
+
+static void pipe_open_batch(void)
+{
+    pipe_open_batch_ex(false);
 }
 
 static bool pipe_ingest_enter(bool allow_stop_req)
@@ -6090,8 +6096,19 @@ EPD_GRAY_HOT uint32_t epd_display_pipe_vscroll_portrait(uint16_t vx, uint16_t vy
                 pipe_curl_sync_glass_strip(bp, st, scr_y_start, scr_y_end);
         }
 
-        /* Lock batch birth_sf AFTER cold-strip glass sync so Frame 0 gets full drive. */
-        pipe_open_batch();
+        bool need_mg = (bp->midgray_count != 0u) &&
+                       !(bp->mg_clean_valid &&
+                         vx >= bp->mg_clean_x0 &&
+                         (uint32_t)vx + (uint32_t)vw <= (uint32_t)bp->mg_clean_x1 &&
+                         scr_y_start >= bp->mg_clean_y0 &&
+                         scr_y_end <= bp->mg_clean_y1);
+        bool will_inline_retire = !need_mg && !record_polish &&
+                                  vx == 0u && vw == PANEL_HEIGHT &&
+                                  pipe_subframe >= 2u && pipe_subframe > pipe_min_end_sf;
+
+        /* Lock batch birth_sf AFTER cold-strip glass sync so Frame 0 gets full drive.
+         * Skip redundant pre-retire sweep when the single cache-hot loop retires inline. */
+        pipe_open_batch_ex(will_inline_retire);
         uint32_t cur_e = pipe_subframe % PIPE_EPOCHS;
         uint32_t birth_e = pipe_batch_birth_e;
         pipe_build_trans_lut(cur_e, birth_e, 0u);
@@ -6117,13 +6134,6 @@ EPD_GRAY_HOT uint32_t epd_display_pipe_vscroll_portrait(uint16_t vx, uint16_t vy
             rw_b[w] = (rw_a[w] + 1u) & word_mask;
         }
 
-        bool need_mg = (bp->midgray_count != 0u) &&
-                       !(bp->mg_clean_valid &&
-                         vx >= bp->mg_clean_x0 &&
-                         (uint32_t)vx + (uint32_t)vw <= (uint32_t)bp->mg_clean_x1 &&
-                         scr_y_start >= bp->mg_clean_y0 &&
-                         scr_y_end <= bp->mg_clean_y1);
-
         if (!need_mg && !record_polish)
         {
             /* Ultra-fast steady-state vscroll path (Frames 1..N):
@@ -6144,12 +6154,12 @@ EPD_GRAY_HOT uint32_t epd_display_pipe_vscroll_portrait(uint16_t vx, uint16_t vy
             if (do_inline_retire)
             {
                 pipe_build_retire_tables(r_sf, true, r_map, r_rem, &r_urgent, &r_due);
-                /* Cyclic 52-word slice (~7.8 frames/full screen <= 23 sf < r_urgent=26)
-                 * prevents Pass-1 urgent spillovers while keeping inline cost minimal. */
+                /* Fixed 56-word cyclic slice (~7.3 frames/full screen <= 22 sf < r_urgent=26)
+                 * with r_due=2 keeps per-frame inline retirement bounded and smooth. */
                 r_due = 2u;
                 r_win_a = pipe_retire_cursor >> 5;
                 if (r_win_a >= EPD_GRAY_DIRTY_WORDS) r_win_a = 0u;
-                r_win_b = r_win_a + 52u;
+                r_win_b = r_win_a + 56u;
             }
             for (int32_t lx = (int32_t)vw - 1; lx >= 0; --lx)
             {
@@ -6159,6 +6169,13 @@ EPD_GRAY_HOT uint32_t epd_display_pipe_vscroll_portrait(uint16_t vx, uint16_t vy
                 uint64_t *grow = bp->glass[panel_row];
                 uint8_t *row_mixed = mixed + (row_blk0 << 6);
                 uint32_t row_dirty = 0u;
+#if defined(__GNUC__)
+                if (lx > 0)
+                {
+                    __builtin_prefetch(srow - ring_words + rw_a[w_first], 0, 0);
+                    __builtin_prefetch(bp->glass[panel_row + 1u] + w_first, 0, 0);
+                }
+#endif
                 if (sh == 0u)
                 {
                     for (uint32_t w = w_first; w <= w_last; ++w)
@@ -6168,8 +6185,11 @@ EPD_GRAY_HOT uint32_t epd_display_pipe_vscroll_portrait(uint16_t vx, uint16_t vy
                         uint64_t wm = wmasks[w];
                         uint64_t diff = (out64 ^ old64) & wm;
                         if (!diff) continue;
-                        grow[w] = old64 ^ diff;
                         uint8_t *dst = row_mixed + (w << 6);
+#if defined(__GNUC__)
+                        __builtin_prefetch(dst, 1, 0);
+#endif
+                        grow[w] = old64 ^ diff;
                         uint64_t to_w = diff & out64;
                         uint64_t to_b = diff & ~out64;
                         uint32_t wlo = (uint32_t)to_w, blo = (uint32_t)to_b;
@@ -6197,8 +6217,11 @@ EPD_GRAY_HOT uint32_t epd_display_pipe_vscroll_portrait(uint16_t vx, uint16_t vy
                         uint64_t wm = wmasks[w];
                         uint64_t diff = (out64 ^ old64) & wm;
                         if (!diff) continue;
-                        grow[w] = old64 ^ diff;
                         uint8_t *dst = row_mixed + (w << 6);
+#if defined(__GNUC__)
+                        __builtin_prefetch(dst, 1, 0);
+#endif
+                        grow[w] = old64 ^ diff;
                         uint64_t to_w = diff & out64;
                         uint64_t to_b = diff & ~out64;
                         uint32_t wlo = (uint32_t)to_w, blo = (uint32_t)to_b;
@@ -6444,11 +6467,20 @@ EPD_GRAY_HOT bool epd_display_pipe_vshift_portrait(uint16_t vx, uint16_t vy,
     const uint32_t rbit_sh = 64u - bit_sh;
     uint64_t src_col[PIPE_CURL_ROW_WORDS];
 
-    for (uint32_t lx = 0u; lx < (uint32_t)vw; ++lx)
+    /* Walk descending lx (ascending panel_row) so bp->glass[] and mixed[] stream
+     * strictly forward in PSRAM, using the zero-branch inline Ring-LUT commit
+     * path on clean non-midgray blocks (~2-3 ms/frame). */
+    for (int32_t lx = (int32_t)vw - 1; lx >= 0; --lx)
     {
-        uint32_t panel_row = PANEL_HEIGHT - 1u - ((uint32_t)vx + lx);
+        uint32_t panel_row = PANEL_HEIGHT - 1u - ((uint32_t)vx + (uint32_t)lx);
         uint32_t row_blk0 = panel_row * PIPE_CURL_ROW_WORDS;
-        const uint64_t *grow = bp->glass[panel_row];
+        uint64_t *grow = bp->glass[panel_row];
+        uint8_t *row_mixed = mixed + (row_blk0 << 6);
+        uint32_t row_dirty = 0u;
+#if defined(__GNUC__)
+        if (lx > 0)
+            __builtin_prefetch(bp->glass[panel_row + 1u] + src_w0, 0, 0);
+#endif
         for (uint32_t sw = src_w0; sw <= src_w1; ++sw)
             src_col[sw] = grow[sw];
 
@@ -6467,12 +6499,36 @@ EPD_GRAY_HOT bool epd_display_pipe_vshift_portrait(uint16_t vx, uint16_t vy,
                     out64 = (lo >> bit_sh) | (hi << rbit_sh);
                 }
                 uint64_t wm = wmasks[w];
+                uint64_t old64 = grow[w];
+                uint64_t diff = (out64 ^ old64) & wm;
                 uint32_t blk = row_blk0 + w;
-                if ((((out64 ^ grow[w]) & wm) == 0ull) &&
-                    !(bp->midgray.blocks[blk >> 5] & (1u << (blk & 31u))))
-                    continue;
-                pipe_curl_commit_word64(bp, panel_row, w, out64, 0ull, wm,
-                                        b_new, s_new, w_new, record_polish, fd);
+                bool has_mg = (bp->midgray.blocks[blk >> 5] & (1u << (blk & 31u))) != 0u;
+                if (!diff && !has_mg) continue;
+                if (!has_mg && !record_polish)
+                {
+                    uint8_t *dst = row_mixed + (w << 6);
+#if defined(__GNUC__)
+                    __builtin_prefetch(dst, 1, 0);
+#endif
+                    grow[w] = old64 ^ diff;
+                    uint64_t to_w = diff & out64;
+                    uint64_t to_b = diff & ~out64;
+                    uint32_t wlo = (uint32_t)to_w, blo = (uint32_t)to_b;
+                    uint32_t whi = (uint32_t)(to_w >> 32), bhi = (uint32_t)(to_b >> 32);
+#if defined(__GNUC__)
+                    if (whi | bhi) __builtin_prefetch(dst + 32u, 1, 0);
+#endif
+                    while (wlo) { uint32_t b = (uint32_t)__builtin_ctz(wlo); dst[b] = pipe_to_w[dst[b]]; wlo &= wlo - 1u; }
+                    while (blo) { uint32_t b = (uint32_t)__builtin_ctz(blo); dst[b] = pipe_to_b[dst[b]]; blo &= blo - 1u; }
+                    while (whi) { uint32_t b = (uint32_t)__builtin_ctz(whi); dst[32u + b] = pipe_to_w[dst[32u + b]]; whi &= whi - 1u; }
+                    while (bhi) { uint32_t b = (uint32_t)__builtin_ctz(bhi); dst[32u + b] = pipe_to_b[dst[32u + b]]; bhi &= bhi - 1u; }
+                    row_dirty |= (1u << w);
+                }
+                else
+                {
+                    pipe_curl_commit_word64(bp, panel_row, w, out64, 0ull, wm,
+                                            b_new, s_new, w_new, record_polish, fd);
+                }
             }
         }
         else
@@ -6490,13 +6546,45 @@ EPD_GRAY_HOT bool epd_display_pipe_vshift_portrait(uint16_t vx, uint16_t vy,
                     out64 = (hi << bit_sh) | (lo >> rbit_sh);
                 }
                 uint64_t wm = wmasks[w];
+                uint64_t old64 = grow[w];
+                uint64_t diff = (out64 ^ old64) & wm;
                 uint32_t blk = row_blk0 + w;
-                if ((((out64 ^ grow[w]) & wm) == 0ull) &&
-                    !(bp->midgray.blocks[blk >> 5] & (1u << (blk & 31u))))
-                    continue;
-                pipe_curl_commit_word64(bp, panel_row, w, out64, 0ull, wm,
-                                        b_new, s_new, w_new, record_polish, fd);
+                bool has_mg = (bp->midgray.blocks[blk >> 5] & (1u << (blk & 31u))) != 0u;
+                if (!diff && !has_mg) continue;
+                if (!has_mg && !record_polish)
+                {
+                    uint8_t *dst = row_mixed + (w << 6);
+#if defined(__GNUC__)
+                    __builtin_prefetch(dst, 1, 0);
+#endif
+                    grow[w] = old64 ^ diff;
+                    uint64_t to_w = diff & out64;
+                    uint64_t to_b = diff & ~out64;
+                    uint32_t wlo = (uint32_t)to_w, blo = (uint32_t)to_b;
+                    uint32_t whi = (uint32_t)(to_w >> 32), bhi = (uint32_t)(to_b >> 32);
+#if defined(__GNUC__)
+                    if (whi | bhi) __builtin_prefetch(dst + 32u, 1, 0);
+#endif
+                    while (wlo) { uint32_t b = (uint32_t)__builtin_ctz(wlo); dst[b] = pipe_to_w[dst[b]]; wlo &= wlo - 1u; }
+                    while (blo) { uint32_t b = (uint32_t)__builtin_ctz(blo); dst[b] = pipe_to_b[dst[b]]; blo &= blo - 1u; }
+                    while (whi) { uint32_t b = (uint32_t)__builtin_ctz(whi); dst[32u + b] = pipe_to_w[dst[32u + b]]; whi &= whi - 1u; }
+                    while (bhi) { uint32_t b = (uint32_t)__builtin_ctz(bhi); dst[32u + b] = pipe_to_b[dst[32u + b]]; bhi &= bhi - 1u; }
+                    row_dirty |= (1u << w);
+                }
+                else
+                {
+                    pipe_curl_commit_word64(bp, panel_row, w, out64, 0ull, wm,
+                                            b_new, s_new, w_new, record_polish, fd);
+                }
             }
+        }
+        if (row_dirty)
+        {
+            uint32_t wi = row_blk0 >> 5;
+            uint32_t bit = row_blk0 & 31u;
+            fd->blocks[wi] |= (row_dirty << bit);
+            if (bit + PIPE_CURL_ROW_WORDS > 32u)
+                fd->blocks[wi + 1u] |= (row_dirty >> (32u - bit));
         }
     }
 

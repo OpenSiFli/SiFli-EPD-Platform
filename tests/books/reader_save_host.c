@@ -114,6 +114,7 @@ static bool text_update(lv_obj_t *object, const char *text)
 }
 static void reader_render(void) { ++body_renders; }
 static uint32_t lv_tick_elaps(uint32_t tick) { (void)tick; return 0; }
+static uint8_t books_autoturn_seconds(void) { return 0; }
 static void reader_panel_close(void) {}
 static void popup_show(int notice, int error, int result) { (void)notice; (void)error; (void)result; }
 /* PRODUCTION */

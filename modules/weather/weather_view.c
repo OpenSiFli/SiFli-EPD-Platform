@@ -361,7 +361,7 @@ void weather_layout(void)
     if (hero_min < 160) hero_min = 160;
     if (hero < hero_min) hero = hero_min;
     /* Overflow stays inside the content viewport; controls remain at its bottom. */
-    lv_obj_add_flag(current->weather_widgets.content, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(current->weather_widgets.content, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
     int y = 0;
     weather_label_layout(current->weather_widgets.time, 0, y, width, ui_font_small());
     y += small + gap;

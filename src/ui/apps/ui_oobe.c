@@ -715,7 +715,7 @@ static __attribute__((noinline)) void oobe_render_keys(oobe_view_t *v)
         lv_obj_remove_flag(card, LV_OBJ_FLAG_CLICKABLE);
         if (total_h > card_h)
         {
-            lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
             lv_obj_set_scroll_dir(card, LV_DIR_VER);
         }
         for (unsigned i = 0; i < UI_SIDE_KEY_ACTION_COUNT; ++i)

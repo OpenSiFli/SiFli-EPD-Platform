@@ -213,6 +213,7 @@ class ReleaseBundlerTests(unittest.TestCase):
                 names = set(zf.namelist())
                 self.assertIn('sftool_param.json', names)
                 self.assertIn('sftool_param_preserve_data.json', names)
+                self.assertIn('ImgBurnList.ini', names)
                 self.assertIn('fs_root.bin', names)
                 self.assertIn('waveform/epd_waveform.bin', names)
                 self.assertNotIn('main.elf', names)
@@ -221,6 +222,22 @@ class ReleaseBundlerTests(unittest.TestCase):
                 self.assertTrue(full_cfg['write_flash']['verify'])
                 self.assertTrue(any('fs_root' in f['path'] for f in full_cfg['write_flash']['files']))
                 self.assertFalse(any('fs_root' in f['path'] for f in pres_cfg['write_flash']['files']))
+
+                # Verify SiFli Impeller ImgBurnList.ini matches exact ZIP entries & CRLF/backslash format
+                burn_raw = zf.read('ImgBurnList.ini')
+                self.assertIn(b'\r\n', burn_raw)
+                burn_lines = burn_raw.decode('ascii').splitlines()
+                self.assertEqual(burn_lines[0], '[FILEINFO]')
+                burn_kv = dict(line.split('=', 1) for line in burn_lines[1:] if '=' in line)
+                expected_files = full_cfg['write_flash']['files']
+                self.assertEqual(burn_kv['NUM'], str(len(expected_files)))
+                for idx, entry in enumerate(expected_files):
+                    rel_win = burn_kv[f'FILE{idx}']
+                    self.assertNotIn('..', rel_win)
+                    self.assertNotIn('/', rel_win)
+                    self.assertEqual(rel_win.replace('\\', '/'), entry['path'])
+                    self.assertIn(entry['path'], names)
+                    self.assertEqual(int(burn_kv[f'ADDR{idx}'], 16), int(entry['address'], 0))
 
             # Verify private debug symbols ZIP in symbols_dir
             sym_names = sorted(p.name for p in sym_dir.iterdir())

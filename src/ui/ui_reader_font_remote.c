@@ -1037,9 +1037,10 @@ static int prepare_text(const lv_font_t *font, const char *text, size_t length, 
     glyph_t *pending = NULL;
     bool report = false;
     struct {
-        uint32_t letter, generation;
+        uint32_t letter, generation, active_gen;
         rt_tick_t elapsed;
         unsigned descriptor, pixels, wanted, busy, metrics, queued, working;
+        unsigned notified_flag, deferred, parked, active_kind, active_cnt, active_done;
     } wait = {0};
     while (at < length) {
         utf8_next(text, length, &at, &letter);
@@ -1072,6 +1073,9 @@ static int prepare_text(const lv_font_t *font, const char *text, size_t length, 
                 wait.descriptor = pending->descriptor; wait.pixels = pending->pixels;
                 wait.wanted = pending->wanted; wait.busy = pending->busy;
                 wait.metrics = f->metrics_ready; wait.queued = f->queued; wait.working = f->working;
+                wait.notified_flag = notified; wait.deferred = f->deferred; wait.parked = f->sleep_parked;
+                wait.active_kind = active_profile.kind; wait.active_gen = active_profile.generation;
+                wait.active_cnt = active_profile.glyphs; wait.active_done = active_profile.completed;
             }
         }
         else f->pixel_waiting = f->pixel_wait_reported = false;
@@ -1080,10 +1084,13 @@ static int prepare_text(const lv_font_t *font, const char *text, size_t length, 
     unlock();
     if (report)
         rt_kprintf("reader font_prepare_wait font=%p generation=%lu cp=U+%04lX ticks=%lu hz=%u "
-            "descriptor=%u pixels=%u wanted=%u busy=%u metrics=%u queued=%u working=%u\n",
+            "descriptor=%u pixels=%u wanted=%u busy=%u metrics=%u queued=%u working=%u "
+            "notified=%u deferred=%u parked=%u act=%u:%lu:%u/%u\n",
             (const void *)font, (unsigned long)wait.generation, (unsigned long)wait.letter,
             (unsigned long)wait.elapsed, RT_TICK_PER_SECOND, wait.descriptor, wait.pixels,
-            wait.wanted, wait.busy, wait.metrics, wait.queued, wait.working);
+            wait.wanted, wait.busy, wait.metrics, wait.queued, wait.working,
+            wait.notified_flag, wait.deferred, wait.parked,
+            wait.active_kind, (unsigned long)wait.active_gen, wait.active_done, wait.active_cnt);
     return result;
 }
 int ui_reader_font_remote_prepare(const lv_font_t *font, const char *text, size_t length, bool pixels)
@@ -2516,6 +2523,7 @@ static void worker_entry(void *unused)
                 descriptor_bytes -= sizeof(*f); --font_count; epd_app_free(f);
             }
             else if (pending && (!f->sleep_parked || f->error) && (!f->deferred || f->error)) schedule(f);
+            else if (!pending) { f->pixel_waiting = false; f->pixel_wait_reported = false; }
             unlock();
             app_ui_signal(EPD_SERVICE_UI_FONT_PREVIEW);
             if (freed_slot) app_service_ui_signal(EPD_SERVICE_UI_FONT);

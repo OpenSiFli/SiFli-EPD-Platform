@@ -92,7 +92,7 @@ static void time_edit_layout(time_edit_view_t *view, int width, int top, int bot
     if (view->body) lv_obj_delete(view->body);
     view->body = time_edit_box(current->screen, MARGIN, top, width, bottom - top - epd_ui_px(16));
     lv_obj_set_style_bg_opa(view->body, LV_OPA_TRANSP, 0);
-    lv_obj_add_flag(view->body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(view->body, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
     lv_obj_set_scroll_dir(view->body, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(view->body, LV_SCROLLBAR_MODE_AUTO);
     int height = epd_date_picker_height(view->mode), y = epd_ui_px(12);

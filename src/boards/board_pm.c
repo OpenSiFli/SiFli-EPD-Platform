@@ -42,6 +42,9 @@
 #endif
 #define BOARD_PM_TF_POST_WRITE_GUARD_MS 2000u
 #define BOARD_PM_TF_MIN_POWEROFF_MS     20u
+#define BOARD_PM_TF_RETRY1_OFF_MS       50u
+#define BOARD_PM_TF_RETRY2_OFF_MS       100u
+#define BOARD_PM_TF_FAULT_COOLDOWN_MS   500u
 #define BOARD_PM_TF_REINIT_POLL_MS      2u
 #define BOARD_PM_TF_REINIT_TIMEOUT_MS   1000u
 
@@ -56,7 +59,8 @@ static uint32_t tf_saved_clock;
 static uint8_t tf_saved_bus_width;
 static uint16_t tf_saved_vdd;
 static rt_tick_t tf_last_io_tick, tf_last_write_tick, tf_poweroff_tick;
-static bool tf_io_seen, tf_write_seen;
+static rt_tick_t tf_last_fail_tick;
+static bool tf_io_seen, tf_write_seen, tf_fail_cooldown;
 static uint32_t tf_clock_parks, tf_clock_resumes;
 static uint32_t tf_poweroffs, tf_poweroff_resumes, tf_poweroff_resume_fails;
 static uint32_t tf_last_resume_us;
@@ -227,17 +231,21 @@ static void board_tf_patch_outer_rca(struct rt_mmcsd_req *req, uint32_t old_rca,
 static rt_err_t board_tf_reinit_once_locked(struct rt_mmcsd_host *host,
                                             struct rt_mmcsd_card *card,
                                             uint32_t settle_ms,
-                                            uint32_t *out_rca)
+                                            uint32_t *out_rca,
+                                            unsigned *out_step)
 {
+    if (out_step) *out_step = 0u;
     if (rt_pin_read(EPD_SDCARD_DETECT_PIN) != PIN_LOW) return -RT_EIO;
 
     bsp_tf_card_set_power(true);
     rt_thread_mdelay(settle_ms);
     if (rt_pin_read(EPD_SDCARD_DETECT_PIN) != PIN_LOW) return -RT_EIO;
 
-    bsp_tf_card_connect_bus();
-    CLEAR_BIT(hwp_sdmmc2->CLKCR, SD_CLKCR_STOP_CLK);
-
+    /* Program SDMMC2 down to 400 kHz BEFORE connecting the SD2 bus pads!
+     * Before deep sleep, HCPU scaled to 48 MHz (div=2 -> 24 MHz) and on wake
+     * HCPU returned to 240 MHz while MMCSD_POWER_OFF skipped rt_sdio_freq_chg,
+     * leaving CLKCR at div=2 (120 MHz!). Un-gating STOP_CLK before setting
+     * 400 kHz blasted 120 MHz into the cold-booting TF card. */
     host->io_cfg.vdd = tf_saved_vdd;
     host->io_cfg.chip_select = MMCSD_CS_IGNORE;
     host->io_cfg.bus_mode = MMCSD_BUSMODE_OPENDRAIN;
@@ -245,13 +253,17 @@ static rt_err_t board_tf_reinit_once_locked(struct rt_mmcsd_host *host,
     host->io_cfg.clock = host->freq_min ? host->freq_min : 400000u;
     host->io_cfg.power_mode = MMCSD_POWER_UP;
     board_tf_apply_iocfg_locked(host);
+    CLEAR_BIT(hwp_sdmmc2->CLKCR, SD_CLKCR_STOP_CLK);
+
+    bsp_tf_card_connect_bus();
     rt_thread_mdelay(1);
 
     host->io_cfg.power_mode = MMCSD_POWER_ON;
     board_tf_apply_iocfg_locked(host);
-    /* >= 74 SDCLK cycles at 400 kHz (~185 us); 1 ms gives >5x margin. */
-    rt_thread_mdelay(1);
+    /* >= 74 SDCLK cycles at 400 kHz (~185 us); 2 ms gives >10x margin. */
+    rt_thread_mdelay(2);
 
+    if (out_step) *out_step = 1u;
     struct rt_mmcsd_cmd cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.cmd_code = GO_IDLE_STATE;
@@ -259,22 +271,26 @@ static rt_err_t board_tf_reinit_once_locked(struct rt_mmcsd_host *host,
     cmd.flags = RESP_NONE | CMD_BC;
     rt_err_t err = mmcsd_send_cmd(host, &cmd, 0);
     if (err != RT_EOK) return err;
-    rt_thread_mdelay(1);
+    rt_thread_mdelay(2);
 
+    if (out_step) *out_step = 2u;
     rt_uint32_t ocr = (3u << tf_saved_vdd) & host->valid_ocr;
     if (!ocr) ocr = 0x00FF8000u & host->valid_ocr;
     if (mmcsd_send_if_cond(host, ocr) == RT_EOK)
         ocr |= (1u << 30);
 
+    if (out_step) *out_step = 3u;
     err = board_tf_send_app_op_cond_fast(host, ocr, RT_NULL);
     if (err != RT_EOK) return err;
 
+    if (out_step) *out_step = 4u;
     rt_uint32_t cid[4];
     err = mmcsd_all_get_cid(host, cid);
     if (err != RT_EOK) return err;
     /* Strict identity check: refuse to resume a different card under live FatFs. */
     if (memcmp(cid, tf_saved_cid, sizeof(cid)) != 0) return -RT_EINVAL;
 
+    if (out_step) *out_step = 5u;
     rt_uint32_t new_rca = 0;
     err = mmcsd_get_card_addr(host, &new_rca);
     if (err != RT_EOK) return err;
@@ -282,18 +298,21 @@ static rt_err_t board_tf_reinit_once_locked(struct rt_mmcsd_host *host,
     host->io_cfg.bus_mode = MMCSD_BUSMODE_PUSHPULL;
     board_tf_apply_iocfg_locked(host);
 
+    if (out_step) *out_step = 6u;
     card->rca = new_rca;
     err = mmcsd_select_card(card);
     if (err != RT_EOK) return err;
 
     if (card->flags & CARD_FLAG_HIGHSPEED)
     {
+        if (out_step) *out_step = 7u;
         err = board_tf_switch_highspeed_locked(card);
         if (err != RT_EOK) return err;
     }
 
     if (tf_saved_bus_width == MMCSD_BUS_WIDTH_4)
     {
+        if (out_step) *out_step = 8u;
         memset(&cmd, 0, sizeof(cmd));
         cmd.cmd_code = SD_APP_SET_BUS_WIDTH;
         cmd.arg = MMCSD_BUS_WIDTH_4;
@@ -317,6 +336,13 @@ static rt_err_t board_tf_silent_resume_locked(struct rt_mmcsd_host *host,
     if (tf_silent_fault || !card || card != tf_saved_card ||
         rt_pin_read(EPD_SDCARD_DETECT_PIN) != PIN_LOW)
         return -RT_EIO;
+    if (tf_fail_cooldown)
+    {
+        uint32_t since_fail = board_tf_ticks_to_ms((rt_tick_t)(rt_tick_get() - tf_last_fail_tick));
+        if (since_fail < BOARD_PM_TF_FAULT_COOLDOWN_MS)
+            return -RT_EIO;
+        tf_fail_cooldown = false;
+    }
 
     uint32_t old_rca = card->rca;
     uint32_t new_rca = old_rca;
@@ -330,14 +356,27 @@ static rt_err_t board_tf_silent_resume_locked(struct rt_mmcsd_host *host,
     if (off_ms < BOARD_PM_TF_MIN_POWEROFF_MS)
         rt_thread_mdelay(BOARD_PM_TF_MIN_POWEROFF_MS - off_ms);
 
-    rt_err_t err = board_tf_reinit_once_locked(host, card, BSP_TF_POWER_SETTLE_MS, &new_rca);
-    if (err != RT_EOK && err != -RT_EINVAL &&
-        rt_pin_read(EPD_SDCARD_DETECT_PIN) == PIN_LOW)
+    static const uint32_t retry_off_ms[3] = { 0u, BOARD_PM_TF_RETRY1_OFF_MS, BOARD_PM_TF_RETRY2_OFF_MS };
+    static const uint32_t retry_settle_ms[3] = {
+        BSP_TF_POWER_SETTLE_MS, BSP_TF_POWER_SETTLE_MS + 10u, BSP_TF_POWER_SETTLE_MS + 20u
+    };
+    rt_err_t err = -RT_EIO;
+    unsigned step = 0u;
+    for (unsigned attempt = 0u; attempt < 3u; ++attempt)
     {
-        SET_BIT(hwp_sdmmc2->CLKCR, SD_CLKCR_STOP_CLK);
-        bsp_tf_card_set_power(false);
-        rt_thread_mdelay(BOARD_PM_TF_MIN_POWEROFF_MS);
-        err = board_tf_reinit_once_locked(host, card, BSP_TF_POWER_SETTLE_MS + 5u, &new_rca);
+        if (attempt > 0u)
+        {
+            if (err == -RT_EINVAL || rt_pin_read(EPD_SDCARD_DETECT_PIN) != PIN_LOW)
+                break;
+            SET_BIT(hwp_sdmmc2->CLKCR, SD_CLKCR_STOP_CLK);
+            bsp_tf_card_set_power(false);
+            rt_thread_mdelay(retry_off_ms[attempt]);
+        }
+        err = board_tf_reinit_once_locked(host, card, retry_settle_ms[attempt], &new_rca, &step);
+        if (err == RT_EOK) break;
+#ifdef BSP_USING_RTTHREAD
+        rt_kprintf("tf_pm: silent resume attempt=%u step=%u err=%d\n", attempt + 1u, step, err);
+#endif
     }
 
     if (err == RT_EOK)
@@ -347,6 +386,7 @@ static rt_err_t board_tf_silent_resume_locked(struct rt_mmcsd_host *host,
         tf_reinit_in_progress = false;
         tf_silent_powered_off = false;
         tf_clock_parked = false;
+        tf_fail_cooldown = false;
         ++tf_poweroff_resumes;
         tf_last_resume_us = (uint32_t)(((uint64_t)dt * 1000000u) / 32768u);
         rt_hw_interrupt_enable(level);
@@ -364,7 +404,19 @@ static rt_err_t board_tf_silent_resume_locked(struct rt_mmcsd_host *host,
     rt_base_t level = rt_hw_interrupt_disable();
     tf_reinit_in_progress = false;
     tf_silent_powered_off = true;
-    tf_silent_fault = true;
+    /* Permanently latch tf_silent_fault ONLY on card-identity mismatch (-RT_EINVAL)
+     * so we never corrupt a swapped card. Transient hardware timeouts use a
+     * bounded cooldown instead of permanently bricking /sdcard until reboot. */
+    if (err == -RT_EINVAL)
+    {
+        tf_silent_fault = true;
+    }
+    else
+    {
+        tf_fail_cooldown = true;
+        tf_last_fail_tick = rt_tick_get();
+        tf_poweroff_tick = tf_last_fail_tick;
+    }
     ++tf_poweroff_resume_fails;
     rt_hw_interrupt_enable(level);
     rt_pm_release(PM_SLEEP_MODE_IDLE);
@@ -431,6 +483,7 @@ void board_pm_tf_clock_reset(void)
     tf_clock_parked = false;
     tf_silent_powered_off = false;
     tf_silent_fault = false;
+    tf_fail_cooldown = false;
     tf_saved_card = RT_NULL;
     tf_io_seen = false;
     tf_write_seen = false;

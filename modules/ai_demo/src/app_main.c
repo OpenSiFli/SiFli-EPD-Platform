@@ -57,7 +57,7 @@ typedef struct {
     uint32_t ui_scheduled_at, ui_delay;
     bool ui_scheduled;
     bool force, stopped, refresh_profiles, keyboard_open, paint_failed, has_snapshot;
-    bool changing_input, draft_pending, following, scrolling_programmatically, rebuilding, scroll_anim;
+    bool changing_input, draft_pending, following, scrolling_programmatically, rebuilding;
     char selected_profile[EPD_AI_ID_SIZE], selected_model[EPD_AI_MODEL_SIZE];
 } demo_page_t;
 static demo_page_t *page_binding;
@@ -265,27 +265,9 @@ static void speech_notice_text(const demo_view_t *view, char *out, size_t capaci
         snprintf(out, capacity, "%s", status);
     } else out[0] = 0;
 }
-static void end_scroll_anim(demo_page_t *page)
-{
-    if (page && page->scroll_anim) {
-        page->scroll_anim = false;
-        epd_app_animation_end(page->screen);
-    }
-}
 static void user_scroll(lv_event_t *event)
 {
     demo_page_t *page = lv_event_get_user_data(event);
-    lv_event_code_t code = lv_event_get_code(event);
-    if (code == LV_EVENT_SCROLL_BEGIN) {
-        if (!page->scrolling_programmatically && !page->scroll_anim) {
-            page->scroll_anim = epd_app_animation_begin(page->screen);
-        }
-        return;
-    }
-    if (code == LV_EVENT_SCROLL_END) {
-        end_scroll_anim(page);
-        return;
-    }
     if (!page->scrolling_programmatically && !page->rebuilding && page->mode == CHAT) {
         page->following = lv_obj_get_scroll_bottom(page->body) <= epd_ui_px(24);
         show(page->latest, !page->following && page->bubble_count != 0);
@@ -1012,7 +994,6 @@ static void dialog_close(demo_page_t *page)
 static void dialog_create(demo_page_t *page, const char *title, int rows)
 {
     dialog_close(page);
-    end_scroll_anim(page);
     page->overlay = lv_obj_create(page->screen);
     epd_app_object_init(page->overlay);
     lv_obj_set_style_bg_opa(page->overlay, LV_OPA_TRANSP, 0);
@@ -1090,7 +1071,6 @@ static bool session_title(demo_id_t id, char *title, size_t capacity)
 }
 static void change_mode(demo_page_t *page, chat_page_kind_t mode)
 {
-    end_scroll_anim(page);
     keyboard_close(page); dialog_close(page); clear_body(page);
     page->mode = mode; page->following = true;
     page->force = true; layout(page);
@@ -1466,7 +1446,6 @@ void demo_ui_release(void)
     if (!page) return;
     if (page->timer) lv_timer_delete(page->timer);
     page->timer = NULL; page->stopped = true;
-    end_scroll_anim(page);
     keyboard_close(page); dialog_close(page);
     lv_image_set_src(lv_obj_get_child(page->history, 1), NULL);
     lv_image_set_src(lv_obj_get_child(page->new_chat, 1), NULL);
@@ -1498,13 +1477,11 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
         gui_app_close_anim(); epd_app_object_init(page->screen); white(page->screen);
         epd_app_input_group(page->screen); epd_app_header(page->screen);
         page->body = lv_obj_create(page->screen); epd_app_object_init(page->body); white(page->body);
-        lv_obj_add_flag(page->body, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_remove_flag(page->body, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
+        lv_obj_add_flag(page->body, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
+        lv_obj_remove_flag(page->body, LV_OBJ_FLAG_SCROLL_ELASTIC);
         lv_obj_set_scroll_dir(page->body, LV_DIR_VER);
         lv_obj_set_scrollbar_mode(page->body, LV_SCROLLBAR_MODE_OFF);
         lv_obj_add_event_cb(page->body, user_scroll, LV_EVENT_SCROLL, page);
-        lv_obj_add_event_cb(page->body, user_scroll, LV_EVENT_SCROLL_BEGIN, page);
-        lv_obj_add_event_cb(page->body, user_scroll, LV_EVENT_SCROLL_END, page);
         page->back = epd_app_back_button_cb(page->screen, clicked, (void *)(uintptr_t)A_BACK);
         page->title = label(page->screen, epd_get_str(ai_demo_title), 300);
         lv_obj_set_style_text_color(page->title, lv_color_black(), 0);
@@ -1544,13 +1521,11 @@ static void page_message(gui_app_msg_type_t message, void *parameter)
         page->force = page->refresh_profiles = true;
         demo_ui_process();
     } else if (message == GUI_APP_MSG_ONPAUSE) {
-        end_scroll_anim(page);
         page->action = A_NONE;
         page->ui_scheduled = false;
         if (page->draft_pending) save_input(page);
         if (page->timer) lv_timer_pause(page->timer);
     } else if (message == GUI_APP_MSG_ONSTOP) {
-        end_scroll_anim(page);
         if (page->draft_pending) save_input(page);
         if (page->timer) lv_timer_delete(page->timer);
         page->timer = NULL; keyboard_close(page); dialog_close(page);

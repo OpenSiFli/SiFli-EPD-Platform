@@ -1418,11 +1418,30 @@ static bool reader_footer_render(void)
 
 static bool reader_vscroll_chrome_dirty;
 
-static bool label_text_differs(lv_obj_t *label, const char *text)
+static void reader_chrome_sync(const ui_reader_view_t *reading)
 {
-    if (!label) return false;
-    const char *cur = lv_label_get_text(label);
-    return strcmp(cur ? cur : "", text ? text : "") != 0;
+    if (!current || current->id != UI_PAGE_READER || !reading) return;
+    if (current->reader_title && reading->title) text_update(current->reader_title, reading->title);
+    reader_status_render();
+    if (current->reader_chapter) {
+        char chapter[256] = {0};
+        bool named = document_view_active() && epd_reader_chapter_title(chapter, sizeof(chapter), NULL);
+        text_update(current->reader_chapter, chapter);
+        int width = lv_obj_get_width(current->screen);
+        int target_w = named ? width * 46 / 100 : width - 48;
+        if (lv_obj_get_width(current->reader_title) != target_w)
+            lv_obj_set_width(current->reader_title, target_w);
+    }
+    if (reading->ready && !reading->error[0] && !current->reader_rotating)
+    {
+        current->reader_has_content = true;
+        current->reader_loading = current->reader_loading_shown = false;
+        int width = lv_obj_get_width(lv_obj_get_parent(current->reader_progress)) * reading->percent / 100;
+        if (width) lv_obj_remove_flag(current->reader_progress, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(current->reader_progress, LV_OBJ_FLAG_HIDDEN);
+        if (lv_obj_get_width(current->reader_progress) != width) lv_obj_set_width(current->reader_progress, width);
+    }
+    reader_footer_render();
 }
 
 void reader_footer_refresh(void)
@@ -1430,19 +1449,7 @@ void reader_footer_refresh(void)
     if (!current || current->id != UI_PAGE_READER) return;
     if (reader_vscroll_suppress_body_inv())
     {
-        char prev_footer[96] = {0};
-        if (current->reader_footer)
-        {
-            const char *t = lv_label_get_text(current->reader_footer);
-            if (t) snprintf(prev_footer, sizeof(prev_footer), "%s", t);
-        }
-        lv_display_t *disp = lv_display_get_default();
-        if (disp) lv_display_enable_invalidation(disp, false);
-        reader_footer_render();
-        if (current->reader_footer) lv_obj_update_layout(current->reader_footer);
-        if (disp) lv_display_enable_invalidation(disp, true);
-        if (label_text_differs(current->reader_footer, prev_footer))
-            reader_vscroll_chrome_dirty = true;
+        reader_vscroll_chrome_dirty = true;
         return;
     }
     reader_footer_render();
@@ -1454,14 +1461,7 @@ void reader_vscroll_flush_chrome(void)
     reader_vscroll_chrome_dirty = false;
     if (!current || !current->foreground || current->id != UI_PAGE_READER) return;
     epd_app_status_begin();
-    if (current->reader_title) lv_obj_invalidate(current->reader_title);
-    if (current->reader_chapter) lv_obj_invalidate(current->reader_chapter);
-    if (current->reader_progress)
-    {
-        lv_obj_t *track = lv_obj_get_parent(current->reader_progress);
-        if (track) lv_obj_invalidate(track);
-    }
-    if (current->reader_footer) lv_obj_invalidate(current->reader_footer);
+    reader_chrome_sync(ui_reader_view());
     epd_app_status_end();
 }
 
@@ -1481,9 +1481,12 @@ static void reader_render(void)
         }
     }
     else current->reader_loading = current->reader_loading_shown = false;
-    if (current->reader_title && reading->title) text_update(current->reader_title, reading->title);
-    reader_status_render();
     bool vscroll_quiet = reader_vscroll_suppress_body_inv();
+    if (!vscroll_quiet)
+    {
+        if (current->reader_title && reading->title) text_update(current->reader_title, reading->title);
+        reader_status_render();
+    }
     if (document_view_active() || ui_reader_preview_active())
     {
         lv_display_t *inv_disp = vscroll_quiet ? lv_display_get_default() : NULL;
@@ -1512,60 +1515,22 @@ static void reader_render(void)
     {
         text_update(current->reader_body, reading->text[0] ? reading->text : epd_get_str(reader_empty));
     }
-    lv_display_t *chrome_inv_disp = vscroll_quiet ? lv_display_get_default() : NULL;
-    char prev_chapter[256] = {0};
-    char prev_footer[96] = {0};
-    int32_t prev_prog_w = current->reader_progress ? lv_obj_get_width(current->reader_progress) : 0;
-    bool prev_prog_hidden = current->reader_progress ? lv_obj_has_flag(current->reader_progress, LV_OBJ_FLAG_HIDDEN) : true;
-    if (chrome_inv_disp)
+    if (vscroll_quiet)
     {
-        if (current->reader_chapter)
+        if (reading->ready && !reading->error[0] && !current->reader_rotating)
         {
-            const char *t = lv_label_get_text(current->reader_chapter);
-            if (t) snprintf(prev_chapter, sizeof(prev_chapter), "%s", t);
+            current->reader_has_content = true;
+            current->reader_loading = current->reader_loading_shown = false;
         }
-        if (current->reader_footer)
-        {
-            const char *t = lv_label_get_text(current->reader_footer);
-            if (t) snprintf(prev_footer, sizeof(prev_footer), "%s", t);
-        }
-        lv_display_enable_invalidation(chrome_inv_disp, false);
+        /* Defer all header/chapter/progress/footer LVGL layout & text updates
+         * until reader_vscroll_flush_chrome() on stop -> eliminates 10-34 ms
+         * mid-scroll UI jank spikes during continuous page-boundary commits! */
+        reader_vscroll_chrome_dirty = true;
     }
-    else if (vscroll_quiet)
-        epd_app_status_begin();
-    if (current->reader_chapter) {
-        char chapter[256] = {0};
-        bool named = document_view_active() && epd_reader_chapter_title(chapter, sizeof(chapter), NULL);
-        text_update(current->reader_chapter, chapter);
-        int width = lv_obj_get_width(current->screen);
-        lv_obj_set_width(current->reader_title, named ? width * 46 / 100 : width - 48);
-    }
-    if (reading->ready && !reading->error[0] && !current->reader_rotating)
+    else
     {
-        current->reader_has_content = true;
-        current->reader_loading = current->reader_loading_shown = false;
-        int width = lv_obj_get_width(lv_obj_get_parent(current->reader_progress)) * reading->percent / 100;
-        if (width) lv_obj_remove_flag(current->reader_progress, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_add_flag(current->reader_progress, LV_OBJ_FLAG_HIDDEN);
-        if (lv_obj_get_width(current->reader_progress) != width) lv_obj_set_width(current->reader_progress, width);
+        reader_chrome_sync(reading);
     }
-    reader_footer_render();
-    if (chrome_inv_disp)
-    {
-        if (current->reader_title) lv_obj_update_layout(current->reader_title);
-        if (current->reader_chapter) lv_obj_update_layout(current->reader_chapter);
-        if (current->reader_footer) lv_obj_update_layout(current->reader_footer);
-        lv_display_enable_invalidation(chrome_inv_disp, true);
-        bool prog_changed = current->reader_progress &&
-            (lv_obj_get_width(current->reader_progress) != prev_prog_w ||
-             lv_obj_has_flag(current->reader_progress, LV_OBJ_FLAG_HIDDEN) != prev_prog_hidden);
-        if (prog_changed ||
-            label_text_differs(current->reader_chapter, prev_chapter) ||
-            label_text_differs(current->reader_footer, prev_footer))
-            reader_vscroll_chrome_dirty = true;
-    }
-    else if (vscroll_quiet)
-        epd_app_status_end();
     current->reader_revision = reading->revision;
     if (submit_trace.active) {
         uint32_t render_ms = lv_tick_elaps(render_started);
@@ -1615,7 +1580,7 @@ static void reader_update(void)
                reading->pages != current->reader_rendered_pages)))
     {
         /* Save results and completed counts only invalidate the footer. */
-        reader_footer_render();
+        reader_footer_refresh();
     }
     if (!reading->error[0]) current->reader_error_reported = false;
     else if (!current->reader_error_reported && !current->popup)

@@ -135,6 +135,18 @@ def bundle_symbols(firmware_dir, symbols_dir, board_slug, ver_tag):
     }
 
 
+def render_img_burn_list(files):
+    """Render a SiFli Impeller / ImgDownUart compatible ImgBurnList.ini manifest."""
+    lines = ['[FILEINFO]']
+    for idx, entry in enumerate(files):
+        rel = str(entry['path']).replace('/', '\\')
+        addr = int(str(entry['address']), 0)
+        lines.append(f'FILE{idx}={rel}')
+        lines.append(f'ADDR{idx}=0x{addr:08X}')
+    lines.append(f'NUM={len(files)}')
+    return '\r\n'.join(lines) + '\r\n'
+
+
 def bundle_release(
     firmware_dir,
     output_dir,
@@ -246,6 +258,11 @@ def bundle_release(
             zf.writestr('sftool_param.json', json.dumps(cfg, indent=2) + '\n')
             if not requires_factory_flash:
                 zf.writestr('sftool_param_preserve_data.json', json.dumps(preserve, indent=2) + '\n')
+            burn_files = cfg['write_flash'].get('files', [])
+        else:
+            burn_files = list(images.values())
+        if burn_files:
+            zf.writestr('ImgBurnList.ini', render_img_burn_list(burn_files).encode('ascii'))
         for extra in ('app-profile.json', 'epd_app_profile.h'):
             p = firmware_dir / extra
             if p.is_file():

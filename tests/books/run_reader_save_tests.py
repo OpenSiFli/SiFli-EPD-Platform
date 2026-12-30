@@ -56,10 +56,13 @@ def main():
     ]
     functions = [extract(source, name) for source, names in groups for name in names.split()]
     strings = json.loads(read("modules/common/reader/i18n/strings.json"))["strings"]
+    books_strings = json.loads(read("modules/books/i18n/strings.json"))["strings"]
     formats = []
     for name in ("reader_unsaved", "reader_unsaved_progress", "reader_pages", "reader_page_unknown"):
         value = json.dumps(strings[name]["zh_cn"], ensure_ascii=False)
         formats.append(f"#define EPD_FMT_{name}(out, size, ...) snprintf(out, size, {value}, __VA_ARGS__)")
+    at_val = json.dumps(books_strings["books_reader_autoturn_badge"]["zh_cn"], ensure_ascii=False)
+    formats.append(f"#define EPD_FMT_books_reader_autoturn_badge(out, size, ...) snprintf(out, size, {at_val}, __VA_ARGS__)")
     fixture = (HERE / "reader_save_host.c").read_text(encoding="utf-8")
     fixture = fixture.replace("/* DECLARATIONS */", "\n".join(declarations + formats))
     fixture = fixture.replace("/* PROTOTYPES */", "\n".join(f[1] for f in functions))

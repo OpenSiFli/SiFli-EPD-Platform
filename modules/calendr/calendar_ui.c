@@ -51,7 +51,7 @@ typedef struct {
     int width,height,content_bottom;
     size_t offset;
     bool dirty,instance,waiting,retired,need_build,prefs_loaded,draft_saved,draft_waiting,draft_failed,draft_failed_armed;uint32_t draft_completed,edit_revision,draft_revision,draft_failed_tick;
-    bool swipe_active, scroll_anim;int32_t swipe_x,swipe_y;
+    bool swipe_active;int32_t swipe_x,swipe_y;
     char query[241],message[192];
     binding_t bindings[420];size_t bindings_used;
 } page_t;
@@ -544,17 +544,6 @@ static void cal_publish_sleep_cover(void)
         epd_app_toast(tr("已设为休眠日历封面","Calendar set as sleep cover"),2000);
     else epd_app_toast(tr("休眠封面设置失败","Cover update failed"),2000);
 }
-static void body_scroll_anim_end(void)
-{
-    if(page&&page->scroll_anim){page->scroll_anim=false;epd_app_animation_end(page->screen);}
-}
-static void body_scroll_cb(lv_event_t *event)
-{
-    if(!page||page->retired)return;
-    lv_event_code_t code=lv_event_get_code(event);
-    if(code==LV_EVENT_SCROLL_BEGIN&&!page->scroll_anim)page->scroll_anim=epd_app_animation_begin(page->screen);
-    else if(code==LV_EVENT_SCROLL_END)body_scroll_anim_end();
-}
 static void body_swipe_cb(lv_event_t *event)
 {
     if(!page||page->retired||page->modal||page->mode!=HOME)return;
@@ -780,7 +769,7 @@ static void rebuild(void)
         lv_obj_update_layout(page->body);lv_obj_scroll_to_y(page->body,page->scroll[HOME],LV_ANIM_OFF);page->built_view=page->view;cal_publish_widget();return;
     }
     page->bindings_used=0;memset(page->view_tabs,0,sizeof(page->view_tabs));
-    if(page->root){body_scroll_anim_end();page->scroll[page->built_mode]=lv_obj_get_scroll_y(page->body);lv_obj_delete(page->root);}
+    if(page->root){page->scroll[page->built_mode]=lv_obj_get_scroll_y(page->body);lv_obj_delete(page->root);}
     page->width=lv_obj_get_width(page->screen);page->height=area.y2-area.y1+1;page->content_bottom=area.y2+1;
     int header_height=epd_ui_touch(56)+px(16),tab_height=epd_ui_touch(64)+px(8);
     int root_height=page->content_bottom-px(64);
@@ -792,11 +781,9 @@ static void rebuild(void)
     else if(page->mode==HOME){icon_button(page->root,"plus",page->width-px(150),px(8),NEW,0);icon_button(page->root,"more",page->width-px(78),px(8),MORE,0);}
     int top=header_height,bh=root_height-top-(page->mode==HOME?tab_height+px(8):0);
     if(*page->message){text(page->root,page->message,px(28),top,page->width-px(56),EPD_FONT_SMALL,0x333333);top+=px(66);bh-=px(66);}
-    page->body=box(page->root,0,top,page->width,bh,0,0xffffff);lv_obj_add_flag(page->body,LV_OBJ_FLAG_SCROLLABLE);lv_obj_set_scroll_dir(page->body,LV_DIR_VER);lv_obj_set_scrollbar_mode(page->body,LV_SCROLLBAR_MODE_AUTO);
+    page->body=box(page->root,0,top,page->width,bh,0,0xffffff);lv_obj_add_flag(page->body,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_SCROLL_MOMENTUM);lv_obj_set_scroll_dir(page->body,LV_DIR_VER);lv_obj_set_scrollbar_mode(page->body,LV_SCROLLBAR_MODE_AUTO);
     lv_obj_add_event_cb(page->body,body_swipe_cb,LV_EVENT_PRESSED,NULL);
     lv_obj_add_event_cb(page->body,body_swipe_cb,LV_EVENT_RELEASED,NULL);
-    lv_obj_add_event_cb(page->body,body_scroll_cb,LV_EVENT_SCROLL_BEGIN,NULL);
-    lv_obj_add_event_cb(page->body,body_scroll_cb,LV_EVENT_SCROLL_END,NULL);
     if(page->mode==HOME){int w=page->width-px(56);lv_obj_t *bar=box(page->root,px(28),root_height-tab_height,w,tab_height,36,0xffffff);outline(bar);const char *names[]={tr("年","Year"),tr("月","Month"),tr("周","Week"),tr("日","Day")};for(int i=0;i<4;++i)page->view_tabs[i]=button(bar,names[i],px(6)+i*(w-px(12))/4,px(4),(w-px(12))/4-px(4),epd_ui_touch(64),VIEW,i,page->view==i);page->home_bindings=page->bindings_used;}
     if(page->mode==HOME)home();else if(page->mode==DETAIL)detail();else if(page->mode==EDIT)editor();else if(page->mode==SEARCH)search();else if(page->mode==SETTINGS)settings();else calculate();
     lv_obj_update_layout(page->body);lv_obj_scroll_to_y(page->body,page->scroll[page->mode],LV_ANIM_OFF);page->built_mode=page->mode;page->built_view=page->view;
@@ -1013,8 +1000,8 @@ static void message(gui_app_msg_type_t msg,void *parameter)
         page->selected=today();if(!epd_date_valid(page->selected))page->selected=(epd_date_t){2026,1,1};page->calc_date=page->selected;page->calc_days=30;page->view=page->status.ready?page->status.preferences.default_view:1;page->filter=-1;page->pending_id=intent_id;page->minute=-1;
         request_rows();rebuild();page->timer=lv_timer_create(minute_due,60000,NULL);if(page->timer)lv_timer_pause(page->timer);
     }else{page=*slot;if(!page)return;if(msg==GUI_APP_MSG_ONRESUME){epd_app_header_refresh(page->screen);if(page->timer){lv_timer_resume(page->timer);minute_due(page->timer);}else cal_ui_update();}
-        else if(msg==GUI_APP_MSG_ONPAUSE){body_scroll_anim_end();cal_ui_flush();if(page->timer)lv_timer_pause(page->timer);}
-        else if(msg==GUI_APP_MSG_ONSTOP){body_scroll_anim_end();bool saved=cal_ui_flush();if(page->input&&!page->retired)field_close();cal_runtime_ui_closed(!page->retired&&!page->waiting&&page->mode==EDIT&&page->dirty&&!saved?&page->draft:NULL,page->occurrence,page->instance);epd_file_picker_cancel(page->screen);modal_close();if(page->root){lv_obj_delete(page->root);page->root=NULL;}if(page->day_hero_font){epd_app_font_destroy(page->day_hero_font);page->day_hero_font=NULL;}if(page->timer)lv_timer_delete(page->timer);cal_event_clear(&page->draft);cal_event_clear(&page->original);cal_free(page);*slot=NULL;page=NULL;}}
+        else if(msg==GUI_APP_MSG_ONPAUSE){cal_ui_flush();if(page->timer)lv_timer_pause(page->timer);}
+        else if(msg==GUI_APP_MSG_ONSTOP){bool saved=cal_ui_flush();if(page->input&&!page->retired)field_close();cal_runtime_ui_closed(!page->retired&&!page->waiting&&page->mode==EDIT&&page->dirty&&!saved?&page->draft:NULL,page->occurrence,page->instance);epd_file_picker_cancel(page->screen);modal_close();if(page->root){lv_obj_delete(page->root);page->root=NULL;}if(page->day_hero_font){epd_app_font_destroy(page->day_hero_font);page->day_hero_font=NULL;}if(page->timer)lv_timer_delete(page->timer);cal_event_clear(&page->draft);cal_event_clear(&page->original);cal_free(page);*slot=NULL;page=NULL;}}
 }
 int app_main(intent_t intent)
 {

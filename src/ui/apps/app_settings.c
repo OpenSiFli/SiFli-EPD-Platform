@@ -399,9 +399,9 @@ static void hero_settings_layout(settings_page_t *view)
     int32_t max_row_h = (avail_h - hero_h - 3 * group_gap - epd_ui_px(12)) / HERO_ROW_COUNT;
     int32_t row_h = LV_CLAMP(epd_ui_px(72), LV_MIN(epd_ui_px(88), max_row_h), epd_ui_px(96));
     if (hero_h + HERO_ROW_COUNT * row_h + 3 * group_gap > avail_h)
-        lv_obj_add_flag(view->body, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(view->body, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
     else
-        lv_obj_remove_flag(view->body, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(view->body, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
 
     /* Top Hero Card */
     lv_obj_set_pos(view->hero_card, margin, 0);

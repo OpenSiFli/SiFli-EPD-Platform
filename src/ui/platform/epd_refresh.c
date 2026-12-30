@@ -254,9 +254,9 @@ static bool first_frame_waiting;
 /* Intermediate native-slider values share one display budget. Input, hardware
  * preview and release callbacks still run at their normal rate. */
 #define SLIDER_FRAME_INTERVAL_MS 100u
-#define SCROLL_SETTLE_DELAY_MS 260u
+#define SCROLL_SETTLE_DELAY_MS 450u
 #define SCROLL_SETTLE_REARM_MS 120u
-#define SCROLL_SETTLE_MAX_REARMS 24u
+#define SCROLL_SETTLE_MAX_REARMS 32u
 #define PIPE_CONTINUOUS_DEPOL_MS (10u * 60u * 1000u)
 static uint32_t continuous_pipe_started_at;
 static bool slider_dragging, slider_submitted, slider_a2_used, slider_pipe_want, slider_pipe_active;
@@ -272,9 +272,14 @@ static uint8_t scroll_settle_rearms;
 static bool scroll_vshift_valid;
 static lv_obj_t *scroll_vshift_obj;
 static int32_t scroll_vshift_last_x, scroll_vshift_last_y;
+static lv_area_t scroll_vshift_prev_v;
+static bool scroll_vshift_has_prev_v;
 static lv_obj_t *scroll_vshift_cand;
 static int32_t scroll_vshift_cand_x, scroll_vshift_cand_y;
+static lv_area_t scroll_vshift_cand_v;
+static bool scroll_vshift_cand_has_v;
 static bool scroll_vshift_cand_dirty;
+static bool scroll_vshift_find_rect(lv_display_t *disp, lv_obj_t *sobj, lv_area_t *out_v);
 #endif
 static bool direct_pipe_active;
 static lv_obj_t *direct_pipe_screen;
@@ -358,6 +363,11 @@ static void sync_refr_timer_period(void)
     /* Match 85.4 Hz (11.7 ms) Ring-LUT subframe rate in pipe mode; keep 16 ms
      * (62.5 Hz) outside pipe (lv_display_refr_timer auto-pauses when idle). */
     lv_timer_set_period(lv_display_get_refr_timer(refresh_display), fast ? 12u : 16u);
+    /* Phase-lock LVGL momentum coasting (indev_scroll_throw_anim) to the 12 ms
+     * Ring-LUT subframe cadence while scroll_pipe is active. */
+    lv_timer_t *anim_timer = lv_anim_get_timer();
+    if (anim_timer)
+        lv_timer_set_period(anim_timer, scroll_pipe_active ? 12u : LV_DEF_REFR_PERIOD);
 }
 
 static bool try_start_pipe(bool in_flush)
@@ -452,7 +462,9 @@ static void reset_scroll_vshift(void)
 {
     scroll_vshift_valid = false;
     scroll_vshift_obj = NULL;
+    scroll_vshift_has_prev_v = false;
     scroll_vshift_cand = NULL;
+    scroll_vshift_cand_has_v = false;
     scroll_vshift_cand_dirty = false;
 }
 #endif
@@ -646,6 +658,7 @@ static void pointer_event(lv_event_t *event)
         if (slider_pipe_want) (void)try_start_pipe(false);
 #ifdef EPD_DISPLAY_CHUNKS
         scroll_vshift_cand = NULL;
+        scroll_vshift_cand_has_v = false;
         scroll_vshift_cand_dirty = false;
         if (!slider_dragging && !direct_pipe_active && !locked && !maintenance && object)
         {
@@ -657,10 +670,20 @@ static void pointer_event(lv_event_t *event)
                     scroll_vshift_cand = p;
                     scroll_vshift_cand_x = lv_obj_get_scroll_x(p);
                     scroll_vshift_cand_y = lv_obj_get_scroll_y(p);
+                    scroll_vshift_cand_has_v =
+                        scroll_vshift_find_rect(refresh_display, p, &scroll_vshift_cand_v);
                     break;
                 }
                 if (!lv_obj_has_flag(p, LV_OBJ_FLAG_SCROLL_CHAIN_VER)) break;
             }
+        }
+        /* Re-touching the active scroll container mid-coast or within the warm
+         * keep-alive pauses settle so consecutive flicks stay hot on the pipe. */
+        if (scroll_pipe_active && scroll_pipe_obj && lv_obj_is_valid(scroll_pipe_obj) &&
+            scroll_vshift_cand == scroll_pipe_obj && scroll_settle_timer)
+        {
+            scroll_settle_rearms = 0u;
+            lv_timer_pause(scroll_settle_timer);
         }
 #endif
     }
@@ -2168,15 +2191,40 @@ static void invalidated(lv_event_t *event)
         lv_obj_t *sobj = (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER &&
                           lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED)
                          ? lv_indev_get_scroll_obj(indev) : NULL;
+        /* During LVGL v9 momentum coasting, indev_scroll_throw_anim_cb() runs from
+         * anim_timer (lv_indev_active() == NULL) and on finger-lift early_apply
+         * indev state is RELEASED. Recognize active throwing on scroll_pipe_obj
+         * ONLY when its scroll offset actually changed since the last frame so
+         * unrelated content updates still invalidate scroll_vshift cleanly. */
+        lv_obj_t *coast_obj = NULL;
+        if (!sobj && (scroll_pipe_want || scroll_pipe_active) &&
+            scroll_pipe_obj && scroll_pipe_pointer &&
+            lv_obj_is_valid(scroll_pipe_obj) &&
+            lv_indev_get_scroll_obj(scroll_pipe_pointer) == scroll_pipe_obj)
+        {
 #ifdef EPD_DISPLAY_CHUNKS
+            int32_t ref_x = (scroll_vshift_valid && scroll_vshift_obj == scroll_pipe_obj)
+                            ? scroll_vshift_last_x : scroll_vshift_cand_x;
+            int32_t ref_y = (scroll_vshift_valid && scroll_vshift_obj == scroll_pipe_obj)
+                            ? scroll_vshift_last_y : scroll_vshift_cand_y;
+            if (lv_obj_get_scroll_x(scroll_pipe_obj) != ref_x ||
+                lv_obj_get_scroll_y(scroll_pipe_obj) != ref_y)
+                coast_obj = scroll_pipe_obj;
+#else
+            coast_obj = scroll_pipe_obj;
+#endif
+        }
+#ifdef EPD_DISPLAY_CHUNKS
+        lv_obj_t *active_sobj = sobj ? sobj : coast_obj;
         if (scroll_vshift_cand)
         {
             if (!lv_obj_is_valid(scroll_vshift_cand))
             {
                 scroll_vshift_cand = NULL;
+                scroll_vshift_cand_has_v = false;
                 scroll_vshift_cand_dirty = false;
             }
-            else if (sobj != scroll_vshift_cand)
+            else if (active_sobj != scroll_vshift_cand)
             {
                 lv_area_t inter;
                 if (lv_area_intersect(&inter, area, &scroll_vshift_cand->coords))
@@ -2197,6 +2245,11 @@ static void invalidated(lv_event_t *event)
             scroll_settle_rearms = 0u;
             if (scroll_settle_timer) lv_timer_pause(scroll_settle_timer);
             (void)try_start_pipe(false);
+        }
+        else if (coast_obj)
+        {
+            epd_refresh_note_activity();
+            if (scroll_settle_timer) lv_timer_reset(scroll_settle_timer);
         }
     }
     if ((animation_depth > 0u || scroll_pipe_active || scroll_pipe_want) && change < CHANGE_FULL)
@@ -2381,9 +2434,9 @@ static bool scroll_vshift_trim_overlay(lv_obj_t *node, lv_area_t *v)
 
     if (!l8_obj_transparent(node))
     {
-        if (ext.y1 > v->y1 && ext.y2 >= v->y2 - 32)
+        if (ext.y1 > v->y1 && ext.y2 >= v->y2 - 48)
             v->y2 = LV_MIN(v->y2, ext.y1 - 1);
-        else if (ext.y2 < v->y2 && ext.y1 <= v->y1 + 32)
+        else if (ext.y2 < v->y2 && ext.y1 <= v->y1 + 48)
             v->y1 = LV_MAX(v->y1, ext.y2 + 1);
         else
             return false;
@@ -2568,6 +2621,8 @@ static void try_prepare_scroll_vshift(lv_display_t *display)
             scroll_vshift_obj = sobj;
             scroll_vshift_last_x = scroll_vshift_cand_x;
             scroll_vshift_last_y = scroll_vshift_cand_y;
+            scroll_vshift_has_prev_v = scroll_vshift_cand_has_v;
+            scroll_vshift_prev_v = scroll_vshift_cand_v;
         }
         else
         {
@@ -2575,6 +2630,7 @@ static void try_prepare_scroll_vshift(lv_display_t *display)
             scroll_vshift_obj = sobj;
             scroll_vshift_last_x = cur_x;
             scroll_vshift_last_y = cur_y;
+            scroll_vshift_has_prev_v = scroll_vshift_find_rect(display, sobj, &scroll_vshift_prev_v);
             return;
         }
     }
@@ -2585,13 +2641,31 @@ static void try_prepare_scroll_vshift(lv_display_t *display)
     scroll_vshift_last_y = cur_y;
     if (delta_x != 0 || delta_y == 0) return;
 
-    lv_area_t v;
-    if (!scroll_vshift_find_rect(display, sobj, &v))
+    lv_area_t full_v;
+    if (!scroll_vshift_find_rect(display, sobj, &full_v))
+    {
+        scroll_vshift_has_prev_v = false;
         return;
+    }
+    /* Never shift pixels that were obscured by an overlay (e.g. a floating
+     * "Jump to latest" pill) on the previous frame; clip to the intersection
+     * so LVGL cleanly repaints the newly uncovered strip and prevents ghosts. */
+    lv_area_t v = full_v;
+    if (scroll_vshift_has_prev_v)
+    {
+        if (!lv_area_intersect(&v, &full_v, &scroll_vshift_prev_v))
+        {
+            scroll_vshift_prev_v = full_v;
+            return;
+        }
+    }
+    scroll_vshift_prev_v = full_v;
+    scroll_vshift_has_prev_v = true;
+
     int32_t vw = v.x2 - v.x1 + 1;
     int32_t vh = v.y2 - v.y1 + 1;
     int32_t abs_dy = delta_y < 0 ? -delta_y : delta_y;
-    if (abs_dy >= vh / 2) return;
+    if (vw < 120 || vh < 160 || abs_dy >= (vh * 3) / 4) return;
 
     if (!epd_display_pipe_active() && !try_start_pipe(true))
     {

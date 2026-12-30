@@ -155,7 +155,7 @@ void portal_page_create(lv_obj_t *screen)
     if (!view) return;
     view->tab = tab;
     view->body = lv_obj_create(screen); epd_obj_init(view->body);
-    lv_obj_add_flag(view->body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(view->body, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
     lv_obj_set_scroll_dir(view->body, LV_DIR_VER);
     view->qr = lv_qrcode_create(view->body);
     lv_qrcode_set_dark_color(view->qr, lv_color_black());

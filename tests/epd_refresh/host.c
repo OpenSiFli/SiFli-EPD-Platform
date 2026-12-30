@@ -190,6 +190,12 @@ bool epd_display_pipe_active(void) { return pipe_on; }
 void epd_display_pipe_set_dither(bool enable) { if (pipe_on) pipe_dither_on = enable; }
 void epd_display_pipe_set_continuous(bool enable) { (void)enable; }
 void epd_display_pipe_set_dc_balanced(bool enable) { (void)enable; }
+uint32_t epd_display_pipe_subframe(void) { return pipe_on ? 1u : 0u; }
+bool epd_display_pipe_wait_vsync(uint32_t stride_sf, uint32_t timeout_ms)
+{
+    (void)stride_sf; (void)timeout_ms;
+    return pipe_on;
+}
 void epd_display_pipe_l8_portrait(const uint8_t *pixels, uint32_t stride,
                                   uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
@@ -342,6 +348,12 @@ static void fail_complete(void)
     panel_busy = false;
     lv_display_flush_ready(display);
     /* Leave observation and retry scheduling to the production timers. */
+}
+static void hide_pill_on_scroll(lv_event_t *event)
+{
+    lv_obj_t *pill = lv_event_get_user_data(event);
+    if (pill && !lv_obj_has_flag(pill, LV_OBJ_FLAG_HIDDEN))
+        lv_obj_add_flag(pill, LV_OBJ_FLAG_HIDDEN);
 }
 static void dirty(void)
 {
@@ -1171,7 +1183,7 @@ int main(int argc, char **argv)
         CHECK(pipe_vshifts == 3u);
         lv_obj_delete(modal);
 
-        /* Release finger, then delete list during 260 ms warm settle window:
+        /* Release finger, then delete list during 450 ms warm settle window:
          * scroll_pipe must release immediately so new screen content uses GL16 AUTO! */
         pointer_down = false;
         lv_indev_read(pointer);
@@ -1182,6 +1194,132 @@ int main(int argc, char **argv)
         tick(20);
         CHECK(frames == base_frames + 1u && last_mode == EPD_DRAW_MODE_AUTO);
         complete();
+        lv_screen_load(screen);
+        lv_obj_delete(scr);
+        lv_display_set_resolution(display, WIDTH, HEIGHT);
+    } else if (!strcmp(name, "scroll_vshift_momentum_and_overlay_prepared")) {
+        /* Verify OS-wide smooth scroll:
+         * 1) Momentum coasting after finger lift keeps scroll_pipe + scroll_vshift
+         *    hitting across coasting frames (no full-viewport fallback!).
+         * 2) Hiding a bottom floating pill (e.g. AI "Jump to latest") mid-scroll
+         *    clips the vshift rect to the prior unobscured region so the pill is
+         *    never ghost-shifted into chat content.
+         * 3) Re-touching within the 450 ms warm keep-alive pauses settle so the
+         *    pipe stays hot across consecutive flicks.
+         * 4) Non-scroll content invalidation inside the list without scroll offset
+         *    movement still drops scroll_vshift_valid cleanly. */
+        pipe_allow = true;
+        lv_display_set_resolution(display, 500, 600);
+        lv_obj_t *scr = lv_obj_create(NULL);
+        lv_obj_set_style_bg_color(scr, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+
+        lv_obj_t *list = lv_obj_create(scr);
+        lv_obj_set_pos(list, 20, 80);
+        lv_obj_set_size(list, 460, 480);
+        lv_obj_set_style_bg_color(list, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(list, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(list, 0, 0);
+        lv_obj_set_style_pad_all(list, 0, 0);
+        lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(list, LV_OBJ_FLAG_SCROLL_ELASTIC);
+        lv_obj_set_scroll_dir(list, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_t *content = lv_obj_create(list);
+        lv_obj_set_pos(content, 0, 0);
+        lv_obj_set_size(content, 460, 3000);
+        lv_obj_remove_flag(content, LV_OBJ_FLAG_CLICKABLE);
+
+        /* Floating bottom pill sitting 40 px above list bottom (y=464..519 vs y2=559). */
+        lv_obj_t *pill = lv_obj_create(scr);
+        lv_obj_set_pos(pill, 160, 464);
+        lv_obj_set_size(pill, 180, 56);
+        lv_obj_set_style_bg_color(pill, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(pill, 2, 0);
+
+        lv_screen_load(scr);
+        lifecycle(scr, GUI_APP_MSG_ONRESUME);
+        lv_obj_update_layout(scr);
+        tick(5);
+        complete();
+        unsigned base_frames = frames;
+        pipe_vshifts = 0;
+
+        /* Fast multi-sample flick UP to build momentum velocity. */
+        pointer_pt = (lv_point_t){200, 420};
+        pointer_down = true;
+        lv_indev_read(pointer);
+        for (int s = 1; s <= 4; ++s) {
+            tick(12);
+            pointer_pt = (lv_point_t){200, 420 - s * 32};
+            lv_indev_read(pointer);
+        }
+        tick(12);
+        CHECK(pipe_on && frames == base_frames && pipe_vshifts >= 1u);
+        /* Pill at y=464..519 (40 px from list y2=559) MUST be trimmed cleanly! */
+        CHECK(vshift_last_vy == 80u && vshift_last_vy + vshift_last_vh <= 464u);
+
+        /* Lift finger -> LVGL momentum anim_timer MUST drive >= 3 vshift frames! */
+        unsigned shifts_before_lift = pipe_vshifts;
+        int32_t scroll_at_lift = lv_obj_get_scroll_y(list);
+        pointer_down = false;
+        lv_indev_read(pointer);
+        for (int i = 0; i < 6; ++i) {
+            pipe_l8_pixels = 0;
+            tick(12);
+        }
+        CHECK(pipe_on && frames == base_frames);
+        CHECK(lv_obj_get_scroll_y(list) > scroll_at_lift + 40);
+        CHECK(pipe_vshifts >= shifts_before_lift + 3u);
+
+        /* Hide floating pill INSIDE LV_EVENT_SCROLL mid-coast (exactly like AI Demo's
+         * user_scroll() -> show(page->latest, false)): the very first vshift on that
+         * frame MUST stay clipped above y=464 so the old pill pixels are NEVER shifted
+         * into chat content, and the following frame expands to full list height (480). */
+        lv_obj_add_event_cb(list, hide_pill_on_scroll, LV_EVENT_SCROLL, pill);
+        unsigned shifts_before_hide = pipe_vshifts;
+        for (int i = 0; i < 40 && pipe_vshifts == shifts_before_hide; ++i) tick(1);
+        CHECK(lv_obj_has_flag(pill, LV_OBJ_FLAG_HIDDEN));
+        CHECK(pipe_vshifts == shifts_before_hide + 1u);
+        CHECK(vshift_last_vy == 80u && vshift_last_vy + vshift_last_vh <= 464u);
+
+        unsigned shifts_after_hide = pipe_vshifts;
+        for (int i = 0; i < 40 && pipe_vshifts == shifts_after_hide; ++i) tick(1);
+        CHECK(pipe_vshifts == shifts_after_hide + 1u);
+        CHECK(vshift_last_vy == 80u && vshift_last_vh == 480u);
+
+        /* Wait until coast finishes, then re-touch during 450 ms warm keep-alive
+         * and hold 500 ms: pipe MUST stay open (settle timer paused on re-touch)! */
+        for (int i = 0; i < 80 && lv_obj_is_scrolling(list); ++i) tick(12);
+        CHECK(!lv_obj_is_scrolling(list) && pipe_on);
+        tick(200);
+        CHECK(pipe_on);
+        pointer_pt = (lv_point_t){200, 300};
+        pointer_down = true;
+        lv_indev_read(pointer);
+        tick(500);
+        CHECK(pipe_on && frames == base_frames);
+
+        /* Non-scroll content invalidation while stationary MUST drop vshift on next
+         * single frame (no stale-content shift) before resuming cleanly. */
+        lv_obj_invalidate(content);
+        unsigned shifts_before_mut = pipe_vshifts;
+        pointer_pt = (lv_point_t){200, 270};
+        lv_indev_read(pointer);
+        tick(12);
+        CHECK(pipe_vshifts == shifts_before_mut);
+        pointer_pt = (lv_point_t){200, 240};
+        lv_indev_read(pointer);
+        tick(12);
+        CHECK(pipe_vshifts == shifts_before_mut + 1u);
+
+        /* Release and wait past 450 ms settle window -> pipe closes cleanly. */
+        pointer_down = false;
+        lv_indev_read(pointer);
+        for (int i = 0; i < 120 && pipe_on; ++i) tick(16);
+        CHECK(!pipe_on && frames == base_frames);
+
         lv_screen_load(screen);
         lv_obj_delete(scr);
         lv_display_set_resolution(display, WIDTH, HEIGHT);

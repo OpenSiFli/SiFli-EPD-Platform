@@ -2835,7 +2835,7 @@ static void home_open_folder_target_menu(home_state_t *home)
         lv_obj_remove_flag(list, LV_OBJ_FLAG_GESTURE_BUBBLE);
         if (scrollable)
         {
-            lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
             lv_obj_set_scroll_dir(list, LV_DIR_VER);
             lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
         }

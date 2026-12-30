@@ -495,7 +495,7 @@ void ui_firmware_update_create(lv_obj_t *screen)
 
     v->notes_card = panel_create(screen, 0, 0, 1, 1);
     bloom_style_card(v->notes_card, BLOOM_RADIUS_CARD);
-    lv_obj_add_flag(v->notes_card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(v->notes_card, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM);
     lv_obj_remove_flag(v->notes_card, LV_OBJ_FLAG_CLICKABLE);
     v->notes_title = label_create(v->notes_card, "", 0, 0, 1, epd_app_font_role(EPD_FONT_SUBTITLE));
     v->notes_body  = label_create(v->notes_card, "", 0, 0, 1, epd_app_font_role(EPD_FONT_SMALL));
