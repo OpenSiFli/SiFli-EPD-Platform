@@ -263,12 +263,12 @@ static bool slider_dragging, slider_submitted, slider_a2_used, slider_pipe_want,
 static bool slider_pipe_has_dirty;
 static lv_area_t slider_pipe_dirty_area;
 static bool scroll_pipe_want, scroll_pipe_active, scroll_pipe_has_dirty;
-static lv_area_t scroll_pipe_dirty_area;
 static lv_obj_t *scroll_pipe_obj;
 static lv_indev_t *scroll_pipe_pointer;
 static lv_timer_t *scroll_settle_timer;
 static uint8_t scroll_settle_rearms;
 #ifdef EPD_DISPLAY_CHUNKS
+static lv_area_t scroll_pipe_dirty_area;
 static bool scroll_vshift_valid;
 static lv_obj_t *scroll_vshift_obj;
 static int32_t scroll_vshift_last_x, scroll_vshift_last_y;
